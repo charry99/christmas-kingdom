@@ -1,0 +1,62 @@
+{
+  "version": "7",
+  "dialect": "sqlite",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1797036699323,
+      "tag": "0001_initial",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1797036699323,
+      "tag": "0002_christmas_kingdom_game_tables",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1797037568539,
+      "tag": "0003_accounts_sessions_economy_hardening",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1797039364717,
+      "tag": "0004_phase4_multiplayer",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1797040888387,
+      "tag": "0005_phase5_world_expansion",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1797042605057,
+      "tag": "0006_phase6_economy_events_rewards",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1797043474638,
+      "tag": "0007_phase7_admin_command_center",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1797044653667,
+      "tag": "0008_phase8_beta_invites_support_tickets",
+      "breakpoints": true
+    }
+  ]
+}

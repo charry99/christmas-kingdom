@@ -1,0 +1,36 @@
+# Dependencies
+node_modules/
+.bun-cache/
+
+# Build output
+dist/
+client/dist/
+client/dist-cvm/
+server/dist/
+.space-build/
+.space-build-cvm/
+*.tsbuildinfo
+.tsbuildinfo*
+
+# Databases and player data — never commit
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+app.db*
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Runtime / tooling state
+.harness/
+audits/
+.xmds-icon
+
+# OS / editor
+.DS_Store

@@ -1,0 +1,4998 @@
+// Christmas Kingdom — server-authoritative game actions (Phase 3 hardening).
+// Accounts + sessions + roles live in the artifact's own database; every
+// reward is computed here. The client only sends intents plus its session
+// token and a per-request idempotency key.
+import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
+import { and, asc, desc, eq, isNull, lt, or } from "drizzle-orm";
+import * as schema from "./schema";
+import {
+  ACHIEVEMENTS, CHAIN_PREP, COMMUNITY_GOALS, COOP_BOSSES, COSMETICS, DELIVERY_POOL,
+  DRAGON_TIERS, DUNGEON_STAGES, EVENTS, EVENT_BADGES, EXPEDITION, GIFT_SPOTS, GUILD_TIERS,
+  ITEMS, MONSTERS, NODES, NPCS, PROJECT_GOAL, PROJECT_NAMES, QUESTS, RECIPES, SEASON_EVENTS,
+  SHOP, SNOWBALL_TIERS, TRIAL_CHECKPOINTS, TWELVE_DAYS,
+  WORKSHOP_UPGRADES, WORLDS, ZONES,
+  attackPower, isBlocked, levelForXp, newCharacter, normalizeCharacter, totalLevel,
+  zoneAt, zoneRequirementMet,
+  type CharState, type ZoneDef, type QuestDef, type CosmeticDef,
+} from "./game";
+
+const result = z.object({
+  ok: z.boolean(),
+  message: z.string(),
+  state: z.any().nullable(),
+  sessionToken: z.string().nullable().optional(),
+  recoveryCode: z.string().nullable().optional(),
+  mp: z.any().nullable().optional(),
+});
+const auth = {
+  sessionToken: z.string().max(200).optional(),
+  requestId: z.string().max(80).optional(),
+};
+type Db = ReturnType<Ctx["db"]>;
+type Account = typeof schema.accounts.$inferSelect;
+type Outcome = { ok: boolean; message: string; sessionToken?: string | null; recoveryCode?: string | null; noState?: boolean; mp?: unknown; accountDeleted?: boolean };
+
+// ---- serialization: one mutation at a time prevents read-modify-write races
+// (simultaneous gather/claim/buy calls cannot duplicate rewards or items).
+let queue: Promise<unknown> = Promise.resolve();
+function exclusive<T>(fn: () => Promise<T>): Promise<T> {
+  const run = queue.then(fn, fn);
+  queue = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+// ---- rate limiting (in-memory, per account / per auth identity)
+const hits = new Map<string, number[]>();
+let hitsPrunedAt = 0;
+function rateLimited(key: string, limit: number, windowMs: number): boolean {
+  const now = Date.now();
+  // Phase 8: prune expired keys so attacker-chosen keys (usernames) cannot
+  // grow this map without bound (memory exhaustion).
+  if (now - hitsPrunedAt > 60_000) {
+    hitsPrunedAt = now;
+    for (const [k, v] of hits) {
+      const fresh = v.filter((t) => now - t < 3600_000);
+      if (fresh.length === 0) hits.delete(k); else hits.set(k, fresh);
+    }
+  }
+  const list = (hits.get(key) ?? []).filter((t) => now - t < windowMs);
+  list.push(now);
+  hits.set(key, list);
+  return list.length > limit;
+}
+
+// ---- crypto helpers (PBKDF2-SHA256 password hashing, hashed session tokens)
+const enc = new TextEncoder();
+function hex(bytes: Uint8Array): string {
+  return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+function randomHex(n: number): string {
+  return hex(crypto.getRandomValues(new Uint8Array(n)));
+}
+async function sha256Hex(text: string): Promise<string> {
+  return hex(new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(text))));
+}
+async function hashSecret(secret: string): Promise<string> {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const key = await crypto.subtle.importKey("raw", enc.encode(secret), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", hash: "SHA-256", salt, iterations: 210_000 }, key, 256);
+  return `pbkdf2$210000$${hex(salt)}$${hex(new Uint8Array(bits))}`;
+}
+async function verifySecret(secret: string, stored: string): Promise<boolean> {
+  const parts = stored.split("$");
+  if (parts.length !== 4) return false;
+  const [, iterStr, saltHex, hashHex] = parts as [string, string, string, string];
+  const salt = new Uint8Array((saltHex.match(/../g) ?? []).map((h) => parseInt(h, 16)));
+  const key = await crypto.subtle.importKey("raw", enc.encode(secret), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", hash: "SHA-256", salt, iterations: Number(iterStr) || 210_000 }, key, 256);
+  const candidate = hex(new Uint8Array(bits));
+  let diff = candidate.length ^ hashHex.length;
+  for (let i = 0; i < Math.min(candidate.length, hashHex.length); i++) {
+    diff |= candidate.charCodeAt(i) ^ hashHex.charCodeAt(i);
+  }
+  return diff === 0;
+}
+function newRecoveryCode(): string {
+  const alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+  const bytes = crypto.getRandomValues(new Uint8Array(12));
+  const chars = [...bytes].map((b) => alphabet[b % alphabet.length]);
+  return `${chars.slice(0, 4).join("")}-${chars.slice(4, 8).join("")}-${chars.slice(8, 12).join("")}`;
+}
+
+async function createSession(db: Db, accountId: number): Promise<string> {
+  const token = randomHex(32);
+  const now = Date.now();
+  // Phase 8: prune expired sessions and cap live sessions per account (10),
+  // so a leaked/old token set cannot accumulate forever.
+  const mine = await db.select().from(schema.sessions)
+    .where(eq(schema.sessions.accountId, accountId)).orderBy(desc(schema.sessions.id));
+  for (const [i, sess] of mine.entries()) {
+    if (sess.expiresAt.getTime() < now || i >= 9) {
+      await db.delete(schema.sessions).where(eq(schema.sessions.id, sess.id));
+    }
+  }
+  await db.insert(schema.sessions).values({
+    accountId, tokenHash: await sha256Hex(token),
+    expiresAt: new Date(now + 30 * 24 * 3600 * 1000), lastSeenAt: new Date(now),
+  });
+  return token;
+}
+async function resolveSession(db: Db, token?: string): Promise<Account | null> {
+  if (!token) return null;
+  const rows = await db.select().from(schema.sessions)
+    .where(eq(schema.sessions.tokenHash, await sha256Hex(token))).limit(1);
+  const session = rows[0];
+  if (!session || session.expiresAt.getTime() < Date.now()) return null;
+  const acctRows = await db.select().from(schema.accounts)
+    .where(eq(schema.accounts.id, session.accountId)).limit(1);
+  const account = acctRows[0];
+  if (!account || account.disabled) return null;
+  if (Date.now() - session.lastSeenAt.getTime() > 60_000) {
+    await db.update(schema.sessions).set({ lastSeenAt: new Date() })
+      .where(eq(schema.sessions.id, session.id));
+  }
+  return account;
+}
+
+// ---- character helpers
+async function loadChar(db: Db, accountId: number): Promise<{ id: number; version: number; st: CharState } | null> {
+  const rows = await db.select().from(schema.characters)
+    .where(eq(schema.characters.accountId, accountId)).limit(1);
+  const row = rows[0];
+  if (!row) return null;
+  const st = normalizeCharacter(JSON.parse(row.state) as CharState);
+  applyEnergy(st);
+  return { id: row.id, version: row.version, st };
+}
+async function saveChar(db: Db, char: { id: number; version: number; st: CharState }) {
+  await db.update(schema.characters)
+    .set({ state: JSON.stringify(char.st), name: char.st.name, version: char.version + 1, updatedAt: new Date() })
+    .where(and(eq(schema.characters.id, char.id), eq(schema.characters.version, char.version)));
+  char.version += 1;
+}
+function applyEnergy(st: CharState) {
+  const now = Date.now();
+  const gained = Math.floor((now - st.lastEnergyAt) / 20_000); // 1 energy / 20s
+  if (gained > 0) {
+    st.energy = Math.min(st.maxEnergy, st.energy + gained);
+    st.lastEnergyAt = now;
+  }
+}
+function spendEnergy(st: CharState, cost: number): string | null {
+  applyEnergy(st);
+  if (st.energy < cost) {
+    return `You are out of energy (${st.energy}/${st.maxEnergy}). Eat food, rest at the village inn, or wait — energy returns 1 every 20 seconds.`;
+  }
+  st.energy -= cost;
+  return null;
+}
+async function audit(db: Db, accountId: number | null, action: string, detail: string, targetAccountId?: number | null) {
+  await db.insert(schema.auditLog).values({ accountId, action, detail, targetAccountId: targetAccountId ?? null });
+}
+async function securityEvent(db: Db, accountId: number | null, kind: string, detail: string) {
+  await db.insert(schema.securityEvents).values({ accountId, kind, detail: detail.slice(0, 300) }).catch(() => undefined);
+}
+function bump(st: CharState, counter: string, by = 1) {
+  st.counters[counter] = (st.counters[counter] ?? 0) + by;
+}
+function give(st: CharState, item: string, qty = 1) {
+  st.inventory[item] = (st.inventory[item] ?? 0) + qty;
+}
+function take(st: CharState, item: string, qty = 1): boolean {
+  if ((st.inventory[item] ?? 0) < qty) return false;
+  st.inventory[item] = (st.inventory[item] ?? 0) - qty;
+  if (st.inventory[item] === 0) delete st.inventory[item];
+  clearEquipmentIfGone(st, item);
+  return true;
+}
+function clearEquipmentIfGone(st: CharState, item: string) {
+  if ((st.inventory[item] ?? 0) < 1) {
+    for (const [slot, equipped] of Object.entries(st.equipment)) {
+      if (equipped === item) delete st.equipment[slot];
+    }
+  }
+}
+function gainXp(st: CharState, skill: string, xp: number): string {
+  const before = levelForXp(st.skills[skill] ?? 0);
+  st.skills[skill] = (st.skills[skill] ?? 0) + xp;
+  const after = levelForXp(st.skills[skill] ?? 0);
+  if (after > before) {
+    st.maxHp = 100 + (levelForXp(st.skills.combat ?? 0) - 1) * 10;
+    st.maxEnergy = 100 + (totalLevel(st) - 9) * 2;
+    return ` 🎉 ${skill} level ${after}!`;
+  }
+  return "";
+}
+// Single gateway for every SNOW GOLD movement: refuses negative balances and
+// writes a ledger row with the resulting balance for every transaction.
+async function gainGold(db: Db, accountId: number, charId: number, st: CharState, amount: number, note: string): Promise<boolean> {
+  if (!Number.isInteger(amount) || st.gold + amount < 0) return false;
+  st.gold += amount;
+  if (amount > 0) bump(st, "gold_earned", amount);
+  await db.insert(schema.ledger).values({
+    accountId, characterId: charId, kind: amount >= 0 ? "earn" : "spend",
+    amount, balanceAfter: st.gold, note,
+  });
+  return true;
+}
+
+
+// ---- Phase 6 economy / events / rewards helpers ----
+async function getSetting(db: Db, key: string): Promise<string | null> {
+  const rows = await db.select().from(schema.settings).where(eq(schema.settings.key, key)).limit(1);
+  return rows[0]?.value ?? null;
+}
+async function setSetting(db: Db, key: string, value: string) {
+  const rows = await db.select().from(schema.settings).where(eq(schema.settings.key, key)).limit(1);
+  if (rows[0]) await db.update(schema.settings).set({ value }).where(eq(schema.settings.key, key));
+  else await db.insert(schema.settings).values({ key, value });
+}
+interface EconomyConfig { feePct: number; rewardPct: number; npcPct: number; npcMinPct: number; npcMaxPct: number; rewardCapGold: number }
+async function economyConfig(db: Db): Promise<EconomyConfig> {
+  const feeRaw = await getSetting(db, "marketplace_fee_pct");
+  const rewardRaw = await getSetting(db, "season_reward_pct");
+  const npcRaw = await getSetting(db, "npc_price_pct");
+  const fee = feeRaw === null ? NaN : Number(feeRaw);
+  const reward = rewardRaw === null ? NaN : Number(rewardRaw);
+  const npc = npcRaw === null ? NaN : Number(npcRaw);
+  const npcMinRaw = await getSetting(db, "npc_price_min_pct");
+  const npcMaxRaw = await getSetting(db, "npc_price_max_pct");
+  const capRaw = await getSetting(db, "reward_cap_gold");
+  const npcMin = npcMinRaw === null ? NaN : Number(npcMinRaw);
+  const npcMax = npcMaxRaw === null ? NaN : Number(npcMaxRaw);
+  const cap = capRaw === null ? NaN : Number(capRaw);
+  const npcMinPct = Number.isFinite(npcMin) && npcMin > 0 ? Math.max(25, Math.min(200, Math.floor(npcMin))) : 50;
+  const npcMaxPct = Number.isFinite(npcMax) && npcMax > 0 ? Math.max(npcMinPct, Math.min(300, Math.floor(npcMax))) : 200;
+  const npcBase = Number.isFinite(npc) && npc > 0 ? Math.floor(npc) : 100;
+  return {
+    feePct: Number.isFinite(fee) && fee >= 0 ? Math.min(25, Math.floor(fee)) : 5,
+    rewardPct: Number.isFinite(reward) && reward > 0 ? Math.max(50, Math.min(200, Math.floor(reward))) : 100,
+    npcPct: Math.max(npcMinPct, Math.min(npcMaxPct, npcBase)),
+    npcMinPct, npcMaxPct,
+    rewardCapGold: Number.isFinite(cap) && cap > 0 ? Math.min(100000, Math.floor(cap)) : 10000,
+  };
+}
+async function seasonEventOn(db: Db, eventId: string): Promise<boolean> {
+  return (await getSetting(db, `event_${eventId}`)) !== "off";
+}
+function scaledGold(base: number, cfg: EconomyConfig): number {
+  return Math.min(cfg.rewardCapGold, Math.max(1, Math.round(base * cfg.rewardPct / 100)));
+}
+
+// ---- Phase 7 admin roles / least-privilege permissions ----
+// Legacy "admin" rows are migrated to super_admin; treat any straggler the same.
+export const STAFF_ROLES = ["super_admin", "game_admin", "moderator", "economy_manager", "event_manager", "support_agent"] as const;
+export type StaffRole = (typeof STAFF_ROLES)[number];
+function staffRole(account: Account): StaffRole | null {
+  if (account.role === "admin") return "super_admin";
+  return (STAFF_ROLES as readonly string[]).includes(account.role) ? account.role as StaffRole : null;
+}
+const ALL_STAFF: StaffRole[] = [...STAFF_ROLES];
+// Permission -> roles allowed (super_admin always allowed, added implicitly).
+const PERMISSIONS: Record<string, StaffRole[]> = {
+  overview: ALL_STAFF,
+  players_view: ALL_STAFF,
+  player_detail: ALL_STAFF,
+  moderate: ["game_admin", "moderator"],
+  suspend: ["game_admin", "moderator"],
+  reset_character: ["game_admin"],
+  grant: ["game_admin", "economy_manager"],
+  world_config: ["game_admin"],
+  maintenance: ["game_admin"],
+  economy_config: ["game_admin", "economy_manager"],
+  economy_view: ["game_admin", "economy_manager"],
+  reverse: ["game_admin", "economy_manager"],
+  quests_manage: ["game_admin", "event_manager"],
+  events_manage: ["game_admin", "event_manager"],
+  cosmetics_manage: ["game_admin", "economy_manager", "event_manager"],
+  sponsors_manage: ["game_admin", "economy_manager"],
+  reports_manage: ["game_admin", "moderator", "support_agent"],
+  chat_moderate: ["game_admin", "moderator"],
+  security_view: ["game_admin"],
+  backup: ["game_admin"],
+  roles_manage: [],
+  export: ["game_admin", "economy_manager", "event_manager"],
+  beta_manage: [],
+  tickets_manage: ["game_admin", "moderator", "support_agent"],
+};
+function can(role: StaffRole | null, permission: string): boolean {
+  if (!role) return false;
+  if (role === "super_admin") return true;
+  return (PERMISSIONS[permission] ?? []).includes(role);
+}
+function permissionsOf(role: StaffRole | null): string[] {
+  return Object.keys(PERMISSIONS).filter((perm) => can(role, perm));
+}
+
+// ---- Phase 7 world configuration (settings-backed, applied in gameplay) ----
+interface WorldConfig { spawnPct: number; difficultyPct: number; maintenance: boolean; maintenanceMessage: string }
+async function worldConfig(db: Db): Promise<WorldConfig> {
+  const spawnRaw = await getSetting(db, "resource_spawn_pct");
+  const diffRaw = await getSetting(db, "monster_difficulty_pct");
+  const spawn = spawnRaw === null ? NaN : Number(spawnRaw);
+  const diff = diffRaw === null ? NaN : Number(diffRaw);
+  return {
+    spawnPct: Number.isFinite(spawn) && spawn > 0 ? Math.max(25, Math.min(400, Math.floor(spawn))) : 100,
+    difficultyPct: Number.isFinite(diff) && diff > 0 ? Math.max(25, Math.min(300, Math.floor(diff))) : 100,
+    maintenance: (await getSetting(db, "maintenance_mode")) === "on",
+    maintenanceMessage: (await getSetting(db, "maintenance_message")) ?? "Christmas Kingdom is briefly closed for maintenance. Please come back soon!",
+  };
+}
+// ---- Phase 8 public beta: controlled rollout ----
+// Registration modes: "setup" (no accounts yet — first registrant becomes
+// Super Admin), "invite" (default once an admin exists: invite code
+// required), "open" (public beta), "closed" (no new accounts). The Super
+// Admin switches modes in the command center; public registration never
+// opens by itself.
+export const BETA_VERSION = "Beta 0.8.0 · Phase 8";
+export const RELEASE_NOTES = [
+  { version: "Beta 0.8.0 · Phase 8", date: "2026-12-12", notes: [
+    "Controlled public beta: invite-code registration, terms/privacy/community rules, bug reporting and player support tickets.",
+    "Public status page with maintenance notices and release notes.",
+    "Security audit fixes: merchant price arbitrage closed, session caps, auth rate limiting hardened, reserved hero names, CSV export hardening.",
+  ] },
+  { version: "Phase 7", date: "2026-12-12", notes: ["Admin command center: 13 sections, six least-privilege staff roles, backups with isolated restore tests, CSV/JSON exports."] },
+  { version: "Phase 6", date: "2026-12-12", notes: ["SNOW GOLD economy engine, seven seasonal events, cosmetic store (in-game coin only), sponsorship tracking."] },
+  { version: "Phase 5", date: "2026-12-12", notes: ["Six worlds / 30 zones, 132 quests, arena duels and trials, cooperative workshop projects and deliveries."] },
+  { version: "Phase 4", date: "2026-12-12", notes: ["Real multiplayer: presence, chat channels, friends, parties, guilds, cooperative bosses."] },
+];
+type BetaMode = "setup" | "invite" | "open" | "closed";
+async function betaMode(db: Db): Promise<BetaMode> {
+  const accounts = await db.select().from(schema.accounts).limit(1);
+  if (accounts.length === 0) return "setup";
+  const raw = await getSetting(db, "beta_mode");
+  return raw === "open" || raw === "closed" || raw === "invite" ? raw : "invite";
+}
+async function betaStatus(db: Db) {
+  const wcfg = await worldConfig(db);
+  const online = await onlineMap(db);
+  const accounts = await db.select().from(schema.accounts);
+  return {
+    version: BETA_VERSION,
+    mode: await betaMode(db),
+    maintenance: wcfg.maintenance,
+    maintenanceMessage: wcfg.maintenanceMessage,
+    announcement: (await getSetting(db, "beta_announcement")) ?? "",
+    onlineNow: online.size,
+    registeredAccounts: accounts.length,
+    serverTime: new Date().toISOString(),
+    releaseNotes: RELEASE_NOTES,
+    payments: "No payment provider is connected. Cosmetics cost SNOW GOLD earned in-game; real-money revenue is $0.",
+  };
+}
+function newInviteCode(): string {
+  const alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+  const bytes = crypto.getRandomValues(new Uint8Array(12));
+  const chars = [...bytes].map((b) => alphabet[b % alphabet.length]);
+  return `CK-${chars.slice(0, 4).join("")}-${chars.slice(4, 8).join("")}-${chars.slice(8, 12).join("")}`;
+}
+const normalizeInvite = (code: string) => code.replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+// Reserved names: NPCs / system senders can never be impersonated by heroes
+// or guilds (Phase 8). Existing heroes keep their names.
+const RESERVED_NAMES = new Set([
+  "santa", "santa claus", "admin", "administrator", "moderator", "system",
+  "christmas kingdom", "support", "staff", "frost queen", "merry the merchant",
+]);
+function nameProblem(name: string): string | null {
+  const trimmed = name.trim();
+  if (!/^[A-Za-z0-9][A-Za-z0-9 '\-]*$/.test(trimmed)) {
+    return "Names use letters, numbers, spaces, apostrophes and hyphens only.";
+  }
+  const lower = trimmed.toLowerCase();
+  if (RESERVED_NAMES.has(lower) || NPCS.some((n) => n.name.toLowerCase() === lower)) {
+    return "That name is reserved for a kingdom character. Pick another.";
+  }
+  return null;
+}
+
+// Merged catalogs: built-in content + admin overrides (settings JSON) +
+// admin-created rows. Overrides: quest_override_<id> / achievement_override_<id>
+// {gold?, xp?, target?, active?}; npc_config_<id> {name?, line?, enabled?}.
+async function jsonSetting(db: Db, key: string): Promise<Record<string, unknown> | null> {
+  const raw = await getSetting(db, key);
+  if (!raw) return null;
+  try { const v = JSON.parse(raw) as unknown; return v && typeof v === "object" ? v as Record<string, unknown> : null; }
+  catch { return null; }
+}
+async function mergedQuests(db: Db): Promise<(QuestDef & { custom: boolean; active: boolean })[]> {
+  const settingRows = await db.select().from(schema.settings);
+  const overrides = new Map<string, Record<string, unknown>>();
+  for (const r of settingRows) {
+    if (!r.key.startsWith("quest_override_")) continue;
+    try { overrides.set(r.key.slice(15), JSON.parse(r.value) as Record<string, unknown>); } catch { /* ignore bad row */ }
+  }
+  const num = (v: unknown, fallback: number) => typeof v === "number" && Number.isFinite(v) ? Math.floor(v) : fallback;
+  const builtIn = QUESTS.map((q) => {
+    const o = overrides.get(q.id);
+    if (!o) return { ...q, custom: false, active: true };
+    return { ...q, gold: num(o.gold, q.gold), xp: num(o.xp, q.xp), target: Math.max(1, num(o.target, q.target)),
+      custom: false, active: o.active !== false };
+  });
+  const customRows = await db.select().from(schema.customQuests);
+  const custom = customRows.map((c) => ({
+    id: c.id, name: c.name, category: c.category, desc: c.description, counter: c.counter,
+    target: c.target, skill: c.skill as typeof QUESTS[number]["skill"], xp: c.xp, gold: c.gold,
+    difficulty: "Admin", region: c.region, prereq: undefined, repeat: undefined, custom: true, active: c.active === 1,
+  }));
+  return [...builtIn, ...custom];
+}
+async function mergedAchievements(db: Db) {
+  const settingRows = await db.select().from(schema.settings);
+  const overrides = new Map<string, Record<string, unknown>>();
+  for (const r of settingRows) {
+    if (!r.key.startsWith("achievement_override_")) continue;
+    try { overrides.set(r.key.slice(21), JSON.parse(r.value) as Record<string, unknown>); } catch { /* ignore */ }
+  }
+  return ACHIEVEMENTS.map((a) => {
+    const o = overrides.get(a.id);
+    if (!o) return { ...a, active: true };
+    const num = (v: unknown, fallback: number) => typeof v === "number" && Number.isFinite(v) ? Math.floor(v) : fallback;
+    return { ...a, rewardGold: num(o.rewardGold, a.rewardGold), target: Math.max(1, num(o.target, a.target)), active: o.active !== false };
+  });
+}
+async function mergedCosmetics(db: Db): Promise<(CosmeticDef & { custom: boolean; available: boolean })[]> {
+  const rows = await db.select().from(schema.customCosmetics);
+  const custom = rows.map((c) => ({
+    id: c.id, name: c.name, icon: c.icon, category: c.category as typeof COSMETICS[number]["category"],
+    price: c.priceGold, desc: c.description, custom: true, available: c.available === 1,
+  }));
+  return [...COSMETICS.map((c) => ({ ...c, custom: false, available: true })), ...custom];
+}
+async function mergedNpcs(db: Db) {
+  const settingRows = await db.select().from(schema.settings);
+  const configs = new Map<string, Record<string, unknown>>();
+  for (const r of settingRows) {
+    if (!r.key.startsWith("npc_config_")) continue;
+    try { configs.set(r.key.slice(11), JSON.parse(r.value) as Record<string, unknown>); } catch { /* ignore */ }
+  }
+  return NPCS.map((n) => {
+    const c = configs.get(n.id);
+    if (!c) return { ...n, enabled: true };
+    return { ...n,
+      name: typeof c.name === "string" && c.name ? c.name : n.name,
+      line: typeof c.line === "string" && c.line ? c.line : n.line,
+      enabled: c.enabled !== false };
+  }).filter((n) => n.enabled);
+}
+// Once-only reward gate: unique (account, claim_key) row inserted BEFORE the
+// payout is applied by the caller; duplicate/concurrent claims lose here.
+// All actions are also serialized by exclusive(), so check-then-insert is safe.
+async function claimOnce(db: Db, accountId: number, key: string, kind: string, detail: string, gold: number): Promise<boolean> {
+  const prior = await db.select().from(schema.rewardClaims)
+    .where(and(eq(schema.rewardClaims.accountId, accountId), eq(schema.rewardClaims.claimKey, key))).limit(1);
+  if (prior[0]) return false;
+  try {
+    await db.insert(schema.rewardClaims).values({ accountId, claimKey: key, kind, detail, gold });
+  } catch { return false; }
+  return true;
+}
+function awardBadge(st: CharState, badgeId: string): string {
+  if (st.badges.includes(badgeId)) return "";
+  st.badges.push(badgeId);
+  const b = EVENT_BADGES.find((x) => x.id === badgeId);
+  return b ? ` 🏅 Badge earned: ${b.icon} ${b.name}!` : "";
+}
+function grantCosmetic(st: CharState, cosmeticId: string): string {
+  if (st.cosmetics.includes(cosmeticId)) return "";
+  st.cosmetics.push(cosmeticId);
+  const c = COSMETICS.find((x) => x.id === cosmeticId);
+  return c ? ` 🎀 Cosmetic unlocked: ${c.icon} ${c.name} (equip it in Shop → Cosmetics)!` : "";
+}
+// Dynamic NPC pricing from real supply/demand: merchant buys in the last
+// 7 days raise the buy price (cap +30%), marketplace supply lowers it
+// (cap -10%); heavy selling to the merchant lowers the sell price (cap -30%).
+// Admin npc_price_pct scales buy prices. All inputs are real ledger/listing rows.
+async function dynamicPrices(db: Db, cfg: EconomyConfig) {
+  const since = Date.now() - 7 * 24 * 3600_000;
+  const ledgerRows = await db.select().from(schema.ledger);
+  const buys = new Map<string, number>(); const sells = new Map<string, number>();
+  for (const l of ledgerRows) {
+    if (l.createdAt.getTime() < since) continue;
+    if (l.note.startsWith("Bought ")) buys.set(l.note.slice(7), (buys.get(l.note.slice(7)) ?? 0) + 1);
+    if (l.note.startsWith("Sold ")) sells.set(l.note.slice(5), (sells.get(l.note.slice(5)) ?? 0) + 1);
+  }
+  const listingRows = await db.select().from(schema.listings);
+  const supply = new Map<string, number>(); const listingPrices = new Map<string, number[]>();
+  for (const l of listingRows) {
+    supply.set(l.itemId, (supply.get(l.itemId) ?? 0) + l.qty);
+    listingPrices.set(l.itemId, [...(listingPrices.get(l.itemId) ?? []), l.price]);
+  }
+  const shop = SHOP.map((entry) => {
+    const def = ITEMS[entry.item];
+    const demand = def ? buys.get(def.name) ?? 0 : 0;
+    const sup = supply.get(entry.item) ?? 0;
+    const factor = (cfg.npcPct / 100) * (1 + Math.min(0.3, demand * 0.02) - Math.min(0.1, sup * 0.01));
+    // Phase 8: floor the dynamic buy price above the merchant sell price so
+    // admin price settings can never create a buy->sell infinite-gold loop.
+    return { item: entry.item, base: entry.price,
+      price: Math.max((def?.sell ?? 0) + 1, Math.round(entry.price * factor)), demand, supply: sup };
+  });
+  const sellPrices: Record<string, number> = {};
+  for (const def of Object.values(ITEMS)) {
+    const sold = sells.get(def.name) ?? 0;
+    sellPrices[def.id] = Math.max(1, Math.floor(def.sell * Math.max(0.7, 1 - Math.min(0.3, sold * 0.02))));
+  }
+  const market = [...supply.entries()].map(([item, qty]) => {
+    const prices = listingPrices.get(item) ?? [];
+    return { item, supply: qty, listings: prices.length,
+      avgPrice: prices.length ? Math.round(prices.reduce((a, b) => a + b, 0) / prices.length) : 0,
+      npcSell: sellPrices[item] ?? 0, demand7d: buys.get(ITEMS[item]?.name ?? "") ?? 0 };
+  }).sort((a, b) => b.supply - a.supply);
+  return { shop, sellPrices, market };
+}
+// Community goals (Tree Festival + Gift Factory): shared progress, per-hero
+// contribution rows, completion payout exactly once per contributor.
+async function ensureCommunityGoal(db: Db, kind: "tree" | "factory") {
+  const def = COMMUNITY_GOALS[kind];
+  const rows = await db.select().from(schema.communityGoals)
+    .where(eq(schema.communityGoals.kind, kind)).orderBy(desc(schema.communityGoals.id)).limit(1);
+  let goal = rows[0] ?? null;
+  if (!goal || goal.status !== "active") {
+    const cycle = (goal?.cycle ?? 0) + 1;
+    const inserted = await db.insert(schema.communityGoals).values({
+      kind, cycle, name: `${def.name} · Cycle ${cycle}`, goal: def.goal, progress: 0, status: "active",
+    }).returning();
+    goal = inserted[0] ?? null;
+  }
+  return goal;
+}
+async function addCommunityProgress(
+  db: Db, account: Account, char: { id: number; version: number; st: CharState },
+  kind: "tree" | "factory", points: number,
+): Promise<string> {
+  const def = COMMUNITY_GOALS[kind];
+  const goal = await ensureCommunityGoal(db, kind);
+  if (!goal) return "";
+  const contrib = await db.select().from(schema.communityContributions)
+    .where(and(eq(schema.communityContributions.goalId, goal.id),
+      eq(schema.communityContributions.accountId, account.id))).limit(1);
+  if (contrib[0]) {
+    await db.update(schema.communityContributions)
+      .set({ amount: contrib[0].amount + points, heroName: char.st.name, updatedAt: new Date() })
+      .where(and(eq(schema.communityContributions.goalId, goal.id),
+        eq(schema.communityContributions.accountId, account.id)));
+  } else {
+    await db.insert(schema.communityContributions).values({
+      goalId: goal.id, accountId: account.id, heroName: char.st.name, amount: points,
+    });
+  }
+  if (await guildOf(db, account.id)) bump(char.st, "guild_contrib");
+  bump(char.st, kind === "tree" ? "tree_contribute" : "factory_contribute");
+  const newProgress = goal.progress + points;
+  let msg = ` ${def.icon} ${def.name}: ${Math.min(newProgress, goal.goal)}/${goal.goal}.`;
+  if (newProgress >= goal.goal) {
+    await db.update(schema.communityGoals)
+      .set({ progress: newProgress, status: "complete", completedAt: new Date() })
+      .where(eq(schema.communityGoals.id, goal.id));
+    const all = await db.select().from(schema.communityContributions)
+      .where(eq(schema.communityContributions.goalId, goal.id));
+    for (const row of all) {
+      if (row.rewarded === 1) continue;
+      const hero = row.accountId === account.id ? char : await loadChar(db, row.accountId);
+      if (!hero) continue;
+      const gold = 80 + Math.min(320, row.amount * 10);
+      await gainGold(db, row.accountId, hero.id, hero.st, gold, `${def.name} completion reward`);
+      const badgeMsg = awardBadge(hero.st, kind === "tree" ? "badge_tree" : "badge_factory");
+      if (row.accountId === account.id) msg += badgeMsg;
+      if (row.accountId !== account.id) await saveChar(db, hero);
+      await db.update(schema.communityContributions).set({ rewarded: 1 })
+        .where(and(eq(schema.communityContributions.goalId, goal.id),
+          eq(schema.communityContributions.accountId, row.accountId)));
+    }
+    await db.insert(schema.chatLog).values({
+      sender: "Festival Host Juniper 🎪", channel: "global",
+      text: `🎉 ${def.name} complete! ${all.length} hero(es) shared the reward. A new cycle has begun.`,
+    });
+    await audit(db, account.id, `community_${kind}_complete`, goal.name);
+    msg += ` 🎉 GOAL COMPLETE! Every contributor was paid by share.`;
+  } else {
+    await db.update(schema.communityGoals).set({ progress: newProgress })
+      .where(eq(schema.communityGoals.id, goal.id));
+  }
+  return msg;
+}
+
+// ---- Phase 5 zone discovery / progression helpers ----
+// Entering a new zone grants exploration XP once (server-side). Locked
+// zones (mine depths, dungeon, atelier...) reject entry until the skill
+// requirement is met, but a hero can always walk back to an equal/shallower
+// zone so travel spawn points can never trap anyone.
+function discoverZone(st: CharState): string {
+  const zone = zoneAt(st.world, st.x, st.y);
+  if (!zone || st.discoveredZones.includes(zone.id) || !zoneRequirementMet(st, zone)) return "";
+  st.discoveredZones.push(zone.id);
+  bump(st, "explore_zone");
+  bump(st, `explore_${zone.world}`);
+  const lvl = gainXp(st, "exploration", 15);
+  return ` 🗺️ Discovered ${zone.icon} ${zone.name}! +15 exploration XP.${lvl}`;
+}
+function zoneEntryError(st: CharState, x: number, y: number): string | null {
+  const target = zoneAt(st.world, x, y);
+  if (!target || st.discoveredZones.includes(target.id) || zoneRequirementMet(st, target)) return null;
+  const current = zoneAt(st.world, st.x, st.y);
+  if (current && current.reqSkill === target.reqSkill
+    && (current.reqLevel ?? 0) >= (target.reqLevel ?? 0)) return null;
+  return `${target.icon} ${target.name} needs ${target.reqSkill} level ${target.reqLevel} (you are ${levelForXp(st.skills[target.reqSkill ?? "exploration"] ?? 0)}).`;
+}
+function zoneGateFor(st: CharState, world: string, x: number, y: number): string | null {
+  const zone: ZoneDef | null = zoneAt(world, x, y);
+  if (!zone || zoneRequirementMet(st, zone)) return null;
+  return `${zone.icon} ${zone.name} needs ${zone.reqSkill} level ${zone.reqLevel} (you are ${levelForXp(st.skills[zone.reqSkill ?? "exploration"] ?? 0)}).`;
+}
+
+// ---- Phase 4 multiplayer helpers ----
+// Transport note: this runtime exposes request/response server actions only
+// (no WebSocket channel), so clients heartbeat-sync every ~2s against the
+// shared server database. All state below is server-authoritative.
+export const PRESENCE_TTL_MS = 15_000;
+const BOSS_DURATION_MS = 10 * 60_000;
+const BOSS_COOLDOWN_MS = 5 * 60_000;
+const BOSS_HIT_COOLDOWN_MS = 2_500;
+const BOSS_MAX_PARTICIPANTS = 20;
+
+type HeroInfo = { accountId: number; id: number; st: CharState };
+async function allHeroes(db: Db): Promise<HeroInfo[]> {
+  const rows = await db.select().from(schema.characters);
+  return rows.filter((r) => r.accountId !== null)
+    .map((r) => ({ accountId: r.accountId as number, id: r.id, st: normalizeCharacter(JSON.parse(r.state) as CharState) }));
+}
+async function heroByAccount(db: Db, accountId: number): Promise<HeroInfo | null> {
+  const char = await loadChar(db, accountId);
+  return char ? { accountId, id: char.id, st: char.st } : null;
+}
+async function findHeroByName(db: Db, name: string): Promise<HeroInfo | null> {
+  const heroes = await allHeroes(db);
+  return heroes.find((h) => h.st.name.toLowerCase() === name.trim().toLowerCase()) ?? null;
+}
+async function onlineMap(db: Db): Promise<Map<number, typeof schema.presence.$inferSelect>> {
+  const rows = await db.select().from(schema.presence);
+  const now = Date.now();
+  return new Map(rows.filter((r) => now - r.updatedAt.getTime() < PRESENCE_TTL_MS)
+    .map((r) => [r.accountId, r]));
+}
+async function guildOf(db: Db, accountId: number) {
+  const rows = await db.select().from(schema.guildMembers)
+    .where(eq(schema.guildMembers.accountId, accountId)).limit(1);
+  const member = rows[0];
+  if (!member) return null;
+  const grows = await db.select().from(schema.guilds).where(eq(schema.guilds.id, member.guildId)).limit(1);
+  return grows[0] ? { guild: grows[0], member } : null;
+}
+async function partyOf(db: Db, accountId: number) {
+  const rows = await db.select().from(schema.partyMembers)
+    .where(eq(schema.partyMembers.accountId, accountId)).limit(1);
+  const member = rows[0];
+  if (!member) return null;
+  const prows = await db.select().from(schema.parties).where(eq(schema.parties.id, member.partyId)).limit(1);
+  return prows[0] ? { party: prows[0], member } : null;
+}
+async function blockedIds(db: Db, accountId: number): Promise<Set<number>> {
+  const rows = await db.select().from(schema.blocks).where(eq(schema.blocks.blockerId, accountId));
+  return new Set(rows.map((r) => r.blockedId));
+}
+async function activeMute(db: Db, accountId: number) {
+  const rows = await db.select().from(schema.chatMutes)
+    .where(eq(schema.chatMutes.accountId, accountId)).limit(1);
+  const mute = rows[0];
+  return mute && mute.mutedUntil.getTime() > Date.now() ? mute : null;
+}
+function heroSummary(h: HeroInfo, online: Map<number, typeof schema.presence.$inferSelect>,
+  guildName: string | null, meId: number) {
+  const p = online.get(h.accountId);
+  return {
+    accountId: h.accountId, name: h.st.name,
+    world: p?.world ?? h.st.world, x: p?.x ?? h.st.x, y: p?.y ?? h.st.y,
+    anim: p?.anim ?? "idle",
+    outfit: h.st.outfit, hair: h.st.hair, pet: h.st.pet,
+    equipment: h.st.equipment,
+    totalLevel: totalLevel(h.st), combatLevel: levelForXp(h.st.skills.combat ?? 0),
+    hp: h.st.hp, maxHp: h.st.maxHp,
+    guild: guildName, online: !!p, isYou: h.accountId === meId,
+    lastSeenAt: p ? p.updatedAt.toISOString() : null,
+  };
+}
+
+async function multiplayerState(db: Db, account: Account, duplicate = false) {
+  const me = await heroByAccount(db, account.id);
+  const heroes = await allHeroes(db);
+  const online = await onlineMap(db);
+  const guildRows = await db.select().from(schema.guilds);
+  const guildMemberRows = await db.select().from(schema.guildMembers);
+  const guildNameOf = (accountId: number) => {
+    const m = guildMemberRows.find((g) => g.accountId === accountId);
+    return m ? guildRows.find((g) => g.id === m.guildId)?.name ?? null : null;
+  };
+  const byId = new Map(heroes.map((h) => [h.accountId, h]));
+  const summary = (accountId: number) => {
+    const h = byId.get(accountId);
+    return h ? heroSummary(h, online, guildNameOf(accountId), account.id)
+      : { accountId, name: "Unknown hero", world: "village", x: 7, y: 7, anim: "idle",
+          outfit: "red", hair: "brown", pet: "penguin", equipment: {}, totalLevel: 9,
+          combatLevel: 1, hp: 100, maxHp: 100, guild: null, online: online.has(accountId),
+          isYou: accountId === account.id, lastSeenAt: null };
+  };
+
+  const players = heroes.map((h) => summary(h.accountId))
+    .sort((a, b) => Number(b.online) - Number(a.online) || b.totalLevel - a.totalLevel);
+
+  // Chat visible to me, honouring channel scope + my mute/block list.
+  const hidden = await blockedIds(db, account.id);
+  const myGuild = await guildOf(db, account.id);
+  const myParty = await partyOf(db, account.id);
+  const chatRows = await db.select().from(schema.chatLog).orderBy(desc(schema.chatLog.id)).limit(300);
+  const chat = chatRows.filter((c) => {
+    if (c.accountId !== null && c.accountId !== account.id && hidden.has(c.accountId)) return false;
+    if (c.channel === "global") return true;
+    if (c.channel === "local") return c.accountId === account.id || (me !== null && c.world === me.st.world);
+    if (c.channel === "guild") return myGuild !== null && c.guildId === myGuild.guild.id;
+    if (c.channel === "party") return myParty !== null && c.partyId === myParty.party.id;
+    if (c.channel === "private") return c.accountId === account.id || c.recipientAccountId === account.id;
+    return true;
+  }).slice(0, 80).reverse().map((c) => ({
+    id: c.id, sender: c.sender, text: c.text, at: c.createdAt.toISOString(),
+    channel: c.channel, world: c.world, accountId: c.accountId,
+    recipientAccountId: c.recipientAccountId,
+    recipientName: c.recipientAccountId ? byId.get(c.recipientAccountId)?.st.name ?? null : null,
+    mine: c.accountId === account.id,
+  }));
+
+  const friendRows = await db.select().from(schema.friendships);
+  const mine = friendRows.filter((f) => f.requesterId === account.id || f.addresseeId === account.id);
+  const friends = mine.filter((f) => f.status === "accepted")
+    .map((f) => summary(f.requesterId === account.id ? f.addresseeId : f.requesterId));
+  const friendRequests = mine.filter((f) => f.status === "pending" && f.addresseeId === account.id)
+    .map((f) => ({ id: f.id, from: summary(f.requesterId), at: f.createdAt.toISOString() }));
+  const friendSent = mine.filter((f) => f.status === "pending" && f.requesterId === account.id)
+    .map((f) => ({ id: f.id, to: summary(f.addresseeId) }));
+
+  let party: unknown = null;
+  if (myParty) {
+    const members = await db.select().from(schema.partyMembers)
+      .where(eq(schema.partyMembers.partyId, myParty.party.id));
+    party = {
+      id: myParty.party.id, leaderId: myParty.party.leaderId,
+      members: members.map((m) => ({ ...summary(m.accountId), leader: m.accountId === myParty.party.leaderId })),
+    };
+  }
+  const partyInviteRows = await db.select().from(schema.partyInvites)
+    .where(and(eq(schema.partyInvites.toId, account.id), eq(schema.partyInvites.status, "pending")));
+  const partyInvites = partyInviteRows
+    .filter((i) => Date.now() - i.createdAt.getTime() < 10 * 60_000)
+    .map((i) => ({ id: i.id, partyId: i.partyId, from: summary(i.fromId), at: i.createdAt.toISOString() }));
+
+  let guild: unknown = null;
+  if (myGuild) {
+    const members = guildMemberRows.filter((m) => m.guildId === myGuild.guild.id);
+    const memberHeroes = members.map((m) => byId.get(m.accountId)).filter((h): h is HeroInfo => !!h);
+    const totals = {
+      quests: memberHeroes.reduce((s, h) => s + h.st.doneQuests.length, 0),
+      bossWins: memberHeroes.reduce((s, h) => s + (h.st.counters.boss_win ?? 0), 0),
+      gathered: memberHeroes.reduce((s, h) => s + (h.st.counters.gather_total ?? 0), 0),
+      totalXp: memberHeroes.reduce((s, h) => s + Object.values(h.st.skills).reduce((a, v) => a + v, 0), 0),
+    };
+    guild = {
+      id: myGuild.guild.id, name: myGuild.guild.name, description: myGuild.guild.description,
+      leaderId: myGuild.guild.leaderId, myRole: myGuild.member.role, totals,
+      achievements: [
+        { id: "g_quests25", name: "Questing Guild", icon: "📜", progress: totals.quests, target: 25 },
+        { id: "g_boss5", name: "Dragon Hunters", icon: "🐉", progress: totals.bossWins, target: 5 },
+        { id: "g_gather500", name: "Harvest Guild", icon: "🌲", progress: totals.gathered, target: 500 },
+        { id: "g_members5", name: "Growing Family", icon: "🎄", progress: members.length, target: 5 },
+      ],
+      members: members.map((m) => ({ ...summary(m.accountId), role: m.role })),
+    };
+  }
+  const guildInviteRows = await db.select().from(schema.guildInvites)
+    .where(and(eq(schema.guildInvites.toId, account.id), eq(schema.guildInvites.status, "pending")));
+  const guildInvites = guildInviteRows.map((i) => ({
+    id: i.id, guildId: i.guildId,
+    guildName: guildRows.find((g) => g.id === i.guildId)?.name ?? "Guild",
+    from: summary(i.fromId), at: i.createdAt.toISOString(),
+  }));
+  const guildLeaderboard = guildRows.map((g) => {
+    const members = guildMemberRows.filter((m) => m.guildId === g.id);
+    const memberHeroes = members.map((m) => byId.get(m.accountId)).filter((h): h is HeroInfo => !!h);
+    return {
+      id: g.id, name: g.name, description: g.description, members: members.length,
+      totalXp: memberHeroes.reduce((s, h) => s + Object.values(h.st.skills).reduce((a, v) => a + v, 0), 0),
+      bossWins: memberHeroes.reduce((s, h) => s + (h.st.counters.boss_win ?? 0), 0),
+      quests: memberHeroes.reduce((s, h) => s + h.st.doneQuests.length, 0),
+      mine: myGuild?.guild.id === g.id,
+    };
+  }).sort((a, b) => b.totalXp - a.totalXp).slice(0, 20);
+
+  // Cooperative bosses (Phase 5: one per region that has one): expire stale
+  // encounters lazily, report the latest encounter per boss.
+  const partyMemberIds = myParty
+    ? (await db.select().from(schema.partyMembers)
+        .where(eq(schema.partyMembers.partyId, myParty.party.id))).map((m) => m.accountId)
+    : [];
+  const allEncounters = await db.select().from(schema.bossEncounters)
+    .orderBy(desc(schema.bossEncounters.id)).limit(40);
+  const bosses: unknown[] = [];
+  for (const def of COOP_BOSSES) {
+    let encounter = allEncounters.find((e) => e.bossId === def.id) ?? null;
+    if (encounter && encounter.status === "active" && encounter.endsAt.getTime() < Date.now()) {
+      await db.update(schema.bossEncounters).set({ status: "expired" })
+        .where(eq(schema.bossEncounters.id, encounter.id));
+      encounter = { ...encounter, status: "expired" };
+    }
+    if (!encounter) continue;
+    const damageRows = await db.select().from(schema.bossDamage)
+      .where(eq(schema.bossDamage.encounterId, encounter.id));
+    bosses.push({
+      id: encounter.id, bossId: def.id, name: def.name, icon: def.icon, world: def.world,
+      status: encounter.status, hp: Math.max(0, encounter.hp), maxHp: encounter.maxHp,
+      startedAt: encounter.startedAt.toISOString(), endsAt: encounter.endsAt.toISOString(),
+      defeatedAt: encounter.defeatedAt?.toISOString() ?? null,
+      cooldownUntil: encounter.defeatedAt
+        ? new Date(encounter.defeatedAt.getTime() + BOSS_COOLDOWN_MS).toISOString() : null,
+      participants: damageRows.map((d) => ({
+        accountId: d.accountId, name: d.heroName, damage: d.damage, hits: d.hits,
+        rewarded: d.rewarded === 1, online: online.has(d.accountId),
+        inMyParty: partyMemberIds.includes(d.accountId),
+      })).sort((a, b) => b.damage - a.damage),
+      myDamage: damageRows.find((d) => d.accountId === account.id)?.damage ?? 0,
+      partyDamage: damageRows.filter((d) => partyMemberIds.includes(d.accountId))
+        .reduce((s, d) => s + d.damage, 0),
+    });
+  }
+  const boss = (bosses as { bossId: string }[]).find((b) => b.bossId === "ice_dragon_coop")
+    ?? bosses[0] ?? null;
+
+  const blockRows = await db.select().from(schema.blocks).where(eq(schema.blocks.blockerId, account.id));
+  const mute = await activeMute(db, account.id);
+  return {
+    serverTime: new Date().toISOString(),
+    duplicate,
+    onlineCount: players.filter((p) => p.online).length,
+    players, chat, friends, friendRequests, friendSent,
+    party, partyInvites, guild, guildInvites, guildLeaderboard, boss, bosses,
+    blocks: blockRows.map((b) => ({ accountId: b.blockedId, kind: b.kind, name: byId.get(b.blockedId)?.st.name ?? "Unknown hero" })),
+    mutedUntil: mute ? mute.mutedUntil.toISOString() : null,
+  };
+}
+
+async function fullState(ctx: Ctx, account: Account | null) {
+  const db = ctx.db<typeof schema>();
+  const questsAll = await mergedQuests(db);
+  const achievementsAll = await mergedAchievements(db);
+  const cosmeticsAll = await mergedCosmetics(db);
+  const customEventRows = await db.select().from(schema.customEvents);
+  const wcfg = await worldConfig(db);
+  const catalog = {
+    items: ITEMS, worlds: WORLDS, nodes: NODES, monsters: MONSTERS, npcs: await mergedNpcs(db),
+    recipes: RECIPES, shop: SHOP,
+    quests: questsAll.filter((q) => q.active),
+    events: EVENTS, achievements: achievementsAll.filter((a) => a.active),
+    zones: ZONES, coopBosses: COOP_BOSSES, dungeonStages: DUNGEON_STAGES,
+    trialCheckpoints: TRIAL_CHECKPOINTS, workshopUpgrades: WORKSHOP_UPGRADES,
+    // Phase 6 catalog (gift spot coordinates are never sent to the client)
+    seasonEvents: SEASON_EVENTS, twelveDays: TWELVE_DAYS,
+    giftSpots: GIFT_SPOTS.map(({ x: _x, y: _y, ...rest }) => rest),
+    expedition: EXPEDITION, dragonTiers: DRAGON_TIERS, snowballTiers: SNOWBALL_TIERS,
+    guildTiers: GUILD_TIERS, cosmetics: cosmeticsAll.filter((c) => c.available), badges: EVENT_BADGES,
+    communityGoals: COMMUNITY_GOALS, chainPrep: CHAIN_PREP,
+  };
+  if (!account) {
+    const legacy = await db.select().from(schema.characters)
+      .where(isNull(schema.characters.accountId)).limit(1);
+    const acctCount = (await db.select().from(schema.accounts)).length;
+    return {
+      character: null, listings: [], chat: [], settings: {}, catalog,
+      account: null, others: [], leaderboard: [], phase5: null, phase6: null,
+      phase7: { maintenance: wcfg.maintenance, maintenanceMessage: wcfg.maintenanceMessage, customEvents: [] },
+      phase8: { ...(await betaStatus(db)), myTickets: [] },
+      legacyAvailable: legacy.length > 0 && acctCount === 0,
+      accountCount: acctCount,
+    };
+  }
+  const char = await loadChar(db, account.id);
+  const listings = await db.select().from(schema.listings).orderBy(desc(schema.listings.id));
+  const chat = await db.select().from(schema.chatLog).orderBy(desc(schema.chatLog.id)).limit(60);
+  const settingRows = await db.select().from(schema.settings);
+  const settings: Record<string, string> = {};
+  for (const r of settingRows) {
+    if (r.key.startsWith("event_") || r.key === "maintenance_mode") settings[r.key] = r.value;
+  }
+
+  const allChars = await db.select().from(schema.characters);
+  const online = await onlineMap(db);
+  const guildRows = await db.select().from(schema.guilds);
+  const guildMemberRows = await db.select().from(schema.guildMembers);
+  const parsed = allChars.map((row) => ({
+    accountId: row.accountId, st: normalizeCharacter(JSON.parse(row.state) as CharState),
+  }));
+  const others = parsed
+    .filter((p) => p.accountId !== null && p.accountId !== account.id)
+    .map((p) => {
+      const pres = p.accountId !== null ? online.get(p.accountId) : undefined;
+      const gm = guildMemberRows.find((g) => g.accountId === p.accountId);
+      return {
+        accountId: p.accountId, name: p.st.name,
+        world: pres?.world ?? p.st.world, x: pres?.x ?? p.st.x, y: pres?.y ?? p.st.y,
+        anim: pres?.anim ?? "idle",
+        outfit: p.st.outfit, hair: p.st.hair, pet: p.st.pet,
+        equipment: p.st.equipment,
+        totalLevel: totalLevel(p.st), combatLevel: levelForXp(p.st.skills.combat ?? 0),
+        guild: gm ? guildRows.find((g) => g.id === gm.guildId)?.name ?? null : null,
+        online: !!pres,
+      };
+    });
+  const leaderboard = parsed
+    .map((p) => ({
+      accountId: p.accountId,
+      name: p.st.name,
+      totalXp: Object.values(p.st.skills).reduce((s, v) => s + v, 0),
+      totalLevel: totalLevel(p.st),
+      combat: levelForXp(p.st.skills.combat ?? 0),
+      mining: levelForXp(p.st.skills.mining ?? 0),
+      woodcutting: levelForXp(p.st.skills.woodcutting ?? 0),
+      fishing: levelForXp(p.st.skills.fishing ?? 0),
+      crafting: levelForXp(p.st.skills.crafting ?? 0),
+      quests: p.st.doneQuests.length,
+      bossWins: p.st.counters.boss_win ?? 0,
+      eventPoints: (p.st.counters.deliver_present ?? 0) + (p.st.counters.contribute_decoration ?? 0),
+      goldEarned: p.st.counters.gold_earned ?? 0,
+      arenaWins: p.st.counters.arena_win ?? 0,
+      arenaRating: p.st.arenaRating,
+      snowballWins: p.st.counters.snowball_win ?? 0,
+      bestTrialMs: p.st.bestTrialMs,
+      dungeonClears: p.st.counters.dungeon_clear ?? 0,
+      deliveries: p.st.counters.delivery_done ?? 0,
+      zonesDiscovered: p.st.discoveredZones.length,
+      isYou: p.accountId === account.id,
+    }))
+    .sort((a, b) => b.totalXp - a.totalXp)
+    .slice(0, 25);
+  // Phase 5 shared state: cooperative workshop project, arena queue/match,
+  // seasonal arena rankings and guild competition standings (real rows only).
+  const projectRows = await db.select().from(schema.workshopProjects)
+    .orderBy(desc(schema.workshopProjects.id)).limit(1);
+  const project = projectRows[0] ?? null;
+  const contribRows = project
+    ? await db.select().from(schema.workshopContributions)
+        .where(eq(schema.workshopContributions.projectId, project.id))
+    : [];
+  const queueRows = await db.select().from(schema.arenaQueue);
+  const matchRows = await db.select().from(schema.arenaMatches)
+    .orderBy(desc(schema.arenaMatches.id)).limit(20);
+  const myMatch = matchRows.find((m) => m.status === "active"
+    && (m.aId === account.id || m.bId === account.id)) ?? null;
+  const guildArena = guildRows.map((g) => {
+    const members = guildMemberRows.filter((m) => m.guildId === g.id);
+    const heroes = members.map((m) => parsed.find((p) => p.accountId === m.accountId))
+      .filter((p): p is NonNullable<typeof p> => !!p);
+    return {
+      id: g.id, name: g.name, members: members.length,
+      arenaWins: heroes.reduce((s, h) => s + (h.st.counters.arena_win ?? 0), 0),
+      snowballWins: heroes.reduce((s, h) => s + (h.st.counters.snowball_win ?? 0), 0),
+      dungeonClears: heroes.reduce((s, h) => s + (h.st.counters.dungeon_clear ?? 0), 0),
+    };
+  }).sort((a, b) => b.arenaWins - a.arenaWins || b.snowballWins - a.snowballWins).slice(0, 20);
+  const phase5 = {
+    project: project ? {
+      id: project.id, cycle: project.cycle, name: project.name, goal: project.goal,
+      progress: project.progress, status: project.status,
+      contributors: contribRows.map((c) => ({
+        accountId: c.accountId, name: c.heroName, amount: c.amount, mine: c.accountId === account.id,
+      })).sort((a, b) => b.amount - a.amount),
+      myContribution: contribRows.find((c) => c.accountId === account.id)?.amount ?? 0,
+    } : null,
+    arenaQueue: queueRows.map((q) => ({
+      accountId: q.accountId, name: q.heroName, rating: q.rating, mine: q.accountId === account.id,
+    })),
+    arenaMatch: myMatch ? {
+      id: myMatch.id, round: myMatch.round, status: myMatch.status,
+      aName: myMatch.aName, bName: myMatch.bName,
+      aScore: myMatch.aScore, bScore: myMatch.bScore,
+      iAmA: myMatch.aId === account.id,
+      myChoice: myMatch.aId === account.id ? myMatch.aChoice : myMatch.bChoice,
+      opponentChoiceLocked: (myMatch.aId === account.id ? myMatch.bChoice : myMatch.aChoice) !== null,
+      winnerId: myMatch.winnerId,
+    } : null,
+    arenaRankings: [...leaderboard]
+      .sort((a, b) => b.arenaRating - a.arenaRating || b.arenaWins - a.arenaWins).slice(0, 15),
+    trialRankings: leaderboard.filter((l) => l.bestTrialMs > 0)
+      .sort((a, b) => a.bestTrialMs - b.bestTrialMs).slice(0, 15),
+    guildArena,
+  };
+  // Phase 6: economy summary (aggregates only), dynamic prices, community
+  // goals, my transaction history / claims / purchases. Real rows only.
+  const cfg = await economyConfig(db);
+  const prices = await dynamicPrices(db, cfg);
+  const allLedger = await db.select().from(schema.ledger);
+  const nowMs = Date.now();
+  const windowStats = (days: number) => {
+    const rows = allLedger.filter((l) => l.createdAt.getTime() >= nowMs - days * 24 * 3600_000);
+    return {
+      earned: rows.filter((l) => l.amount > 0).reduce((sum, l) => sum + l.amount, 0),
+      spent: rows.filter((l) => l.amount < 0).reduce((sum, l) => sum - l.amount, 0),
+      transactions: rows.length,
+    };
+  };
+  const balances = parsed.map((pp) => pp.st.gold).sort((a, b) => a - b);
+  const circulation = balances.reduce((a, b) => a + b, 0);
+  const w7 = windowStats(7); const w30 = windowStats(30);
+  const marketTx = await db.select().from(schema.marketTransactions);
+  const completedTx = marketTx.filter((t) => t.status === "completed");
+  const goalState = async (kind: "tree" | "factory") => {
+    const goal = await ensureCommunityGoal(db, kind);
+    if (!goal) return null;
+    const rows = await db.select().from(schema.communityContributions)
+      .where(eq(schema.communityContributions.goalId, goal.id));
+    return {
+      id: goal.id, kind, cycle: goal.cycle, name: goal.name, goal: goal.goal,
+      progress: goal.progress, status: goal.status,
+      contributors: rows.map((c) => ({ accountId: c.accountId, name: c.heroName, amount: c.amount, mine: c.accountId === account.id }))
+        .sort((a, b) => b.amount - a.amount),
+      myContribution: rows.find((c) => c.accountId === account.id)?.amount ?? 0,
+    };
+  };
+  const myLedger = allLedger.filter((l) => l.accountId === account.id)
+    .sort((a, b) => b.id - a.id).slice(0, 30);
+  const myClaims = (await db.select().from(schema.rewardClaims)
+    .where(eq(schema.rewardClaims.accountId, account.id)).orderBy(desc(schema.rewardClaims.id)).limit(30));
+  const myPurchases = (await db.select().from(schema.purchases)
+    .where(eq(schema.purchases.accountId, account.id)).orderBy(desc(schema.purchases.id)).limit(30));
+  const activeSponsors = (await db.select().from(schema.sponsorships))
+    .filter((sp) => sp.status === "active")
+    .map((sp) => ({ id: sp.id, brand: sp.brand }));
+  const phase6 = {
+    config: cfg,
+    shopPrices: prices.shop, sellPrices: prices.sellPrices, marketSupply: prices.market,
+    economy: {
+      circulation, heroes: balances.length,
+      averageBalance: balances.length ? Math.round(circulation / balances.length) : 0,
+      medianBalance: balances.length ? balances[Math.floor(balances.length / 2)] ?? 0 : 0,
+      earned7d: w7.earned, spent7d: w7.spent, net7d: w7.earned - w7.spent,
+      earned30d: w30.earned, spent30d: w30.spent, net30d: w30.earned - w30.spent,
+      inflation7dPct: circulation > 0 ? Math.round(((w7.earned - w7.spent) / circulation) * 1000) / 10 : 0,
+      transactions: allLedger.length,
+      marketVolume: completedTx.reduce((sum, t) => sum + t.price, 0),
+      marketFees: completedTx.reduce((sum, t) => sum + t.fee, 0),
+      marketSales: completedTx.length,
+    },
+    treeGoal: await goalState("tree"),
+    factoryGoal: await goalState("factory"),
+    myLedger: myLedger.map((l) => ({ id: l.id, kind: l.kind, amount: l.amount, note: l.note, balanceAfter: l.balanceAfter, at: l.createdAt.toISOString() })),
+    myClaims: myClaims.map((c) => ({ id: c.id, key: c.claimKey, kind: c.kind, detail: c.detail, gold: c.gold, at: c.createdAt.toISOString() })),
+    myPurchases: myPurchases.map((pp) => ({ id: pp.id, cosmeticId: pp.cosmeticId, priceGold: pp.priceGold, status: pp.status, at: pp.createdAt.toISOString() })),
+    activeSponsors,
+    revenue: await (async () => {
+      const payments = await db.select().from(schema.sponsorPayments);
+      const byCurrency: Record<string, number> = {};
+      for (const pp of payments) byCurrency[pp.currency] = (byCurrency[pp.currency] ?? 0) + pp.amountMinor;
+      const totals = Object.entries(byCurrency).map(([currency, minor]) => ({ currency, amount: minor / 100 }));
+      return { realMoneyReceived: totals, currency: null as string | null,
+        note: payments.length === 0
+          ? "No payment provider is connected and no verified sponsorship payments are recorded. Cosmetics cost SNOW GOLD earned in-game; real-money revenue is $0."
+          : "Verified revenue is staff-recorded sponsorship payments only. No payment provider is connected; cosmetics cost SNOW GOLD earned in-game." };
+    })(),
+  };
+  const mySessions = await db.select().from(schema.sessions)
+    .where(eq(schema.sessions.accountId, account.id));
+  const myTickets = (await db.select().from(schema.supportTickets)
+    .where(eq(schema.supportTickets.accountId, account.id))
+    .orderBy(desc(schema.supportTickets.id)).limit(20))
+    .map((t) => ({ id: t.id, kind: t.kind, category: t.category, title: t.title,
+      detail: t.detail, status: t.status, staffReply: t.staffReply,
+      createdAt: t.createdAt.toISOString(), updatedAt: t.updatedAt.toISOString() }));
+
+  return {
+    character: char?.st ?? null,
+    listings: listings.map((l) => ({
+      id: l.id, item: l.itemId, qty: l.qty, price: l.price,
+      seller: l.sellerName ?? "Unknown hero", mine: l.accountId === account.id,
+    })),
+    chat: chat.filter((c) => c.channel === "global").reverse()
+      .map((c) => ({ id: c.id, sender: c.sender, text: c.text, at: c.createdAt.toISOString(), channel: c.channel })),
+    settings,
+    catalog,
+    account: {
+      username: account.username, role: staffRole(account) ?? account.role,
+      createdAt: account.createdAt.toISOString(),
+      lastLoginAt: account.lastLoginAt?.toISOString() ?? null,
+      sessionCount: mySessions.length,
+    },
+    others, leaderboard, phase5, phase6,
+    phase7: {
+      maintenance: wcfg.maintenance, maintenanceMessage: wcfg.maintenanceMessage,
+      myRole: staffRole(account),
+      customEvents: customEventRows.filter((e) => e.active === 1).map((e) => ({
+        id: e.id, name: e.name, icon: e.icon, desc: e.description, rules: e.rules,
+        counter: e.counter, target: e.target, gold: e.gold, itemId: e.itemId,
+        startsAt: e.startsAt.toISOString(), endsAt: e.endsAt.toISOString(),
+        live: Date.now() >= e.startsAt.getTime() && Date.now() <= e.endsAt.getTime(),
+      })),
+    },
+    phase8: { ...(await betaStatus(db)), myTickets },
+    legacyAvailable: false,
+    accountCount: (await db.select().from(schema.accounts)).length,
+  };
+}
+
+async function respond(ctx: Ctx, account: Account | null, out: Outcome) {
+  ctx.invalidateQueries();
+  return {
+    ok: out.ok, message: out.message,
+    state: out.noState ? null : await fullState(ctx, account),
+    sessionToken: out.sessionToken ?? null,
+    recoveryCode: out.recoveryCode ?? null,
+    mp: out.mp ?? null,
+  };
+}
+
+// Authenticated, serialized, rate-limited, idempotent action wrapper.
+async function guard(
+  ctx: Ctx, args: { sessionToken?: string; requestId?: string }, actionName: string,
+  fn: (db: Db, account: Account) => Promise<Outcome>,
+) {
+  return exclusive(async () => {
+    const db = ctx.db<typeof schema>();
+    const account = await resolveSession(db, args.sessionToken);
+    if (!account) {
+      return respond(ctx, null, { ok: false, message: "Please log in to play Christmas Kingdom." });
+    }
+    const group = actionName === "chat" ? "chat" : actionName === "sync" ? "sync" : "game";
+    const limit = group === "chat" ? 20 : group === "sync" ? 120 : 240;
+    if (rateLimited(`${account.id}:${group}`, limit, 60_000)) {
+      if (!rateLimited(`seclog:${account.id}`, 1, 300_000)) {
+        await securityEvent(db, account.id, "rate_limit", `${account.username} hit the ${group} rate limit (${actionName})`);
+      }
+      return respond(ctx, account, { ok: false, message: "Slow down a moment — too many actions at once." });
+    }
+    if (actionName !== "admin" && actionName !== "sync" && !staffRole(account)) {
+      const wcfg = await worldConfig(db);
+      if (wcfg.maintenance) {
+        return respond(ctx, account, { ok: false, message: `🛠️ ${wcfg.maintenanceMessage}` });
+      }
+    }
+    if (args.requestId && actionName !== "move" && actionName !== "sync") {
+      const prior = await db.select().from(schema.processedRequests)
+        .where(and(eq(schema.processedRequests.accountId, account.id),
+          eq(schema.processedRequests.requestId, args.requestId))).limit(1);
+      if (prior[0]) {
+        return respond(ctx, account, { ok: prior[0].ok === 1, message: prior[0].message });
+      }
+    }
+    const out = await fn(db, account);
+    if (args.requestId && actionName !== "move" && actionName !== "sync") {
+      await db.insert(schema.processedRequests).values({
+        accountId: account.id, requestId: args.requestId, action: actionName,
+        ok: out.ok ? 1 : 0, message: out.message.slice(0, 500),
+      }).catch(() => undefined);
+      await db.delete(schema.processedRequests)
+        .where(lt(schema.processedRequests.createdAt, new Date(Date.now() - 7 * 24 * 3600 * 1000)))
+        .catch(() => undefined);
+    }
+    // Account may have been deleted by the action itself (Phase 8 fix: the
+    // old check compared against a name that was never passed).
+    const stillValid = out.accountDeleted ? null : account;
+    return respond(ctx, stillValid, out);
+  });
+}
+
+const itemArg = z.object({ ...auth, item: z.string().min(1).max(40), qty: z.number().int().min(1).max(999).default(1) });
+const usernameArg = z.string().trim().min(3).max(20).regex(/^[A-Za-z0-9_]+$/, "Letters, numbers and underscores only.");
+const passwordArg = z.string().min(8).max(72);
+
+
+// ---- Phase 7 command center data builders (real rows only, permission-filtered) ----
+function toCsv(rows: Record<string, unknown>[]): string {
+  if (rows.length === 0) return "";
+  const headers = Object.keys(rows[0] ?? {});
+  const esc = (v: unknown) => {
+    let text = v === null || v === undefined ? "" : String(v);
+    // Phase 8: neutralise spreadsheet formula injection (=, +, -, @, tab, CR).
+    if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`;
+    return /[",\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+  };
+  return [headers.join(","), ...rows.map((r) => headers.map((h) => esc(r[h])).join(","))].join("\n");
+}
+
+async function integrityReport(db: Db) {
+  const accountRows = await db.select().from(schema.accounts);
+  const charRows = await db.select().from(schema.characters);
+  const claimRows = await db.select().from(schema.rewardClaims);
+  const listingRows = await db.select().from(schema.listings);
+  const sessionRows = await db.select().from(schema.sessions);
+  const presenceRows = await db.select().from(schema.presence);
+  const guildMemberRows = await db.select().from(schema.guildMembers);
+  const accountIds = new Set(accountRows.map((a) => a.id));
+  const checks: { check: string; ok: boolean; detail: string }[] = [];
+  const orphanChars = charRows.filter((c) => c.accountId !== null && !accountIds.has(c.accountId));
+  checks.push({ check: "Characters belong to accounts", ok: orphanChars.length === 0, detail: `${orphanChars.length} orphan character(s)` });
+  const negative = charRows.filter((c) => (normalizeCharacter(JSON.parse(c.state) as CharState).gold ?? 0) < 0);
+  checks.push({ check: "No negative SNOW GOLD balances", ok: negative.length === 0, detail: `${negative.length} hero(es) below zero` });
+  const claimKeys = new Map<string, number>();
+  for (const c of claimRows) claimKeys.set(`${c.accountId}:${c.claimKey}`, (claimKeys.get(`${c.accountId}:${c.claimKey}`) ?? 0) + 1);
+  const dupClaims = [...claimKeys.values()].filter((n) => n > 1).length;
+  checks.push({ check: "Reward claims unique per account+key", ok: dupClaims === 0, detail: `${dupClaims} duplicated claim key(s) of ${claimRows.length} claims` });
+  const badListings = listingRows.filter((l) => !ITEMS[l.itemId]);
+  checks.push({ check: "Marketplace listings reference real items", ok: badListings.length === 0, detail: `${badListings.length} invalid listing(s) of ${listingRows.length}` });
+  const expired = sessionRows.filter((s) => s.expiresAt.getTime() < Date.now());
+  checks.push({ check: "Expired sessions", ok: true, detail: `${expired.length} expired of ${sessionRows.length} sessions (rejected at login check)` });
+  const stalePresence = presenceRows.filter((pr) => Date.now() - pr.updatedAt.getTime() >= PRESENCE_TTL_MS);
+  checks.push({ check: "Presence freshness", ok: true, detail: `${presenceRows.length - stalePresence.length} live, ${stalePresence.length} stale (ignored after 15s)` });
+  const orphanMembers = guildMemberRows.filter((m) => !accountIds.has(m.accountId));
+  checks.push({ check: "Guild members belong to accounts", ok: orphanMembers.length === 0, detail: `${orphanMembers.length} orphan membership(s)` });
+  const supers = accountRows.filter((a) => staffRole(a) === "super_admin");
+  checks.push({ check: "At least one Super Admin", ok: supers.length >= 1, detail: `${supers.length} Super Admin account(s)` });
+  return { at: new Date().toISOString(), checks, healthy: checks.every((c) => c.ok) };
+}
+
+async function buildReport(db: Db, type: string): Promise<{ slug: string; title: string; note: string; rows: Record<string, unknown>[] }> {
+  const accountRows = await db.select().from(schema.accounts);
+  const charRows = await db.select().from(schema.characters);
+  const ledgerRows = await db.select().from(schema.ledger);
+  const sessionRows = await db.select().from(schema.sessions);
+  const chatRows = await db.select().from(schema.chatLog);
+  const claimRows = await db.select().from(schema.rewardClaims);
+  const marketRows = await db.select().from(schema.marketTransactions);
+  const purchaseRows = await db.select().from(schema.purchases);
+  const dayKey = (t: number) => new Date(t).toISOString().slice(0, 10);
+  const activeOn = (from: number, to: number) => {
+    const ids = new Set<number>();
+    for (const r of sessionRows) if (r.lastSeenAt.getTime() >= from && r.lastSeenAt.getTime() < to) ids.add(r.accountId);
+    for (const r of ledgerRows) if (r.accountId !== null && r.createdAt.getTime() >= from && r.createdAt.getTime() < to) ids.add(r.accountId);
+    for (const r of chatRows) if (r.accountId !== null && r.createdAt.getTime() >= from && r.createdAt.getTime() < to) ids.add(r.accountId);
+    return ids.size;
+  };
+  if (type === "daily_players") {
+    const rows: Record<string, unknown>[] = [];
+    for (let i = 13; i >= 0; i--) {
+      const start = Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate() - i);
+      rows.push({ date: dayKey(start),
+        registrations: accountRows.filter((a) => a.createdAt.getTime() >= start && a.createdAt.getTime() < start + 86400000).length,
+        activePlayers: activeOn(start, start + 86400000),
+        chatMessages: chatRows.filter((c) => c.createdAt.getTime() >= start && c.createdAt.getTime() < start + 86400000).length });
+    }
+    return { slug: "daily-players", title: "Daily player report (14 days)", note: "Active = session, ledger or chat activity that UTC day.", rows };
+  }
+  if (type === "weekly_activity") {
+    const rows: Record<string, unknown>[] = [];
+    for (let i = 7; i >= 0; i--) {
+      const start = Date.now() - (i + 1) * 7 * 86400000;
+      const end = Date.now() - i * 7 * 86400000;
+      rows.push({ weekStarting: dayKey(start), activePlayers: activeOn(start, end),
+        registrations: accountRows.filter((a) => a.createdAt.getTime() >= start && a.createdAt.getTime() < end).length,
+        questClaims: claimRows.filter((c) => c.kind === "quest" && c.createdAt.getTime() >= start && c.createdAt.getTime() < end).length,
+        eventClaims: claimRows.filter((c) => c.kind !== "quest" && c.createdAt.getTime() >= start && c.createdAt.getTime() < end).length,
+        goldEarned: ledgerRows.filter((l) => l.amount > 0 && l.createdAt.getTime() >= start && l.createdAt.getTime() < end).reduce((s, l) => s + l.amount, 0) });
+    }
+    return { slug: "weekly-activity", title: "Weekly activity report (8 weeks)", note: "Rolling 7-day windows ending today.", rows };
+  }
+  if (type === "monthly_economy") {
+    const rows: Record<string, unknown>[] = [];
+    for (let i = 5; i >= 0; i--) {
+      const d = new Date(); d.setUTCDate(1); d.setUTCMonth(d.getUTCMonth() - i);
+      const start = d.getTime();
+      const endDate = new Date(start); endDate.setUTCMonth(endDate.getUTCMonth() + 1);
+      const end = endDate.getTime();
+      const inRange = (t: number) => t >= start && t < end;
+      rows.push({ month: dayKey(start).slice(0, 7),
+        goldEarned: ledgerRows.filter((l) => l.amount > 0 && inRange(l.createdAt.getTime())).reduce((s, l) => s + l.amount, 0),
+        goldSpent: ledgerRows.filter((l) => l.amount < 0 && inRange(l.createdAt.getTime())).reduce((s, l) => s - l.amount, 0),
+        transactions: ledgerRows.filter((l) => inRange(l.createdAt.getTime())).length,
+        marketVolume: marketRows.filter((t) => t.status === "completed" && inRange(t.createdAt.getTime())).reduce((s, t) => s + t.price, 0),
+        feesBurned: marketRows.filter((t) => t.status === "completed" && inRange(t.createdAt.getTime())).reduce((s, t) => s + t.fee, 0),
+        cosmeticSalesGold: purchaseRows.filter((pp) => pp.status === "completed" && inRange(pp.createdAt.getTime())).reduce((s, pp) => s + pp.priceGold, 0) });
+    }
+    return { slug: "monthly-economy", title: "Monthly economy report (6 months)", note: "SNOW GOLD is in-game coin only.", rows };
+  }
+  if (type === "events") {
+    const kinds = new Map<string, { claims: number; gold: number; players: Set<number> }>();
+    for (const c of claimRows) {
+      const entry = kinds.get(c.kind) ?? { claims: 0, gold: 0, players: new Set<number>() };
+      entry.claims += 1; entry.gold += c.gold; entry.players.add(c.accountId);
+      kinds.set(c.kind, entry);
+    }
+    const customRows = await db.select().from(schema.customEvents);
+    const rows: Record<string, unknown>[] = [...kinds.entries()].map(([kind, v]) => ({
+      event: kind, claims: v.claims, participants: v.players.size, goldPaid: v.gold }));
+    for (const ev of customRows) {
+      const claims = claimRows.filter((c) => c.claimKey === `custom_event:${ev.id}`);
+      rows.push({ event: `custom: ${ev.name}`, claims: claims.length,
+        participants: new Set(claims.map((c) => c.accountId)).size,
+        goldPaid: claims.reduce((s, c) => s + c.gold, 0),
+        window: `${ev.startsAt.toISOString().slice(0, 10)} to ${ev.endsAt.toISOString().slice(0, 10)}`, active: ev.active === 1 });
+    }
+    return { slug: "events", title: "Event participation report", note: "From once-only reward claim rows.", rows };
+  }
+  if (type === "marketplace") {
+    const nameOf = (id: number) => accountRows.find((a) => a.id === id)?.username ?? `#${id}`;
+    return { slug: "marketplace", title: "Marketplace report", note: "Every completed/reversed player sale with burned fee.",
+      rows: marketRows.map((t) => ({ id: t.id, seller: nameOf(t.sellerId), buyer: nameOf(t.buyerId),
+        item: ITEMS[t.itemId]?.name ?? t.itemId, qty: t.qty, price: t.price, feeBurned: t.fee,
+        status: t.status, at: t.createdAt.toISOString() })) };
+  }
+  if (type === "security") {
+    const secRows = await db.select().from(schema.securityEvents).orderBy(desc(schema.securityEvents.id)).limit(500);
+    const auditRows = (await db.select().from(schema.auditLog).orderBy(desc(schema.auditLog.id)).limit(500))
+      .filter((a) => a.action.startsWith("admin_") || a.action === "staff_note");
+    return { slug: "security", title: "Security report", note: "Security events plus staff action audit (no credentials).",
+      rows: [
+        ...secRows.map((e) => ({ source: "security_event", kind: e.kind, accountId: e.accountId, detail: e.detail, at: e.createdAt.toISOString() })),
+        ...auditRows.map((a) => ({ source: "admin_audit", kind: a.action, accountId: a.accountId, detail: a.detail, at: a.createdAt.toISOString() })),
+      ].sort((a, b) => String(b.at).localeCompare(String(a.at))) };
+  }
+  if (type === "sponsors" || type === "revenue") {
+    const sponsorRows = await db.select().from(schema.sponsorships);
+    const paymentRows = await db.select().from(schema.sponsorPayments);
+    const impressionRows = await db.select().from(schema.sponsorImpressions);
+    if (type === "sponsors") {
+      return { slug: "sponsors", title: "Sponsor report", note: "Impressions = unique player-days the sponsor credit was shown in Events.",
+        rows: sponsorRows.map((sp) => {
+          const payments = paymentRows.filter((pp) => pp.sponsorId === sp.id);
+          return { brand: sp.brand, status: sp.status, contact: sp.contact, valueNote: sp.valueNote,
+            startsAt: sp.startsAt?.toISOString() ?? "", endsAt: sp.endsAt?.toISOString() ?? "",
+            impressions: impressionRows.filter((i) => i.sponsorId === sp.id).length,
+            verifiedPayments: payments.length,
+            verifiedTotal: payments.map((pp) => `${(pp.amountMinor / 100).toFixed(2)} ${pp.currency}`).join("; ") };
+        }) };
+    }
+    return { slug: "verified-revenue", title: "Verified revenue report",
+      note: "Only staff-recorded verified sponsorship payments. No payment provider is connected; player purchases are SNOW GOLD only, so other real-money revenue is $0.",
+      rows: paymentRows.map((pp) => ({
+        sponsor: sponsorRows.find((sp) => sp.id === pp.sponsorId)?.brand ?? `#${pp.sponsorId}`,
+        amount: (pp.amountMinor / 100).toFixed(2), currency: pp.currency, reference: pp.reference,
+        verifiedByAccountId: pp.verifiedBy, at: pp.createdAt.toISOString() })) };
+  }
+  if (type === "players") {
+    return { slug: "players", title: "Player report", note: "No passwords, recovery codes or session data.",
+      rows: accountRows.map((a) => {
+        const row = charRows.find((c) => c.accountId === a.id);
+        const st = row ? normalizeCharacter(JSON.parse(row.state) as CharState) : null;
+        return { accountId: a.id, username: a.username, role: staffRole(a) ?? a.role, disabled: a.disabled === 1,
+          hero: st?.name ?? "", totalLevel: st ? totalLevel(st) : "", gold: st?.gold ?? "",
+          questsDone: st?.doneQuests.length ?? "", createdAt: a.createdAt.toISOString(),
+          lastLoginAt: a.lastLoginAt?.toISOString() ?? "" };
+      }) };
+  }
+  const nameOf = (id: number | null) => id === null ? "" : accountRows.find((a) => a.id === id)?.username ?? `#${id}`;
+  return { slug: "ledger", title: "SNOW GOLD ledger report", note: "Every currency movement with balance-after.",
+    rows: ledgerRows.map((l) => ({ id: l.id, account: nameOf(l.accountId), kind: l.kind, amount: l.amount,
+      balanceAfter: l.balanceAfter, note: l.note, at: l.createdAt.toISOString() })) };
+}
+
+async function adminOverview(
+  db: Db, account: Account, role: StaffRole,
+  args: { action: string; search?: string; targetAccountId?: number },
+  extra: Record<string, unknown>,
+) {
+  const now = Date.now();
+  const accountRows = await db.select().from(schema.accounts).orderBy(asc(schema.accounts.id));
+  const charRows = await db.select().from(schema.characters);
+  const ledgerRows = await db.select().from(schema.ledger).orderBy(desc(schema.ledger.id));
+  const claimRows = await db.select().from(schema.rewardClaims).orderBy(desc(schema.rewardClaims.id));
+  const sessionRows = await db.select().from(schema.sessions);
+  const chatRows = await db.select().from(schema.chatLog).orderBy(desc(schema.chatLog.id));
+  const presenceRows = await db.select().from(schema.presence);
+  const online = new Map(presenceRows.filter((pr) => now - pr.updatedAt.getTime() < PRESENCE_TTL_MS)
+    .map((pr) => [pr.accountId, pr]));
+  const parsed = charRows.map((row) => ({ row, st: normalizeCharacter(JSON.parse(row.state) as CharState) }));
+  const heroOf = (accountId: number) => parsed.find((pp) => pp.row.accountId === accountId) ?? null;
+  const nameOf = (id: number | null) => id === null ? "—" : accountRows.find((a) => a.id === id)?.username ?? `#${id}`;
+  const cfg = await economyConfig(db);
+  const wcfg = await worldConfig(db);
+  const balances = parsed.map((pp) => pp.st.gold).sort((a, b) => a - b);
+  const circulation = balances.reduce((a, b) => a + b, 0);
+  const earned = ledgerRows.filter((l) => l.amount > 0).reduce((s, l) => s + l.amount, 0);
+  const spent = ledgerRows.filter((l) => l.amount < 0).reduce((s, l) => s - l.amount, 0);
+  const marketRows = await db.select().from(schema.marketTransactions).orderBy(desc(schema.marketTransactions.id));
+  const purchaseRows = await db.select().from(schema.purchases).orderBy(desc(schema.purchases.id));
+  const completedMarket = marketRows.filter((t) => t.status === "completed");
+  const completedPurchases = purchaseRows.filter((pp) => pp.status === "completed");
+  const sponsorRows = await db.select().from(schema.sponsorships).orderBy(desc(schema.sponsorships.id));
+  const paymentRows = await db.select().from(schema.sponsorPayments).orderBy(desc(schema.sponsorPayments.id));
+  const impressionRows = await db.select().from(schema.sponsorImpressions);
+  const reportRows = await db.select().from(schema.playerReports).orderBy(desc(schema.playerReports.id));
+  const securityRows = await db.select().from(schema.securityEvents).orderBy(desc(schema.securityEvents.id)).limit(200);
+  const auditRows = await db.select().from(schema.auditLog).orderBy(desc(schema.auditLog.id)).limit(200);
+  const activeSince = (days: number) => {
+    const since = now - days * 24 * 3600_000;
+    const ids = new Set<number>();
+    for (const r of sessionRows) if (r.lastSeenAt.getTime() >= since) ids.add(r.accountId);
+    for (const r of ledgerRows) if (r.accountId !== null && r.createdAt.getTime() >= since) ids.add(r.accountId);
+    for (const r of chatRows) if (r.accountId !== null && r.createdAt.getTime() >= since) ids.add(r.accountId);
+    for (const r of accountRows) if (r.lastLoginAt && r.lastLoginAt.getTime() >= since) ids.add(r.id);
+    return ids;
+  };
+  const dau = activeSince(1); const wau = activeSince(7); const mau = activeSince(30);
+  const cohort = accountRows.filter((a) => now - a.createdAt.getTime() >= 7 * 24 * 3600_000);
+  const retained = cohort.filter((a) => wau.has(a.id)).length;
+  const participation: Record<string, number> = {};
+  for (const c of claimRows) participation[c.kind] = (participation[c.kind] ?? 0) + 1;
+  const since7 = now - 7 * 24 * 3600_000;
+  const earned7 = ledgerRows.filter((l) => l.amount > 0 && l.createdAt.getTime() >= since7).reduce((s, l) => s + l.amount, 0);
+  const spent7 = ledgerRows.filter((l) => l.amount < 0 && l.createdAt.getTime() >= since7).reduce((s, l) => s - l.amount, 0);
+  // Suspicious signals (real rows only).
+  const suspicious: { accountId: number | null; signal: string; detail: string }[] = [];
+  const earned24 = new Map<number, number>();
+  for (const l of ledgerRows) {
+    if (l.accountId !== null && l.amount > 0 && now - l.createdAt.getTime() < 24 * 3600_000) {
+      earned24.set(l.accountId, (earned24.get(l.accountId) ?? 0) + l.amount);
+    }
+    if (l.amount >= 5000 && now - l.createdAt.getTime() < 7 * 24 * 3600_000) {
+      suspicious.push({ accountId: l.accountId, signal: "Large single credit (7d)", detail: `${l.amount} SNOW GOLD — ${l.note}` });
+    }
+  }
+  for (const [id, amt] of earned24) if (amt >= 5000) {
+    suspicious.push({ accountId: id, signal: "High gold inflow (24h)", detail: `${amt} SNOW GOLD earned in 24h — review ledger.` });
+  }
+  const claims24 = new Map<number, number>();
+  for (const c of claimRows) if (now - c.createdAt.getTime() < 24 * 3600_000) {
+    claims24.set(c.accountId, (claims24.get(c.accountId) ?? 0) + 1);
+  }
+  for (const [id, n] of claims24) if (n >= 20) {
+    suspicious.push({ accountId: id, signal: "Many reward claims (24h)", detail: `${n} claims in 24h — review claim keys.` });
+  }
+  for (const e of securityRows.filter((x) => x.kind === "admin_denied").slice(0, 10)) {
+    suspicious.push({ accountId: e.accountId, signal: "Admin access denied", detail: e.detail });
+  }
+  const pairCounts = new Map<string, number>();
+  for (const t of completedMarket) {
+    const key = [t.sellerId, t.buyerId].sort((a, b) => a - b).join(":");
+    pairCounts.set(key, (pairCounts.get(key) ?? 0) + 1);
+  }
+  for (const [pair, n] of pairCounts) if (n >= 10) {
+    suspicious.push({ accountId: null, signal: "Repeated marketplace pair", detail: `Accounts ${pair} traded ${n} times — possible wash trading, review.` });
+  }
+  const revenueByCurrency: Record<string, number> = {};
+  for (const pp of paymentRows) revenueByCurrency[pp.currency] = (revenueByCurrency[pp.currency] ?? 0) + pp.amountMinor;
+  const worldPopulation = WORLDS.map((w) => ({
+    world: w.id, name: w.name, icon: w.id,
+    online: [...online.values()].filter((pr) => pr.world === w.id).length,
+    heroes: parsed.filter((pp) => pp.st.world === w.id).length,
+    zones: ZONES.filter((z) => z.world === w.id).map((z) => ({
+      id: z.id, name: z.name, icon: z.icon,
+      online: [...online.entries()].filter(([id, pr]) => pr.world === w.id
+        && zoneAt(w.id, pr.x, pr.y)?.id === z.id && heroOf(id)).length,
+      discoveredBy: parsed.filter((pp) => pp.st.discoveredZones.includes(z.id)).length,
+    })),
+  }));
+  const data: Record<string, unknown> = {
+    myRole: role, permissions: permissionsOf(role),
+    earned, spent, transactions: ledgerRows.length,
+    config: cfg, worldConfig: wcfg,
+    command: {
+      accounts: accountRows.length, heroes: charRows.length,
+      active24h: dau.size, active7d: wau.size, active30d: mau.size,
+      online: online.size,
+      worldPopulation,
+      questCompletions: parsed.reduce((s, pp) => s + pp.st.doneQuests.length, 0),
+      questClaims7d: claimRows.filter((c) => c.kind === "quest" && c.createdAt.getTime() >= since7).length,
+      activeQuests: parsed.reduce((s, pp) => s + Object.keys(pp.st.activeQuests).length, 0),
+      eventParticipation: participation,
+      circulation, marketVolume: completedMarket.reduce((s, t) => s + t.price, 0),
+      marketFeesBurned: completedMarket.reduce((s, t) => s + t.fee, 0),
+      marketSales: completedMarket.length,
+      verifiedRevenue: Object.entries(revenueByCurrency).map(([currency, minor]) => ({ currency, amount: minor / 100 })),
+      realMoneyNote: paymentRows.length === 0
+        ? "Real-money revenue $0 — no payment provider connected, no verified sponsorship payments recorded."
+        : "Verified revenue = staff-recorded sponsorship payments only. No payment provider is connected.",
+      openReports: reportRows.filter((r) => r.status === "open").length,
+      securityEvents24h: securityRows.filter((e) => now - e.createdAt.getTime() < 24 * 3600_000).length,
+      serverHealth: {
+        serverTime: new Date().toISOString(), maintenance: wcfg.maintenance,
+        sessions: sessionRows.length,
+        activeSessions: sessionRows.filter((sRow) => sRow.expiresAt.getTime() > now).length,
+        presenceLive: online.size,
+        tables: { accounts: accountRows.length, characters: charRows.length, ledger: ledgerRows.length,
+          claims: claimRows.length, chat: chatRows.length, reports: reportRows.length },
+      },
+    },
+    analytics: {
+      dau: dau.size, wau: wau.size, mau: mau.size,
+      accounts: accountRows.length, heroes: charRows.length,
+      retention7dPct: cohort.length ? Math.round((retained / cohort.length) * 100) : null,
+      retentionCohort: cohort.length,
+      questCompletions: parsed.reduce((s, pp) => s + pp.st.doneQuests.length, 0),
+      eventParticipation: participation,
+      goldEarned7d: earned7, goldSpent7d: spent7, circulation,
+      averageBalance: balances.length ? Math.round(circulation / balances.length) : 0,
+      medianBalance: balances.length ? balances[Math.floor(balances.length / 2)] ?? 0 : 0,
+      inflation7dPct: circulation > 0 ? Math.round(((earned7 - spent7) / circulation) * 1000) / 10 : 0,
+      marketVolume: completedMarket.reduce((s, t) => s + t.price, 0),
+      marketFees: completedMarket.reduce((s, t) => s + t.fee, 0),
+      marketSales: completedMarket.length,
+      cosmeticPurchases: completedPurchases.length,
+      cosmeticSalesGold: completedPurchases.reduce((s, pp) => s + pp.priceGold, 0),
+      realMoneyRevenue: Object.entries(revenueByCurrency).map(([currency, minor]) => ({ currency, amount: minor / 100 })),
+    },
+    suspicious,
+    ...extra,
+  };
+  if (can(role, "players_view")) {
+    const muteRows = await db.select().from(schema.chatMutes);
+    const search = (args.search ?? "").toLowerCase();
+    data.players = accountRows
+      .map((a) => {
+        const hero = heroOf(a.id);
+        const mute = muteRows.find((m) => m.accountId === a.id && m.mutedUntil.getTime() > now);
+        return {
+          accountId: a.id, username: a.username, role: staffRole(a) ?? a.role, disabled: a.disabled === 1,
+          hero: hero?.st.name ?? null, gold: hero?.st.gold ?? null,
+          totalLevel: hero ? totalLevel(hero.st) : null, quests: hero?.st.doneQuests.length ?? null,
+          world: online.get(a.id)?.world ?? hero?.st.world ?? null, online: online.has(a.id),
+          openReports: reportRows.filter((r) => r.reportedId === a.id && r.status === "open").length,
+          mutedUntil: mute ? mute.mutedUntil.toISOString() : null,
+          createdAt: a.createdAt.toISOString(), lastLoginAt: a.lastLoginAt?.toISOString() ?? null,
+        };
+      })
+      .filter((pl) => !search || pl.username.toLowerCase().includes(search)
+        || (pl.hero ?? "").toLowerCase().includes(search));
+  } else data.players = [];
+  if (args.action === "player_detail" && args.targetAccountId && can(role, "player_detail")) {
+    const target = accountRows.find((a) => a.id === args.targetAccountId);
+    if (target) {
+      const hero = heroOf(target.id);
+      const st = hero?.st ?? null;
+      const guild = await guildOf(db, target.id);
+      const party = await partyOf(db, target.id);
+      data.playerDetail = {
+        accountId: target.id, username: target.username, role: staffRole(target) ?? target.role,
+        disabled: target.disabled === 1, online: online.has(target.id),
+        world: online.get(target.id)?.world ?? st?.world ?? null,
+        createdAt: target.createdAt.toISOString(), lastLoginAt: target.lastLoginAt?.toISOString() ?? null,
+        sessions: sessionRows.filter((sRow) => sRow.accountId === target.id).length,
+        guild: guild ? { name: guild.guild.name, role: guild.member.role } : null,
+        inParty: !!party,
+        hero: st ? {
+          name: st.name, gold: st.gold, totalLevel: totalLevel(st),
+          skills: Object.fromEntries(Object.entries(st.skills).map(([k, v]) => [k, { xp: v, level: levelForXp(v) }])),
+          inventory: Object.entries(st.inventory).map(([id, qty]) => ({ id, name: ITEMS[id]?.name ?? id, qty })),
+          bank: Object.entries(st.bank).map(([id, qty]) => ({ id, name: ITEMS[id]?.name ?? id, qty })),
+          equipment: st.equipment, cosmetics: st.cosmetics, badges: st.badges,
+          doneQuests: st.doneQuests, activeQuests: Object.keys(st.activeQuests),
+          claimedAchievements: st.claimedAchievements, counters: st.counters,
+          discoveredZones: st.discoveredZones.length, arenaRating: st.arenaRating,
+        } : null,
+        ledger: ledgerRows.filter((l) => l.accountId === target.id).slice(0, 50)
+          .map((l) => ({ id: l.id, kind: l.kind, amount: l.amount, note: l.note, balanceAfter: l.balanceAfter, at: l.createdAt.toISOString() })),
+        claims: claimRows.filter((c) => c.accountId === target.id).slice(0, 50)
+          .map((c) => ({ id: c.id, key: c.claimKey, kind: c.kind, detail: c.detail, gold: c.gold, at: c.createdAt.toISOString() })),
+        purchases: purchaseRows.filter((pp) => pp.accountId === target.id).slice(0, 20)
+          .map((pp) => ({ id: pp.id, cosmeticId: pp.cosmeticId, priceGold: pp.priceGold, status: pp.status, at: pp.createdAt.toISOString() })),
+        reportsAgainst: reportRows.filter((r) => r.reportedId === target.id)
+          .map((r) => ({ id: r.id, reporter: nameOf(r.reporterId), reason: r.reason, detail: r.detail, status: r.status, at: r.createdAt.toISOString() })),
+        reportsMade: reportRows.filter((r) => r.reporterId === target.id).length,
+        suspicious: suspicious.filter((sItem) => sItem.accountId === target.id),
+        history: auditRows.filter((a) => a.targetAccountId === target.id || a.accountId === target.id).slice(0, 50)
+          .map((a) => ({ id: a.id, by: nameOf(a.accountId), action: a.action, detail: a.detail, at: a.createdAt.toISOString() })),
+        security: securityRows.filter((e) => e.accountId === target.id).slice(0, 20)
+          .map((e) => ({ id: e.id, kind: e.kind, detail: e.detail, at: e.createdAt.toISOString() })),
+      };
+    }
+  }
+  if (can(role, "world_config") || can(role, "overview")) {
+    const npcRows = await mergedNpcs(db);
+    const allNpcConfigs = new Map<string, Record<string, unknown>>();
+    for (const r of await db.select().from(schema.settings)) {
+      if (r.key.startsWith("npc_config_")) {
+        try { allNpcConfigs.set(r.key.slice(11), JSON.parse(r.value) as Record<string, unknown>); } catch { /* ignore */ }
+      }
+    }
+    data.world = {
+      population: worldPopulation,
+      npcs: NPCS.map((n) => {
+        const c = allNpcConfigs.get(n.id);
+        return { id: n.id, world: n.world, role: n.role, icon: n.icon,
+          name: typeof c?.name === "string" && c.name ? c.name : n.name,
+          line: typeof c?.line === "string" && c.line ? c.line : n.line,
+          enabled: c?.enabled !== false && npcRows.some((x) => x.id === n.id) };
+      }),
+      nodes: NODES.length, monsters: MONSTERS.length,
+    };
+  }
+  if (can(role, "economy_view")) {
+    const listingRows = await db.select().from(schema.listings);
+    data.ledger = ledgerRows.slice(0, 50).map((l) => ({
+      id: l.id, account: nameOf(l.accountId), kind: l.kind, amount: l.amount,
+      note: l.note, balanceAfter: l.balanceAfter, at: l.createdAt.toISOString() }));
+    data.purchases = purchaseRows.slice(0, 30).map((pp) => ({
+      id: pp.id, accountId: pp.accountId, account: nameOf(pp.accountId), cosmeticId: pp.cosmeticId,
+      priceGold: pp.priceGold, status: pp.status, at: pp.createdAt.toISOString() }));
+    data.marketTransactions = marketRows.slice(0, 30).map((t) => ({
+      id: t.id, sellerId: t.sellerId, buyerId: t.buyerId, seller: nameOf(t.sellerId), buyer: nameOf(t.buyerId),
+      itemId: t.itemId, qty: t.qty, price: t.price, fee: t.fee, status: t.status, at: t.createdAt.toISOString() }));
+    data.market = { listings: listingRows.length,
+      listingValue: listingRows.reduce((s, l) => s + l.price * l.qty, 0),
+      volume: completedMarket.reduce((s, t) => s + t.price, 0),
+      feesBurned: completedMarket.reduce((s, t) => s + t.fee, 0) };
+  } else { data.ledger = []; data.purchases = []; data.marketTransactions = []; }
+  if (can(role, "quests_manage") || can(role, "events_manage")) {
+    const questsAll = await mergedQuests(db);
+    data.quests = questsAll.map((q) => ({
+      id: q.id, name: q.name, category: q.category, counter: q.counter, target: q.target,
+      skill: q.skill, xp: q.xp, gold: q.gold, region: q.region ?? null,
+      custom: q.custom, active: q.active,
+      completions: parsed.filter((pp) => pp.st.doneQuests.includes(q.id)).length,
+      inProgress: parsed.filter((pp) => q.id in pp.st.activeQuests).length,
+    }));
+    data.achievements = (await mergedAchievements(db)).map((a) => ({
+      id: a.id, name: a.name, counter: a.counter, target: a.target, rewardGold: a.rewardGold, active: a.active,
+      claimed: parsed.filter((pp) => pp.st.claimedAchievements.includes(a.id)).length,
+    }));
+    data.claims = claimRows.slice(0, 50).map((c) => ({
+      id: c.id, account: nameOf(c.accountId), key: c.claimKey, kind: c.kind,
+      detail: c.detail, gold: c.gold, at: c.createdAt.toISOString() }));
+    const settingRows = await db.select().from(schema.settings);
+    const eventOff = (id: string) => settingRows.find((r) => r.key === `event_${id}`)?.value === "off";
+    const customEventRows = await db.select().from(schema.customEvents);
+    const goalRows = await db.select().from(schema.communityGoals).orderBy(desc(schema.communityGoals.id)).limit(6);
+    data.events = {
+      season: SEASON_EVENTS.map((ev) => ({ id: ev.id, name: ev.name, icon: ev.icon, on: !eventOff(ev.id) })),
+      legacy: EVENTS.map((ev) => ({ id: ev.id, name: ev.name, icon: ev.icon, on: !eventOff(ev.id),
+        participants: parsed.filter((pp) => (pp.st.eventClaims[ev.id] ?? 0) > 0).length })),
+      custom: customEventRows.map((ev) => {
+        const claims = claimRows.filter((c) => c.claimKey === `custom_event:${ev.id}`);
+        return { id: ev.id, name: ev.name, icon: ev.icon, description: ev.description, rules: ev.rules,
+          counter: ev.counter, target: ev.target, gold: ev.gold, itemId: ev.itemId,
+          startsAt: ev.startsAt.toISOString(), endsAt: ev.endsAt.toISOString(), active: ev.active === 1,
+          live: ev.active === 1 && now >= ev.startsAt.getTime() && now <= ev.endsAt.getTime(),
+          claims: claims.length, participants: new Set(claims.map((c) => c.accountId)).size };
+      }),
+      communityGoals: goalRows.map((g) => ({ id: g.id, kind: g.kind, name: g.name, goal: g.goal,
+        progress: g.progress, status: g.status, cycle: g.cycle })),
+      participation,
+    };
+  }
+  if (can(role, "reports_manage") || can(role, "chat_moderate") || can(role, "overview")) {
+    const guildRows = await db.select().from(schema.guilds);
+    const guildMemberRows = await db.select().from(schema.guildMembers);
+    const partyRows = await db.select().from(schema.parties);
+    const partyMemberRows = await db.select().from(schema.partyMembers);
+    const bossRows = await db.select().from(schema.bossEncounters).orderBy(desc(schema.bossEncounters.id)).limit(20);
+    const bossDamageRows = await db.select().from(schema.bossDamage);
+    data.multiplayer = {
+      guilds: guildRows.map((g) => {
+        const members = guildMemberRows.filter((m) => m.guildId === g.id);
+        return { id: g.id, name: g.name, description: g.description, leader: nameOf(g.leaderId),
+          members: members.length, online: members.filter((m) => online.has(m.accountId)).length,
+          createdAt: g.createdAt.toISOString() };
+      }),
+      parties: partyRows.map((pp) => {
+        const members = partyMemberRows.filter((m) => m.partyId === pp.id);
+        return { id: pp.id, leader: nameOf(pp.leaderId), members: members.length,
+          online: members.filter((m) => online.has(m.accountId)).length };
+      }).filter((pp) => pp.members > 0),
+      bosses: bossRows.map((b) => ({ id: b.id, bossId: b.bossId, status: b.status, hp: b.hp, maxHp: b.maxHp,
+        participants: bossDamageRows.filter((d) => d.encounterId === b.id).length,
+        startedAt: b.startedAt.toISOString(), endsAt: b.endsAt.toISOString() })),
+      chat: chatRows.slice(0, 50).map((c) => ({ id: c.id, sender: c.sender, accountId: c.accountId,
+        channel: c.channel, world: c.world, text: c.text, at: c.createdAt.toISOString() })),
+      reports: reportRows.slice(0, 50).map((r) => ({ id: r.id, reporter: nameOf(r.reporterId),
+        reported: nameOf(r.reportedId), reportedId: r.reportedId, reason: r.reason, detail: r.detail,
+        status: r.status, resolution: r.resolution, at: r.createdAt.toISOString() })),
+      connections: { online: online.size, presenceRows: presenceRows.length,
+        activeSessions: sessionRows.filter((sRow) => sRow.expiresAt.getTime() > now).length,
+        chat24h: chatRows.filter((c) => now - c.createdAt.getTime() < 24 * 3600_000).length,
+        securityEvents24h: securityRows.filter((e) => now - e.createdAt.getTime() < 24 * 3600_000).length },
+    };
+  }
+  if (can(role, "cosmetics_manage") || can(role, "economy_view")) {
+    const cosmeticsAll = await mergedCosmetics(db);
+    data.cosmetics = cosmeticsAll.map((c) => ({
+      id: c.id, name: c.name, icon: c.icon, category: c.category, price: c.price,
+      desc: c.desc, custom: c.custom, available: c.available,
+      ownedBy: parsed.filter((pp) => pp.st.cosmetics.includes(c.id)).length,
+      sales: completedPurchases.filter((pp) => pp.cosmeticId === c.id).length,
+      salesGold: completedPurchases.filter((pp) => pp.cosmeticId === c.id).reduce((s, pp) => s + pp.priceGold, 0),
+    }));
+  }
+  if (can(role, "sponsors_manage") || can(role, "economy_view")) {
+    data.sponsorships = sponsorRows.map((sp) => {
+      const payments = paymentRows.filter((pp) => pp.sponsorId === sp.id);
+      return { id: sp.id, brand: sp.brand, contact: sp.contact, status: sp.status,
+        valueNote: sp.valueNote, notes: sp.notes,
+        startsAt: sp.startsAt?.toISOString() ?? null, endsAt: sp.endsAt?.toISOString() ?? null,
+        createdAt: sp.createdAt.toISOString(),
+        impressions: impressionRows.filter((i) => i.sponsorId === sp.id).length,
+        participation: sp.startsAt
+          ? new Set(claimRows.filter((c) => c.createdAt.getTime() >= (sp.startsAt as Date).getTime()).map((c) => c.accountId)).size
+          : 0,
+        payments: payments.map((pp) => ({ id: pp.id, amount: pp.amountMinor / 100, currency: pp.currency,
+          reference: pp.reference, at: pp.createdAt.toISOString() })),
+      };
+    });
+  } else data.sponsorships = [];
+  if (can(role, "security_view")) {
+    const sessionCounts = new Map<number, number>();
+    for (const sRow of sessionRows) if (sRow.expiresAt.getTime() > now) {
+      sessionCounts.set(sRow.accountId, (sessionCounts.get(sRow.accountId) ?? 0) + 1);
+    }
+    data.security = {
+      events: securityRows.slice(0, 100).map((e) => ({ id: e.id, account: nameOf(e.accountId),
+        kind: e.kind, detail: e.detail, at: e.createdAt.toISOString() })),
+      counts24h: Object.fromEntries([...new Set(securityRows.map((e) => e.kind))].map((kind) =>
+        [kind, securityRows.filter((e) => e.kind === kind && now - e.createdAt.getTime() < 24 * 3600_000).length])),
+      failedLogins24h: securityRows.filter((e) => e.kind === "login_failed" && now - e.createdAt.getTime() < 24 * 3600_000).length,
+      failedLogins7d: securityRows.filter((e) => e.kind === "login_failed" && now - e.createdAt.getTime() < 7 * 24 * 3600_000).length,
+      logins7d: auditRows.filter((a) => a.action === "login" && now - a.createdAt.getTime() < 7 * 24 * 3600_000).length,
+      registrations7d: accountRows.filter((a) => now - a.createdAt.getTime() < 7 * 24 * 3600_000).length,
+      rateLimitHits24h: securityRows.filter((e) => e.kind.includes("rate_limit") && now - e.createdAt.getTime() < 24 * 3600_000).length,
+      adminDenied24h: securityRows.filter((e) => e.kind === "admin_denied" && now - e.createdAt.getTime() < 24 * 3600_000).length,
+      suspiciousSessions: [...sessionCounts.entries()].filter(([, n]) => n > 3)
+        .map(([id, n]) => ({ accountId: id, account: nameOf(id), activeSessions: n })),
+      rewardAbuse: suspicious.filter((sItem) => sItem.signal.includes("claim") || sItem.signal.includes("inflow")),
+      adminAccess: auditRows.filter((a) => a.action.startsWith("admin_")).slice(0, 50)
+        .map((a) => ({ id: a.id, by: nameOf(a.accountId), action: a.action, detail: a.detail, at: a.createdAt.toISOString() })),
+    };
+    data.audit = auditRows.slice(0, 50).map((a) => ({ id: a.id, by: nameOf(a.accountId),
+      action: a.action, detail: a.detail, at: a.createdAt.toISOString() }));
+  } else data.audit = [];
+  if (can(role, "backup")) {
+    const backupRows = await db.select().from(schema.backupRecords).orderBy(desc(schema.backupRecords.id)).limit(30);
+    data.backups = {
+      schedule: (await getSetting(db, "backup_schedule")) ?? "off",
+      retentionDays: Number((await getSetting(db, "backup_retention_days")) ?? 90),
+      records: backupRows.map((b) => ({ id: b.id, kind: b.kind, checksum: b.checksum.slice(0, 16),
+        sizeBytes: b.sizeBytes, tableCounts: JSON.parse(b.tableCounts) as Record<string, number>,
+        verified: b.verified === 1, restoreTestedAt: b.restoreTestedAt?.toISOString() ?? null,
+        restoreResult: b.restoreResult, createdBy: nameOf(b.createdBy), createdAt: b.createdAt.toISOString() })),
+      recoveryDoc: [
+        "1. Create a manual backup here before any risky change; download the JSON and store it outside the game.",
+        "2. Verify the checksum, then run the isolated restore test. A passed test means the payload parses and is referentially consistent; it does not overwrite production.",
+        "3. To restore for real, a Super Admin reviews the backup JSON and re-imports accounts/heroes/settings through a supervised migration — password and recovery hashes are never in the backup, so players re-register or use recovery codes.",
+        "4. Retention keeps at least the 3 newest backups; older ones past the retention window are pruned when a new backup is created.",
+        "5. This runtime has no background scheduler: the schedule setting records intended cadence; create backups manually or on an external reminder.",
+      ],
+    };
+  }
+  if (can(role, "beta_manage") || can(role, "tickets_manage") || can(role, "overview")) {
+    const inviteRows = await db.select().from(schema.betaInvites).orderBy(desc(schema.betaInvites.id)).limit(50);
+    const ticketRows = await db.select().from(schema.supportTickets).orderBy(desc(schema.supportTickets.id)).limit(50);
+    data.beta = {
+      ...(await betaStatus(db)),
+      invites: can(role, "beta_manage") ? inviteRows.map((i) => ({
+        id: i.id, label: i.label, maxUses: i.maxUses, uses: i.uses,
+        revoked: i.revoked === 1, expiresAt: i.expiresAt?.toISOString() ?? null,
+        createdBy: nameOf(i.createdBy), createdAt: i.createdAt.toISOString(),
+      })) : [],
+      openTickets: ticketRows.filter((t) => t.status === "open" || t.status === "in_progress").length,
+      tickets: can(role, "tickets_manage") ? ticketRows.map((t) => ({
+        id: t.id, account: nameOf(t.accountId), kind: t.kind, category: t.category,
+        title: t.title, detail: t.detail, status: t.status, staffReply: t.staffReply,
+        createdAt: t.createdAt.toISOString(), updatedAt: t.updatedAt.toISOString(),
+      })) : [],
+      paymentReadiness: {
+        provider: "none (not activated)",
+        model: "Cosmetics only, no pay-to-win, no gambling, no paid-entry competitions, no mandatory wallet/crypto.",
+        candidates: "Razorpay / Cashfree / PayU (India, UPI + cards, ~2% + GST) — see PHASE8-REPORT.md. Activation needs owner approval, business KYC, GST and compliance review.",
+        revenue: "Verified real-money revenue stays $0 until a provider transaction is verified.",
+      },
+    };
+  }
+  data.roles = {
+    staff: accountRows.filter((a) => staffRole(a)).map((a) => ({
+      accountId: a.id, username: a.username, role: staffRole(a), disabled: a.disabled === 1,
+      lastLoginAt: a.lastLoginAt?.toISOString() ?? null })),
+    matrix: Object.entries(PERMISSIONS).map(([permission, roles]) => ({
+      permission, roles: ["super_admin", ...roles] })),
+  };
+  void account;
+  return data;
+}
+
+export const Actions = {
+  getState: defineAction({
+    description: "Loads the kingdom; returns your character and account only with a valid session.",
+    request: z.object({ ...auth }),
+    response: result,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const account = await resolveSession(db, args.sessionToken);
+      return { ok: true, message: "", state: await fullState(ctx, account), sessionToken: null, recoveryCode: null };
+    },
+  }),
+
+  register: defineAction({
+    description: "Creates a player account under the controlled beta rollout (first account becomes Super Admin; afterwards invite-only until the Super Admin opens public beta). Requires accepting the Terms, Privacy Policy and Community Rules.",
+    request: z.object({
+      username: usernameArg, password: passwordArg,
+      inviteCode: z.string().trim().max(40).optional(),
+      acceptTerms: z.boolean().optional(),
+    }),
+    response: result,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      // Phase 8: PBKDF2 hashing runs OUTSIDE the global action queue so auth
+      // floods cannot stall gameplay; global + per-username caps apply.
+      if (rateLimited("register:global", 60, 60_000)
+        || rateLimited(`register:${args.username.toLowerCase()}`, 10, 3600_000)) {
+        return respond(ctx, null, { ok: false, message: "Too many attempts. Try again later." });
+      }
+      if (args.acceptTerms !== true) {
+        return respond(ctx, null, { ok: false, message: "Please read and accept the Terms of Service, Privacy Policy and Community Rules to join the beta." });
+      }
+      const mode = await betaMode(db);
+      if (mode === "closed") {
+        return respond(ctx, null, { ok: false, message: "Beta registration is currently closed. Existing heroes can still log in." });
+      }
+      const passwordHash = await hashSecret(args.password);
+      const recoveryCode = newRecoveryCode();
+      const recoveryHash = await hashSecret(recoveryCode.replace(/-/g, ""));
+      return exclusive(async () => {
+        const lower = args.username.toLowerCase();
+        const existing = await db.select().from(schema.accounts)
+          .where(eq(schema.accounts.usernameLower, lower)).limit(1);
+        if (existing[0]) return respond(ctx, null, { ok: false, message: "That username is taken. Log in instead." });
+        const all = await db.select().from(schema.accounts);
+        const isFirst = all.length === 0;
+        // Controlled rollout: once a Super Admin exists, registration needs
+        // a valid invite unless the Super Admin opened public beta.
+        const liveMode = isFirst ? "setup" : await betaMode(db);
+        if (liveMode === "closed") {
+          return respond(ctx, null, { ok: false, message: "Beta registration is currently closed. Existing heroes can still log in." });
+        }
+        let inviteRow: typeof schema.betaInvites.$inferSelect | null = null;
+        if (liveMode === "invite") {
+          const code = normalizeInvite(args.inviteCode ?? "");
+          if (code.length < 8) {
+            return respond(ctx, null, { ok: false, message: "Christmas Kingdom is in invite-only beta. Enter your beta invite code to register." });
+          }
+          const rows = await db.select().from(schema.betaInvites)
+            .where(eq(schema.betaInvites.codeHash, await sha256Hex(code))).limit(1);
+          inviteRow = rows[0] ?? null;
+          if (!inviteRow || inviteRow.revoked === 1 || inviteRow.uses >= inviteRow.maxUses
+            || (inviteRow.expiresAt !== null && inviteRow.expiresAt.getTime() < Date.now())) {
+            await securityEvent(db, null, "beta_invite_rejected", `Invalid/expired invite used for username "${lower}"`);
+            return respond(ctx, null, { ok: false, message: "That beta invite code is invalid, expired or fully used." });
+          }
+        }
+        const inserted = await db.insert(schema.accounts).values({
+          username: args.username, usernameLower: lower,
+          passwordHash, recoveryHash,
+          role: isFirst ? "super_admin" : "player",
+          lastLoginAt: new Date(), termsAcceptedAt: new Date(),
+        }).returning();
+        const account = inserted[0];
+        if (!account) return respond(ctx, null, { ok: false, message: "Registration failed. Please retry." });
+        if (inviteRow) {
+          await db.update(schema.betaInvites).set({ uses: inviteRow.uses + 1 })
+            .where(eq(schema.betaInvites.id, inviteRow.id));
+        }
+        let adopted = "";
+        if (isFirst) {
+          const legacy = await db.select().from(schema.characters)
+            .where(isNull(schema.characters.accountId)).limit(1);
+          if (legacy[0]) {
+            await db.update(schema.characters).set({ accountId: account.id })
+              .where(eq(schema.characters.id, legacy[0].id));
+            await db.update(schema.listings)
+              .set({ accountId: account.id, sellerName: legacy[0].name })
+              .where(isNull(schema.listings.accountId));
+            adopted = ` Your existing hero ${legacy[0].name} is now linked to this account.`;
+          }
+        }
+        await audit(db, account.id, "register", `${account.username} (${account.role})${inviteRow ? ` via invite #${inviteRow.id}` : ""}${adopted}`);
+        const token = await createSession(db, account.id);
+        return respond(ctx, account, {
+          ok: true,
+          message: `Welcome, ${account.username}!${isFirst ? " You are the kingdom Super Admin. Beta registration is invite-only until you open it in Admin → Beta." : ""}${adopted} Save your recovery code — it is shown only once.`,
+          sessionToken: token, recoveryCode,
+        });
+      });
+    },
+  }),
+
+  login: defineAction({
+    description: "Logs in with username and password and starts a 30-day session.",
+    request: z.object({ username: usernameArg, password: z.string().min(1).max(72) }),
+    response: result,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const lower = args.username.toLowerCase();
+      if (rateLimited("login:global", 120, 60_000)
+        || rateLimited(`login:${lower}`, 15, 3600_000)) {
+        await securityEvent(db, null, "login_rate_limited", `Login rate limit hit for username "${lower}"`);
+        return respond(ctx, null, { ok: false, message: "Too many login attempts. Try again later." });
+      }
+      const rows = await db.select().from(schema.accounts)
+        .where(eq(schema.accounts.usernameLower, lower)).limit(1);
+      const account = rows[0];
+      // Verify against a dummy hash when unknown, so timing does not reveal
+      // usernames. Runs outside the action queue (Phase 8).
+      const valid = await verifySecret(args.password, account?.passwordHash
+        ?? "pbkdf2$210000$00000000000000000000000000000000$0000000000000000000000000000000000000000000000000000000000000000");
+      if (!account || !valid) {
+        await securityEvent(db, account?.id ?? null, "login_failed", `Failed login for username "${lower}"`);
+        return respond(ctx, null, { ok: false, message: "Username or password is incorrect." });
+      }
+      if (account.disabled) {
+        await securityEvent(db, account.id, "login_suspended", `Suspended account "${lower}" tried to log in`);
+        return respond(ctx, null, { ok: false, message: "This account has been suspended by an admin." });
+      }
+      return exclusive(async () => {
+        await db.update(schema.accounts).set({ lastLoginAt: new Date() })
+          .where(eq(schema.accounts.id, account.id));
+        await audit(db, account.id, "login", account.username);
+        const token = await createSession(db, account.id);
+        return respond(ctx, account, { ok: true, message: `Welcome back, ${account.username}!`, sessionToken: token });
+      });
+    },
+  }),
+
+  recoverAccount: defineAction({
+    description: "Resets a forgotten password with the one-time recovery code and issues a new code.",
+    request: z.object({
+      username: usernameArg, recoveryCode: z.string().trim().min(8).max(30), newPassword: passwordArg,
+    }),
+    response: result,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const lower = args.username.toLowerCase();
+      if (rateLimited("recover:global", 60, 60_000)
+        || rateLimited(`recover:${lower}`, 10, 3600_000)) {
+        await securityEvent(db, null, "recover_rate_limited", `Recovery rate limit hit for username "${lower}"`);
+        return respond(ctx, null, { ok: false, message: "Too many recovery attempts. Try again later." });
+      }
+      const rows = await db.select().from(schema.accounts)
+        .where(eq(schema.accounts.usernameLower, lower)).limit(1);
+      const account = rows[0];
+      const code = args.recoveryCode.replace(/[-\s]/g, "").toUpperCase();
+      const valid = await verifySecret(code, account?.recoveryHash
+        ?? "pbkdf2$210000$00000000000000000000000000000000$0000000000000000000000000000000000000000000000000000000000000000");
+      if (!account || !valid) {
+        await securityEvent(db, account?.id ?? null, "recover_failed", `Failed recovery for username "${lower}"`);
+        return respond(ctx, null, { ok: false, message: "Username or recovery code is incorrect." });
+      }
+      if (account.disabled) {
+        await securityEvent(db, account.id, "recover_suspended", `Suspended account "${lower}" tried recovery`);
+        return respond(ctx, null, { ok: false, message: "This account has been suspended by an admin. Contact support." });
+      }
+      const freshCode = newRecoveryCode();
+      const passwordHash = await hashSecret(args.newPassword);
+      const recoveryHash = await hashSecret(freshCode.replace(/-/g, ""));
+      return exclusive(async () => {
+        await db.update(schema.accounts).set({ passwordHash, recoveryHash })
+          .where(eq(schema.accounts.id, account.id));
+        await db.delete(schema.sessions).where(eq(schema.sessions.accountId, account.id));
+        await db.delete(schema.presence).where(eq(schema.presence.accountId, account.id));
+        await audit(db, account.id, "recover_account", account.username);
+        return respond(ctx, null, {
+          ok: true, message: "Password reset. Log in with your new password and save the new recovery code.",
+          recoveryCode: freshCode,
+        });
+      });
+    },
+  }),
+
+  logout: defineAction({
+    description: "Ends the current session; character progress stays saved on the server.",
+    request: z.object({ ...auth }),
+    response: result,
+    async handler(ctx, args) {
+      return exclusive(async () => {
+        const db = ctx.db<typeof schema>();
+        if (args.sessionToken) {
+          const account = await resolveSession(db, args.sessionToken);
+          if (account) {
+            await db.delete(schema.presence).where(eq(schema.presence.accountId, account.id));
+          }
+          await db.delete(schema.sessions)
+            .where(eq(schema.sessions.tokenHash, await sha256Hex(args.sessionToken)));
+        }
+        return respond(ctx, null, { ok: true, message: "Logged out. Your hero is saved in the kingdom." });
+      });
+    },
+  }),
+
+  accountAction: defineAction({
+    description: "Profile security: change password, regenerate recovery code, sign out everywhere, or delete the account.",
+    request: z.object({
+      ...auth,
+      action: z.enum(["change_password", "regenerate_recovery", "logout_all", "delete_account"]),
+      currentPassword: z.string().max(72).optional(),
+      newPassword: passwordArg.optional(),
+    }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "accountAction", async (db, account) => {
+        if (args.action === "logout_all") {
+          await db.delete(schema.sessions).where(eq(schema.sessions.accountId, account.id));
+          await audit(db, account.id, "logout_all", account.username);
+          return { ok: true, message: "Signed out on all devices. Log in again to play." };
+        }
+        const valid = args.currentPassword
+          ? await verifySecret(args.currentPassword, account.passwordHash) : false;
+        if (!valid) return { ok: false, message: "Current password is incorrect." };
+        if (args.action === "change_password") {
+          if (!args.newPassword) return { ok: false, message: "Enter a new password (8+ characters)." };
+          await db.update(schema.accounts)
+            .set({ passwordHash: await hashSecret(args.newPassword) })
+            .where(eq(schema.accounts.id, account.id));
+          await db.delete(schema.sessions).where(eq(schema.sessions.accountId, account.id));
+          await audit(db, account.id, "change_password", account.username);
+          const token = await createSession(db, account.id);
+          return { ok: true, message: "Password changed. Other sessions were signed out.", sessionToken: token };
+        }
+        if (args.action === "regenerate_recovery") {
+          const code = newRecoveryCode();
+          await db.update(schema.accounts)
+            .set({ recoveryHash: await hashSecret(code.replace(/-/g, "")) })
+            .where(eq(schema.accounts.id, account.id));
+          await audit(db, account.id, "regenerate_recovery", account.username);
+          return { ok: true, message: "New recovery code issued — the old one no longer works. Save it now.", recoveryCode: code };
+        }
+        // delete_account — Phase 8: remove every dependent row and hand over
+        // guild/party leadership, so no orphans or leaderless groups remain.
+        // Ledger/claims/audit rows are retained for economy integrity with a
+        // dangling account id (documented in the Privacy Policy).
+        const char = await loadChar(db, account.id);
+        if (char) await db.delete(schema.characters).where(eq(schema.characters.id, char.id));
+        await db.delete(schema.listings).where(eq(schema.listings.accountId, account.id));
+        await db.delete(schema.presence).where(eq(schema.presence.accountId, account.id));
+        await db.delete(schema.friendships).where(or(
+          eq(schema.friendships.requesterId, account.id),
+          eq(schema.friendships.addresseeId, account.id)));
+        await db.delete(schema.blocks).where(or(
+          eq(schema.blocks.blockerId, account.id), eq(schema.blocks.blockedId, account.id)));
+        await db.delete(schema.chatMutes).where(eq(schema.chatMutes.accountId, account.id));
+        await db.delete(schema.partyInvites).where(or(
+          eq(schema.partyInvites.fromId, account.id), eq(schema.partyInvites.toId, account.id)));
+        await db.delete(schema.guildInvites).where(or(
+          eq(schema.guildInvites.fromId, account.id), eq(schema.guildInvites.toId, account.id)));
+        await db.delete(schema.arenaQueue).where(eq(schema.arenaQueue.accountId, account.id));
+        await db.delete(schema.supportTickets).where(eq(schema.supportTickets.accountId, account.id));
+        await db.delete(schema.processedRequests).where(eq(schema.processedRequests.accountId, account.id));
+        const myPartyRow = await partyOf(db, account.id);
+        await db.delete(schema.partyMembers).where(eq(schema.partyMembers.accountId, account.id));
+        if (myPartyRow) {
+          const remaining = await db.select().from(schema.partyMembers)
+            .where(eq(schema.partyMembers.partyId, myPartyRow.party.id));
+          if (remaining.length === 0) {
+            await db.delete(schema.parties).where(eq(schema.parties.id, myPartyRow.party.id));
+          } else if (myPartyRow.party.leaderId === account.id && remaining[0]) {
+            await db.update(schema.parties).set({ leaderId: remaining[0].accountId })
+              .where(eq(schema.parties.id, myPartyRow.party.id));
+          }
+        }
+        const myGuildRow = await guildOf(db, account.id);
+        await db.delete(schema.guildMembers).where(eq(schema.guildMembers.accountId, account.id));
+        if (myGuildRow) {
+          const remaining = await db.select().from(schema.guildMembers)
+            .where(eq(schema.guildMembers.guildId, myGuildRow.guild.id));
+          if (remaining.length === 0) {
+            await db.delete(schema.guilds).where(eq(schema.guilds.id, myGuildRow.guild.id));
+          } else if (myGuildRow.guild.leaderId === account.id) {
+            const successor = remaining.find((m) => m.role === "officer") ?? remaining[0];
+            if (successor) {
+              await db.update(schema.guilds).set({ leaderId: successor.accountId })
+                .where(eq(schema.guilds.id, myGuildRow.guild.id));
+              await db.update(schema.guildMembers).set({ role: "leader" }).where(and(
+                eq(schema.guildMembers.guildId, myGuildRow.guild.id),
+                eq(schema.guildMembers.accountId, successor.accountId)));
+            }
+          }
+        }
+        await db.delete(schema.sessions).where(eq(schema.sessions.accountId, account.id));
+        await db.delete(schema.accounts).where(eq(schema.accounts.id, account.id));
+        await audit(db, null, "delete_account", account.username);
+        return { ok: true, message: "Account and hero deleted.", sessionToken: null, accountDeleted: true };
+      });
+    },
+  }),
+
+  createCharacter: defineAction({
+    description: "Creates your hero (unique name) linked to your account.",
+    request: z.object({
+      ...auth,
+      name: z.string().trim().min(2).max(20),
+      outfit: z.string().max(20), hair: z.string().max(20), pet: z.string().max(20),
+    }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "createCharacter", async (db, account) => {
+        if (await loadChar(db, account.id)) return { ok: false, message: "You already have a character in the kingdom." };
+        const problem = nameProblem(args.name);
+        if (problem) return { ok: false, message: problem };
+        const all = await db.select().from(schema.characters);
+        if (all.some((c) => c.name.toLowerCase() === args.name.toLowerCase())) {
+          return { ok: false, message: "That hero name is already taken in the kingdom." };
+        }
+        const st = newCharacter(args.name, args.outfit, args.hair, args.pet);
+        const inserted = await db.insert(schema.characters)
+          .values({ accountId: account.id, name: st.name, state: JSON.stringify(st) }).returning();
+        const row = inserted[0];
+        if (row) {
+          await db.insert(schema.ledger).values({
+            accountId: account.id, characterId: row.id, kind: "earn",
+            amount: st.gold, balanceAfter: st.gold, note: "Welcome gift",
+          });
+        }
+        await audit(db, account.id, "create_character", st.name);
+        await db.insert(schema.chatLog).values({
+          sender: "Santa Claus 🎅",
+          text: `Ho ho ho! Welcome to Christmas Village, ${st.name}! Chop pine in the forest, check the quest board, and help me save Christmas.`,
+        });
+        return { ok: true, message: `Welcome to Christmas Kingdom, ${st.name}!` };
+      });
+    },
+  }),
+
+  updateAppearance: defineAction({
+    description: "Changes outfit colour, hairstyle or companion pet.",
+    request: z.object({ ...auth, outfit: z.string().max(20), hair: z.string().max(20), pet: z.string().max(20) }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "updateAppearance", async (db, account) => {
+        const char = await loadChar(db, account.id);
+        if (!char) return { ok: false, message: "Create a character first." };
+        char.st.outfit = args.outfit; char.st.hair = args.hair; char.st.pet = args.pet;
+        await saveChar(db, char);
+        return { ok: true, message: "New look saved!" };
+      });
+    },
+  }),
+
+  move: defineAction({
+    description: "Saves position with bounds, collision and speed (anti-teleport) checks.",
+    request: z.object({ ...auth, x: z.number().min(0).max(13), y: z.number().min(0).max(13) }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "move", async (db, account) => {
+        const char = await loadChar(db, account.id);
+        if (!char) return { ok: false, message: "No character.", noState: true };
+        const st = char.st;
+        if (isBlocked(st.world, args.x, args.y)) {
+          return { ok: false, message: "That spot is blocked.", noState: true };
+        }
+        const dist = Math.hypot(args.x - st.x, args.y - st.y);
+        const elapsed = (Date.now() - st.lastMoveAt) / 1000;
+        if (dist > 4 + elapsed * 9) {
+          await audit(db, account.id, "move_rejected", `${st.name} dist ${dist.toFixed(1)} in ${elapsed.toFixed(1)}s`);
+          return { ok: false, message: "Movement too fast — position resynced.", noState: true };
+        }
+        const zoneError = zoneEntryError(st, args.x, args.y);
+        if (zoneError) return { ok: false, message: zoneError, noState: true };
+        st.x = args.x; st.y = args.y; st.lastMoveAt = Date.now();
+        const discovered = discoverZone(st);
+        await saveChar(db, char);
+        return { ok: true, message: discovered.trim(), noState: !discovered };
+      });
+    },
+  }),
+
+  travel: defineAction({
+    description: "Travels to another of the six worlds if the total-level requirement is met.",
+    request: z.object({ ...auth, world: z.string().max(20) }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "travel", async (db, account) => {
+        const char = await loadChar(db, account.id);
+        if (!char) return { ok: false, message: "Create a character first." };
+        const world = WORLDS.find((w) => w.id === args.world);
+        if (!world) return { ok: false, message: "That world does not exist." };
+        if (totalLevel(char.st) < world.minTotalLevel) {
+          return { ok: false, message: `${world.name} needs total level ${world.minTotalLevel} (you are ${totalLevel(char.st)}). Train skills to unlock it.` };
+        }
+        const tired = spendEnergy(char.st, 1);
+        if (tired) return { ok: false, message: tired };
+        const firstVisit = !char.st.discoveredWorlds.includes(world.id);
+        const SPAWN: Record<string, [number, number]> = {
+          village: [7, 7], forest: [7, 7], mines: [7, 2],
+          workshop: [7, 7], ice: [3, 10], arena: [7, 7],
+        };
+        const spawn = SPAWN[world.id] ?? [7, 7];
+        char.st.world = world.id; char.st.x = spawn[0]; char.st.y = spawn[1]; char.st.battle = null;
+        char.st.lastMoveAt = Date.now();
+        bump(char.st, "travel");
+        gainXp(char.st, "exploration", firstVisit ? 30 : 5);
+        if (firstVisit) char.st.discoveredWorlds.push(world.id);
+        const discovered = discoverZone(char.st);
+        await saveChar(db, char);
+        await audit(db, account.id, "travel", world.name);
+        return { ok: true, message: `${firstVisit ? "🌟 New region discovered! +30 exploration XP. " : ""}Welcome to ${world.name}! ${world.desc}${discovered}` };
+      });
+    },
+  }),
+
+  gather: defineAction({
+    description: "Gathers from a node; server checks world, distance, skill, energy and respawn timer.",
+    request: z.object({ ...auth, nodeId: z.string().max(40) }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "gather", async (db, account) => {
+        const char = await loadChar(db, account.id);
+        if (!char) return { ok: false, message: "Create a character first." };
+        const st = char.st;
+        const node = NODES.find((n) => n.id === args.nodeId);
+        if (!node) return { ok: false, message: "That resource does not exist." };
+        if (node.world !== st.world) return { ok: false, message: "You are not in that world." };
+        const nodeZoneError = zoneGateFor(st, node.world, node.x, node.y);
+        if (nodeZoneError) return { ok: false, message: nodeZoneError };
+        if (Math.hypot(node.x - st.x, node.y - st.y) > 4.5) {
+          return { ok: false, message: `Walk closer to ${node.label} first.` };
+        }
+        const lvl = levelForXp(st.skills[node.skill] ?? 0);
+        if (lvl < node.minLevel) return { ok: false, message: `${node.label} needs ${node.skill} level ${node.minLevel} (you are ${lvl}).` };
+        const now = Date.now();
+        if ((st.nodeReadyAt[node.id] ?? 0) > now) {
+          const secs = Math.ceil(((st.nodeReadyAt[node.id] ?? 0) - now) / 1000);
+          return { ok: false, message: `${node.label} is regrowing — ready in ${secs}s.` };
+        }
+        const tired = spendEnergy(st, 2);
+        if (tired) return { ok: false, message: tired };
+        st.nodeReadyAt[node.id] = now + Math.round(node.respawnSec * 1000 * 100 / (await worldConfig(db)).spawnPct);
+        // Step beside the node only if that tile is not in a locked zone;
+        // gathering must never carry a hero past a zone gate.
+        if (!zoneEntryError(st, node.x, Math.min(13, node.y + 1))) {
+          st.x = node.x; st.y = Math.min(13, node.y + 1);
+        }
+        st.lastMoveAt = now;
+        const toolPower = ITEMS[st.equipment.tool ?? ""]?.power ?? 0;
+        const qty = 1 + (Math.random() < 0.12 * toolPower ? 1 : 0);
+        give(st, node.item, qty);
+        bump(st, node.counter, qty);
+        bump(st, "gather_total", qty);
+        let msg = `+${qty} ${ITEMS[node.item]?.icon ?? ""} ${ITEMS[node.item]?.name ?? node.item} (+${node.xp} ${node.skill} XP)`;
+        if (node.bonusItem && Math.random() < (node.bonusChance ?? 0)) {
+          give(st, node.bonusItem);
+          msg += ` ✨ Bonus: ${ITEMS[node.bonusItem]?.name}!`;
+        }
+        msg += gainXp(st, node.skill, node.xp);
+        msg += discoverZone(st);
+        await saveChar(db, char);
+        return { ok: true, message: msg };
+      });
+    },
+  }),
+
+  startBattle: defineAction({
+    description: "Starts a turn-based battle with a monster in the current world.",
+    request: z.object({ ...auth, monsterId: z.string().max(40) }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "startBattle", async (db, account) => {
+        const char = await loadChar(db, account.id);
+        if (!char) return { ok: false, message: "Create a character first." };
+        const m = MONSTERS.find((x) => x.id === args.monsterId);
+        if (!m) return { ok: false, message: "That monster does not exist." };
+        if (m.world !== char.st.world) return { ok: false, message: "That monster is in another world." };
+        const monsterZoneError = zoneGateFor(char.st, m.world, m.x, m.y);
+        if (monsterZoneError) return { ok: false, message: monsterZoneError };
+        if (Math.hypot(m.x - char.st.x, m.y - char.st.y) > 4.5) {
+          return { ok: false, message: `Walk closer to ${m.name} first.` };
+        }
+        if (char.st.hp <= 5) return { ok: false, message: "You are too hurt to fight. Eat food or rest at the village inn." };
+        const diffPct = (await worldConfig(db)).difficultyPct;
+        char.st.battle = { monsterId: m.id, hp: Math.max(1, Math.round(m.hp * diffPct / 100)) };
+        if (!zoneEntryError(char.st, m.x, Math.min(13, m.y + 1))) {
+          char.st.x = m.x; char.st.y = Math.min(13, m.y + 1);
+        }
+        char.st.lastMoveAt = Date.now();
+        await saveChar(db, char);
+        return { ok: true, message: `${m.icon} ${m.name} appears! HP ${char.st.battle.hp}. Attack!` };
+      });
+    },
+  }),
+
+  attack: defineAction({
+    description: "One combat round: server rolls damage, grants loot/XP/gold on victory.",
+    request: z.object({ ...auth }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "attack", async (db, account) => {
+        const char = await loadChar(db, account.id);
+        if (!char) return { ok: false, message: "Create a character first." };
+        const st = char.st;
+        if (!st.battle) return { ok: false, message: "You are not in battle." };
+        const m = MONSTERS.find((x) => x.id === st.battle?.monsterId);
+        if (!m) { st.battle = null; await saveChar(db, char); return { ok: false, message: "The monster vanished." }; }
+        const tired = spendEnergy(st, 2);
+        if (tired) return { ok: false, message: tired };
+        const crit = Math.random() < 0.15;
+        const dmg = Math.max(1, Math.round(attackPower(st) * (0.8 + Math.random() * 0.5) * (crit ? 1.8 : 1)));
+        st.battle.hp -= dmg;
+        let msg = `You hit ${m.name} for ${dmg}${crit ? " CRITICAL!" : ""}.`;
+        if (st.battle.hp <= 0) {
+          st.battle = null;
+          const gold = m.gold[0] + Math.floor(Math.random() * (m.gold[1] - m.gold[0] + 1));
+          bump(st, m.counter);
+          if (m.counter !== "kill_monster") bump(st, "kill_monster");
+          msg += ` 🏆 Victory! +${m.xp} combat XP, +${gold} SNOW GOLD.`;
+          if (Math.random() < m.lootChance) { give(st, m.loot); msg += ` Loot: ${ITEMS[m.loot]?.icon} ${ITEMS[m.loot]?.name}.`; }
+          if (Math.random() < 0.12) { give(st, "hot_cocoa"); msg += " Extra drop: ☕ Hot Cocoa."; }
+          msg += gainXp(st, "combat", m.xp);
+          await gainGold(db, account.id, char.id, st, gold, `Defeated ${m.name}`);
+          await audit(db, account.id, "victory", m.name);
+          // Phase 5 dungeon: stage monsters advance the run; clearing the
+          // final stage pays once and shares a smaller reward with party
+          // members who are present in the Ice Kingdom.
+          if (st.dungeon && DUNGEON_STAGES[st.dungeon.stage] === m.id) {
+            st.dungeon.stage += 1;
+            if (st.dungeon.stage >= DUNGEON_STAGES.length) {
+              st.dungeon = null;
+              st.dungeonCooldownUntil = Date.now() + 4 * 3600_000;
+              bump(st, "dungeon_clear");
+              msg += " 🗝️ DUNGEON CLEARED! +300 SNOW GOLD, +250 combat XP. Next run in 4 hours.";
+              msg += gainXp(st, "combat", 250);
+              await gainGold(db, account.id, char.id, st, 300, "Royal dungeon cleared");
+              await audit(db, account.id, "dungeon_clear", st.name);
+              const myParty = await partyOf(db, account.id);
+              if (myParty) {
+                const members = await db.select().from(schema.partyMembers)
+                  .where(eq(schema.partyMembers.partyId, myParty.party.id));
+                for (const member of members) {
+                  if (member.accountId === account.id) continue;
+                  const ally = await loadChar(db, member.accountId);
+                  if (!ally || ally.st.world !== "ice") continue;
+                  bump(ally.st, "dungeon_party");
+                  gainXp(ally.st, "combat", 100);
+                  await gainGold(db, member.accountId, ally.id, ally.st, 100,
+                    `Party dungeon share (${st.name} cleared)`);
+                  await saveChar(db, ally);
+                }
+                msg += " Party members in the Ice Kingdom shared the reward.";
+              }
+            } else {
+              const next = MONSTERS.find((x) => x.id === DUNGEON_STAGES[st.dungeon?.stage ?? 0]);
+              msg += ` 🗝️ Dungeon stage ${st.dungeon.stage + 1}/${DUNGEON_STAGES.length} next: ${next?.icon} ${next?.name}. Continue from the World Map panel (Ice Kingdom → Royal Dungeon).`;
+            }
+          }
+        } else {
+          const taken = Math.max(1, Math.round(m.attack * (await worldConfig(db)).difficultyPct / 100 * (0.7 + Math.random() * 0.6)));
+          st.hp -= taken;
+          msg += ` ${m.name} hits you for ${taken} (your HP ${Math.max(0, st.hp)}/${st.maxHp}, monster HP ${st.battle.hp}).`;
+          if (st.hp <= 0) {
+            st.battle = null; st.hp = Math.floor(st.maxHp / 2);
+            st.energy = Math.floor(st.maxEnergy / 2);
+            st.world = "village"; st.x = 7; st.y = 7; st.lastMoveAt = Date.now();
+            msg += " 💫 You fainted and woke up in Christmas Village at half health and energy.";
+            await audit(db, account.id, "fainted", m.name);
+          }
+        }
+        await saveChar(db, char);
+        return { ok: true, message: msg };
+      });
+    },
+  }),
+
+  flee: defineAction({
+    description: "Escapes the current battle.",
+    request: z.object({ ...auth }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "flee", async (db, account) => {
+        const char = await loadChar(db, account.id);
+        if (!char) return { ok: false, message: "Create a character first." };
+        char.st.battle = null;
+        await saveChar(db, char);
+        return { ok: true, message: "You escaped safely." };
+      });
+    },
+  }),
+
+  heal: defineAction({
+    description: "Rests at the village inn for 10 SNOW GOLD to fully restore HP and energy.",
+    request: z.object({ ...auth }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "heal", async (db, account) => {
+        const char = await loadChar(db, account.id);
+        if (!char) return { ok: false, message: "Create a character first." };
+        const st = char.st;
+        if (st.world !== "village") return { ok: false, message: "The inn is in Christmas Village." };
+        if (st.hp >= st.maxHp && st.energy >= st.maxEnergy) return { ok: false, message: "You are already fully rested." };
+        if (!(await gainGold(db, account.id, char.id, st, -10, "Village inn rest"))) {
+          return { ok: false, message: "Resting costs 10 SNOW GOLD." };
+        }
+        st.hp = st.maxHp; st.energy = st.maxEnergy; st.lastEnergyAt = Date.now();
+        await saveChar(db, char);
+        return { ok: true, message: "You rested by the fire. HP and energy fully restored! 🔥" };
+      });
+    },
+  }),
+
+  craft: defineAction({
+    description: "Crafts a recipe; server verifies ingredients, skill level and energy.",
+    request: z.object({ ...auth, recipeId: z.string().max(40) }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "craft", async (db, account) => {
+        const char = await loadChar(db, account.id);
+        if (!char) return { ok: false, message: "Create a character first." };
+        const st = char.st;
+        const r = RECIPES.find((x) => x.id === args.recipeId);
+        if (!r) return { ok: false, message: "That recipe does not exist." };
+        const lvl = levelForXp(st.skills[r.skill] ?? 0);
+        if (lvl < r.minLevel) return { ok: false, message: `${r.name} needs ${r.skill} level ${r.minLevel} (you are ${lvl}).` };
+        if (r.reqWorkshop && st.workshopLevel < r.reqWorkshop) {
+          return { ok: false, message: `${r.name} needs workshop upgrade level ${r.reqWorkshop} (you have ${st.workshopLevel}). Upgrade your bench in Santa's Workshop.` };
+        }
+        if (r.reqWorkshop && st.world !== "workshop") {
+          return { ok: false, message: `Advanced crafting happens at your bench in Santa's Workshop.` };
+        }
+        for (const [item, qty] of Object.entries(r.inputs)) {
+          if ((st.inventory[item] ?? 0) < qty) {
+            return { ok: false, message: `You need ${qty}× ${ITEMS[item]?.name ?? item} (have ${st.inventory[item] ?? 0}).` };
+          }
+        }
+        const tired = spendEnergy(st, 3);
+        if (tired) return { ok: false, message: tired };
+        for (const [item, qty] of Object.entries(r.inputs)) take(st, item, qty);
+        give(st, r.output);
+        bump(st, r.counter);
+        bump(st, "craft_total");
+        const xpBonus = st.world === "workshop" ? [0, 0.1, 0.2, 0.35][st.workshopLevel] ?? 0 : 0;
+        const xpGain = Math.round(r.xp * (1 + xpBonus));
+        let msg = `Crafted ${r.icon} ${r.name}! (+${xpGain} ${r.skill} XP${xpBonus ? ` incl. bench bonus` : ""})`;
+        msg += gainXp(st, r.skill, xpGain);
+        await saveChar(db, char);
+        return { ok: true, message: msg };
+      });
+    },
+  }),
+
+  buy: defineAction({
+    description: "Buys from Merry the Merchant (server-checked price and balance).",
+    request: itemArg,
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "buy", async (db, account) => {
+        const char = await loadChar(db, account.id);
+        if (!char) return { ok: false, message: "Create a character first." };
+        const entry = SHOP.find((s) => s.item === args.item);
+        if (!entry) return { ok: false, message: "The merchant does not sell that." };
+        const priced = (await dynamicPrices(db, await economyConfig(db))).shop
+          .find((x) => x.item === args.item);
+        const unit = priced?.price ?? entry.price;
+        const cost = unit * args.qty;
+        if (!(await gainGold(db, account.id, char.id, char.st, -cost, `Bought ${ITEMS[args.item]?.name}`))) {
+          return { ok: false, message: `You need ${cost} SNOW GOLD (have ${char.st.gold}).` };
+        }
+        give(char.st, args.item, args.qty);
+        await saveChar(db, char);
+        return { ok: true, message: `Bought ${args.qty}× ${ITEMS[args.item]?.icon} ${ITEMS[args.item]?.name} for ${cost} SNOW GOLD${unit !== entry.price ? ` (dynamic price ${unit}, base ${entry.price})` : ""}.` };
+      });
+    },
+  }),
+
+  sell: defineAction({
+    description: "Sells an item from your bag to the merchant for SNOW GOLD.",
+    request: itemArg,
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "sell", async (db, account) => {
+        const char = await loadChar(db, account.id);
+        if (!char) return { ok: false, message: "Create a character first." };
+        const def = ITEMS[args.item];
+        if (!def) return { ok: false, message: "Unknown item." };
+        if (!take(char.st, args.item, args.qty)) return { ok: false, message: "You do not have that many." };
+        const unitSell = (await dynamicPrices(db, await economyConfig(db))).sellPrices[args.item] ?? def.sell;
+        const total = unitSell * args.qty;
+        await gainGold(db, account.id, char.id, char.st, total, `Sold ${def.name}`);
+        await saveChar(db, char);
+        return { ok: true, message: `Sold ${args.qty}× ${def.icon} ${def.name} for ${total} SNOW GOLD${unitSell !== def.sell ? ` (dynamic sell price ${unitSell}, base ${def.sell})` : ""}.` };
+      });
+    },
+  }),
+
+  useItem: defineAction({
+    description: "Eats food (HP + energy) or equips gear if skill requirements are met.",
+    request: z.object({ ...auth, item: z.string().max(40) }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "useItem", async (db, account) => {
+        const char = await loadChar(db, account.id);
+        if (!char) return { ok: false, message: "Create a character first." };
+        const st = char.st;
+        const def = ITEMS[args.item];
+        if (!def || (st.inventory[args.item] ?? 0) < 1) return { ok: false, message: "That item is not in your bag." };
+        if (def.heal) {
+          take(st, args.item);
+          st.hp = Math.min(st.maxHp, st.hp + def.heal);
+          st.energy = Math.min(st.maxEnergy, st.energy + 20);
+          await saveChar(db, char);
+          return { ok: true, message: `${def.icon} ${def.name}: HP ${st.hp}/${st.maxHp}, energy ${st.energy}/${st.maxEnergy}.` };
+        }
+        if (def.slot) {
+          if (def.reqSkill && def.reqLevel && levelForXp(st.skills[def.reqSkill] ?? 0) < def.reqLevel) {
+            return { ok: false, message: `${def.name} needs ${def.reqSkill} level ${def.reqLevel} (you are ${levelForXp(st.skills[def.reqSkill] ?? 0)}).` };
+          }
+          st.equipment[def.slot] = args.item;
+          await saveChar(db, char);
+          return { ok: true, message: `Equipped ${def.icon} ${def.name} (${def.slot}).` };
+        }
+        return { ok: false, message: `${def.name} is a crafting material — sell it, bank it, or craft with it.` };
+      });
+    },
+  }),
+
+  unequip: defineAction({
+    description: "Removes the item equipped in a slot.",
+    request: z.object({ ...auth, slot: z.enum(["weapon", "tool", "outfit", "pet", "mount"]) }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "unequip", async (db, account) => {
+        const char = await loadChar(db, account.id);
+        if (!char) return { ok: false, message: "Create a character first." };
+        const item = char.st.equipment[args.slot];
+        if (!item) return { ok: false, message: "Nothing equipped there." };
+        delete char.st.equipment[args.slot];
+        await saveChar(db, char);
+        return { ok: true, message: `Unequipped ${ITEMS[item]?.icon} ${ITEMS[item]?.name}.` };
+      });
+    },
+  }),
+
+  bankTransfer: defineAction({
+    description: "Deposits an item into the bank vault or withdraws it (ownership-checked).",
+    request: z.object({ ...auth, item: z.string().max(40), qty: z.number().int().min(1).max(999), direction: z.enum(["deposit", "withdraw"]) }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "bankTransfer", async (db, account) => {
+        const char = await loadChar(db, account.id);
+        if (!char) return { ok: false, message: "Create a character first." };
+        const st = char.st;
+        const def = ITEMS[args.item];
+        if (!def) return { ok: false, message: "Unknown item." };
+        if (args.direction === "deposit") {
+          if (!take(st, args.item, args.qty)) return { ok: false, message: "You do not have that many in your bag." };
+          st.bank[args.item] = (st.bank[args.item] ?? 0) + args.qty;
+        } else {
+          if ((st.bank[args.item] ?? 0) < args.qty) return { ok: false, message: "That many are not in the vault." };
+          st.bank[args.item] = (st.bank[args.item] ?? 0) - args.qty;
+          if (st.bank[args.item] === 0) delete st.bank[args.item];
+          give(st, args.item, args.qty);
+        }
+        await saveChar(db, char);
+        return { ok: true, message: `${args.direction === "deposit" ? "Deposited" : "Withdrew"} ${args.qty}× ${def.icon} ${def.name}.` };
+      });
+    },
+  }),
+
+  questAction: defineAction({
+    description: "Accepts (with prerequisites), abandons or claims a quest; claims verified against server counters, once only.",
+    request: z.object({ ...auth, questId: z.string().max(60), action: z.enum(["accept", "abandon", "claim"]) }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "questAction", async (db, account) => {
+        const char = await loadChar(db, account.id);
+        if (!char) return { ok: false, message: "Create a character first." };
+        const st = char.st;
+        const allQuests = await mergedQuests(db);
+        const q = allQuests.find((x) => x.id === args.questId);
+        if (!q) return { ok: false, message: "That quest does not exist." };
+        if (!q.active && args.action !== "abandon") return { ok: false, message: "That quest is currently switched off by the admin." };
+        if (args.action === "accept") {
+          if (st.doneQuests.includes(q.id) && !q.repeat) return { ok: false, message: "Quest already completed." };
+          if (q.repeat && (st.questCooldowns[q.id] ?? 0) > Date.now()) {
+            const hrs = Math.ceil(((st.questCooldowns[q.id] ?? 0) - Date.now()) / 3600_000);
+            return { ok: false, message: `${q.name} resets in about ${hrs} hour${hrs === 1 ? "" : "s"} (${q.repeat} quest).` };
+          }
+          if (q.id in st.activeQuests) return { ok: false, message: "Quest already active." };
+          if (q.prereq && !st.doneQuests.includes(q.prereq)) {
+            const pre = allQuests.find((x) => x.id === q.prereq);
+            return { ok: false, message: `Finish “${pre?.name ?? q.prereq}” first — quests unlock in order.` };
+          }
+          if (Object.keys(st.activeQuests).length >= 5) return { ok: false, message: "Quest log full (5). Finish or abandon one first." };
+          // Exploration quests count zones already discovered.
+          st.activeQuests[q.id] = q.counter.startsWith("explore_") ? 0 : st.counters[q.counter] ?? 0;
+          await saveChar(db, char);
+          return { ok: true, message: `📜 Quest accepted: ${q.name} — ${q.desc}` };
+        }
+        if (args.action === "abandon") {
+          delete st.activeQuests[q.id];
+          await saveChar(db, char);
+          return { ok: true, message: `Abandoned quest: ${q.name}.` };
+        }
+        if (st.doneQuests.includes(q.id) && !q.repeat) return { ok: false, message: "Reward already claimed for this quest." };
+        const baseline = st.activeQuests[q.id];
+        if (baseline === undefined) return { ok: false, message: "Accept the quest first." };
+        const progress = (st.counters[q.counter] ?? 0) - baseline;
+        if (progress < q.target) return { ok: false, message: `Not finished yet: ${progress}/${q.target}. ${q.desc}` };
+        delete st.activeQuests[q.id];
+        if (!st.doneQuests.includes(q.id)) st.doneQuests.push(q.id);
+        if (q.repeat) {
+          const now = new Date();
+          const reset = q.repeat === "daily"
+            ? Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1)
+            : Date.now() + 7 * 24 * 3600_000;
+          st.questCooldowns[q.id] = reset;
+        }
+        bump(st, "quest_done");
+        const questGold = Math.min(q.gold, (await economyConfig(db)).rewardCapGold);
+        let msg = `🏆 Quest complete: ${q.name}! +${q.xp} ${q.skill} XP, +${questGold} SNOW GOLD.`;
+        msg += gainXp(st, q.skill, q.xp);
+        await gainGold(db, account.id, char.id, st, questGold, `Quest: ${q.name}`);
+        await claimOnce(db, account.id, `quest:${q.id}:${q.repeat ? st.questCooldowns[q.id] ?? 0 : "once"}`, "quest", q.name, questGold);
+        await audit(db, account.id, "quest_claim", q.name);
+        await saveChar(db, char);
+        return { ok: true, message: msg };
+      });
+    },
+  }),
+
+  claimAchievement: defineAction({
+    description: "Claims an unlocked achievement's SNOW GOLD reward, once per achievement.",
+    request: z.object({ ...auth, achievementId: z.string().max(40) }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "claimAchievement", async (db, account) => {
+        const char = await loadChar(db, account.id);
+        if (!char) return { ok: false, message: "Create a character first." };
+        const st = char.st;
+        const a = (await mergedAchievements(db)).find((x) => x.id === args.achievementId);
+        if (!a) return { ok: false, message: "Unknown achievement." };
+        if (!a.active) return { ok: false, message: "That achievement is currently switched off by the admin." };
+        if (st.claimedAchievements.includes(a.id)) return { ok: false, message: "Achievement reward already claimed." };
+        const progress = st.counters[a.counter] ?? 0;
+        if (progress < a.target) return { ok: false, message: `${a.name}: ${progress}/${a.target} — not unlocked yet.` };
+        const achGold = Math.min(a.rewardGold, (await economyConfig(db)).rewardCapGold);
+        if (!(await claimOnce(db, account.id, `achievement:${a.id}`, "achievement", a.name, achGold))) {
+          return { ok: false, message: "Achievement reward already claimed." };
+        }
+        st.claimedAchievements.push(a.id);
+        await gainGold(db, account.id, char.id, st, achGold, `Achievement: ${a.name}`);
+        await audit(db, account.id, "achievement_claim", a.name);
+        await saveChar(db, char);
+        return { ok: true, message: `${a.icon} Achievement claimed: ${a.name}! +${achGold} SNOW GOLD.` };
+      });
+    },
+  }),
+
+  eventAction: defineAction({
+    description: "Delivers presents, contributes decorations, or claims an event milestone (once each).",
+    request: z.object({
+      ...auth,
+      action: z.enum(["deliver_present", "contribute_decoration", "claim_milestone"]),
+      eventId: z.string().max(40).optional(),
+    }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "eventAction", async (db, account) => {
+        const char = await loadChar(db, account.id);
+        if (!char) return { ok: false, message: "Create a character first." };
+        const st = char.st;
+        if (args.action === "deliver_present") {
+          if (st.world !== "village") return { ok: false, message: "Santa is in Christmas Village." };
+          if (!take(st, "lost_present")) return { ok: false, message: "You have no lost presents. Search the Snowflake Forest!" };
+          bump(st, "deliver_present");
+          let msg = "🎅 Santa: \"Ho ho ho, you found one!\" +60 SNOW GOLD, +30 exploration XP.";
+          msg += gainXp(st, "exploration", 30);
+          await gainGold(db, account.id, char.id, st, 60, "Delivered lost present");
+          await saveChar(db, char);
+          return { ok: true, message: msg };
+        }
+        if (args.action === "contribute_decoration") {
+          if (!take(st, "decoration")) return { ok: false, message: "You have no decorations. Craft or gather some first." };
+          bump(st, "contribute_decoration");
+          let msg = "🎄 You hung a decoration on the community tree! +20 SNOW GOLD.";
+          msg += gainXp(st, "crafting", 15);
+          await gainGold(db, account.id, char.id, st, 20, "Tree festival contribution");
+          msg += await addCommunityProgress(db, account, char, "tree", 1);
+          await saveChar(db, char);
+          return { ok: true, message: msg };
+        }
+        const ev = EVENTS.find((e) => e.id === args.eventId);
+        if (!ev) return { ok: false, message: "Unknown event." };
+        const settingRows = await db.select().from(schema.settings).where(eq(schema.settings.key, `event_${ev.id}`));
+        if (settingRows[0]?.value === "off") return { ok: false, message: "This event is currently switched off by the admin." };
+        const claimed = st.eventClaims[ev.id] ?? 0;
+        const next = ev.milestones[claimed];
+        if (next === undefined) return { ok: false, message: "All milestones claimed. Amazing!" };
+        const progress = st.counters[ev.counter] ?? 0;
+        if (progress < next) return { ok: false, message: `${ev.name}: ${progress}/${next} for the next milestone.` };
+        st.eventClaims[ev.id] = claimed + 1;
+        let msg = `🎉 ${ev.name} milestone ${claimed + 1} claimed! +${ev.rewardGold} SNOW GOLD.`;
+        if (ev.rewardItem && claimed === ev.milestones.length - 1) {
+          give(st, ev.rewardItem);
+          msg += ` Bonus: ${ITEMS[ev.rewardItem]?.icon} ${ITEMS[ev.rewardItem]?.name}!`;
+        }
+        await gainGold(db, account.id, char.id, st, ev.rewardGold, `Event milestone: ${ev.name}`);
+        await audit(db, account.id, "event_claim", ev.name);
+        await saveChar(db, char);
+        return { ok: true, message: msg };
+      });
+    },
+  }),
+
+  dailyClaim: defineAction({
+    description: "Claims the once-per-day gift (server date-checked, duplicate-safe).",
+    request: z.object({ ...auth }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "dailyClaim", async (db, account) => {
+        const char = await loadChar(db, account.id);
+        if (!char) return { ok: false, message: "Create a character first." };
+        const st = char.st;
+        const today = new Date().toISOString().slice(0, 10);
+        if (st.lastDaily === today) return { ok: false, message: "Today's gift is already claimed. Come back tomorrow!" };
+        if (!(await claimOnce(db, account.id, `daily:${today}`, "daily", "Daily gift", 0))) {
+          return { ok: false, message: "Today's gift is already claimed. Come back tomorrow!" };
+        }
+        const yesterday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+        st.dailyStreak = st.lastDaily === yesterday ? st.dailyStreak + 1 : 1;
+        st.lastDaily = today;
+        bump(st, "daily_claim");
+        st.energy = st.maxEnergy; st.lastEnergyAt = Date.now();
+        const gold = 40 + st.dailyStreak * 10;
+        give(st, "lost_present");
+        await gainGold(db, account.id, char.id, st, gold, "Daily gift");
+        await saveChar(db, char);
+        return { ok: true, message: `🎁 Day ${st.dailyStreak} gift: +${gold} SNOW GOLD, a Lost Present, and full energy!` };
+      });
+    },
+  }),
+
+  marketplace: defineAction({
+    description: "Lists an item, cancels your own listing, or buys another player's listing (atomic gold/item transfer).",
+    request: z.object({
+      ...auth,
+      action: z.enum(["list", "cancel", "buy"]),
+      item: z.string().max(40).optional(),
+      qty: z.number().int().min(1).max(999).optional(),
+      price: z.number().int().min(1).max(100000).optional(),
+      listingId: z.number().int().optional(),
+    }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "marketplace", async (db, account) => {
+        const char = await loadChar(db, account.id);
+        if (!char) return { ok: false, message: "Create a character first." };
+        const st = char.st;
+        if (args.action === "list") {
+          if (!args.item || !ITEMS[args.item]) return { ok: false, message: "Pick an item to list." };
+          const qty = args.qty ?? 1;
+          const price = args.price ?? 10;
+          if (!take(st, args.item, qty)) return { ok: false, message: "You do not have that many." };
+          await db.insert(schema.listings).values({
+            accountId: account.id, sellerName: st.name, itemId: args.item, qty, price,
+          });
+          await saveChar(db, char);
+          await audit(db, account.id, "market_list", `${qty}× ${ITEMS[args.item]?.name} @ ${price}`);
+          return { ok: true, message: `Listed ${qty}× ${ITEMS[args.item]?.icon} ${ITEMS[args.item]?.name} for ${price} SNOW GOLD.` };
+        }
+        const rows = await db.select().from(schema.listings).where(eq(schema.listings.id, args.listingId ?? -1));
+        const listing = rows[0];
+        if (!listing) return { ok: false, message: "Listing not found (it may have just sold)." };
+        if (args.action === "cancel") {
+          if (listing.accountId !== account.id) return { ok: false, message: "You can only cancel your own listings." };
+          give(st, listing.itemId, listing.qty);
+          await db.delete(schema.listings).where(eq(schema.listings.id, listing.id));
+          await saveChar(db, char);
+          return { ok: true, message: `Listing cancelled — ${listing.qty}× ${ITEMS[listing.itemId]?.name} returned to your bag.` };
+        }
+        // buy another player's listing
+        if (listing.accountId === account.id) return { ok: false, message: "That is your own listing — cancel it instead." };
+        if (listing.accountId === null) return { ok: false, message: "That listing has no seller account." };
+        const seller = await loadChar(db, listing.accountId);
+        if (!seller) return { ok: false, message: "The seller's hero no longer exists." };
+        if (!(await gainGold(db, account.id, char.id, st, -listing.price,
+          `Marketplace: bought ${ITEMS[listing.itemId]?.name} from ${seller.st.name}`))) {
+          return { ok: false, message: `You need ${listing.price} SNOW GOLD (have ${st.gold}).` };
+        }
+        give(st, listing.itemId, listing.qty);
+        bump(st, "market_buy");
+        const cfg = await economyConfig(db);
+        const fee = Math.floor(listing.price * cfg.feePct / 100);
+        const sellerReceives = listing.price - fee;
+        await gainGold(db, listing.accountId, seller.id, seller.st, sellerReceives,
+          `Marketplace: sold ${ITEMS[listing.itemId]?.name} to ${st.name} (fee ${fee})`);
+        bump(seller.st, "market_sell");
+        await db.insert(schema.marketTransactions).values({
+          sellerId: listing.accountId, buyerId: account.id, itemId: listing.itemId,
+          qty: listing.qty, price: listing.price, fee, status: "completed",
+        });
+        await db.delete(schema.listings).where(eq(schema.listings.id, listing.id));
+        await saveChar(db, seller);
+        await saveChar(db, char);
+        await audit(db, account.id, "market_buy",
+          `${listing.qty}× ${ITEMS[listing.itemId]?.name} @ ${listing.price} (fee ${fee}) from ${seller.st.name}`);
+        return { ok: true, message: `Bought ${listing.qty}× ${ITEMS[listing.itemId]?.icon} ${ITEMS[listing.itemId]?.name} from ${seller.st.name} for ${listing.price} SNOW GOLD! Seller received ${sellerReceives} after the ${cfg.feePct}% marketplace fee (${fee} burned).` };
+      });
+    },
+  }),
+
+  chat: defineAction({
+    description: "Sends a chat message to global, local (same world), guild, party or a private recipient; spam- and mute-checked.",
+    request: z.object({
+      ...auth, text: z.string().trim().min(1).max(300),
+      channel: z.enum(["global", "local", "guild", "party", "private"]).default("global"),
+      recipientAccountId: z.number().int().optional(),
+      recipientName: z.string().trim().max(20).optional(),
+    }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "chat", async (db, account) => {
+        const char = await loadChar(db, account.id);
+        if (!char) return { ok: false, message: "Create a character first." };
+        const mute = await activeMute(db, account.id);
+        if (mute) {
+          return { ok: false, message: `You are muted by a moderator until ${mute.mutedUntil.toLocaleString()}.` };
+        }
+        // Spam protection: identical repeat within 30s is rejected.
+        const recent = await db.select().from(schema.chatLog)
+          .where(eq(schema.chatLog.accountId, account.id))
+          .orderBy(desc(schema.chatLog.id)).limit(3);
+        if (recent.some((r) => r.text === args.text && Date.now() - r.createdAt.getTime() < 30_000)) {
+          return { ok: false, message: "That message was just sent — please don't repeat it." };
+        }
+        let guildId: number | null = null;
+        let partyId: number | null = null;
+        let recipientId: number | null = null;
+        if (args.channel === "guild") {
+          const g = await guildOf(db, account.id);
+          if (!g) return { ok: false, message: "Join a guild first to use guild chat." };
+          guildId = g.guild.id;
+        }
+        if (args.channel === "party") {
+          const p = await partyOf(db, account.id);
+          if (!p) return { ok: false, message: "Join a party first to use party chat." };
+          partyId = p.party.id;
+        }
+        if (args.channel === "private") {
+          const target = args.recipientAccountId
+            ? await heroByAccount(db, args.recipientAccountId)
+            : args.recipientName ? await findHeroByName(db, args.recipientName) : null;
+          if (!target) return { ok: false, message: "That hero was not found." };
+          if (target.accountId === account.id) return { ok: false, message: "You cannot message yourself." };
+          const theirBlocks = await blockedIds(db, target.accountId);
+          if (theirBlocks.has(account.id)) return { ok: false, message: "That player is not accepting messages from you." };
+          recipientId = target.accountId;
+        }
+        const sender = char.st.name;
+        await db.insert(schema.chatLog).values({
+          accountId: account.id, sender, text: args.text, channel: args.channel,
+          world: char.st.world, recipientAccountId: recipientId, guildId, partyId,
+        });
+        if (args.channel !== "global") {
+          return { ok: true, message: "", mp: await multiplayerState(db, account), noState: true };
+        }
+        const t = args.text.toLowerCase();
+        let npc: string | null = null;
+        let answer = "";
+        if (t.includes("dragon") || t.includes("boss")) { npc = "Frost Queen 👸"; answer = "The Ice Dragon (420 HP) nests in the Christmas Arena. Bring a Frost Blade, food, and Combat level 8+."; }
+        else if (t.includes("present") || t.includes("santa")) { npc = "Santa Claus 🎅"; answer = "Lost presents sparkle in the Snowflake Forest, Frozen Mines and Ice Kingdom. Bring them to me in the Village for 60 SNOW GOLD each!"; }
+        else if (t.includes("gold") || t.includes("money") || t.includes("earn")) { npc = "Merry the Merchant 🧑‍🎄"; answer = "SNOW GOLD is our in-game coin — earn it from quests, monsters and selling loot. It is never real cash or crypto."; }
+        else if (t.includes("mine") || t.includes("crystal") || t.includes("gem")) { npc = "Glimmer the Miner ⛏️"; answer = "The Frozen Mines unlock at total level 12. Silver needs Mining 4, gold 8, ice gems 12."; }
+        else if (t.includes("craft") || t.includes("toy") || t.includes("gift")) { npc = "Tinker the Elf 🧝"; answer = "In the Workshop: 3 pine + 1 iron makes a Toy Train. Add a decoration to wrap a Gift for Santa's deliveries!"; }
+        else if (t.includes("quest")) { npc = "Santa Claus 🎅"; answer = "There are 132 quests on the board — each chain unlocks in order. You can hold 5 at once."; }
+        else if (t.includes("energy") || t.includes("tired")) { npc = "Tinker the Elf 🧝"; answer = "Gathering, crafting and fighting use energy. Eat food, rest at the inn, or wait — it returns 1 every 20 seconds."; }
+        if (npc) await db.insert(schema.chatLog).values({ sender: npc, text: answer, channel: "global" });
+        return { ok: true, message: "", mp: await multiplayerState(db, account), noState: true };
+      });
+    },
+  }),
+
+  sync: defineAction({
+    description: "Multiplayer heartbeat: publishes your validated position/animation and returns live presence, chat, friends, party, guild and boss state.",
+    request: z.object({
+      ...auth,
+      clientId: z.string().min(4).max(64),
+      x: z.number().min(0).max(13).optional(),
+      y: z.number().min(0).max(13).optional(),
+      anim: z.enum(["idle", "walk", "battle", "gather"]).default("idle"),
+      force: z.boolean().default(false),
+    }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "sync", async (db, account) => {
+        const char = await loadChar(db, account.id);
+        if (!char) return { ok: false, message: "Create a character first.", noState: true };
+        const now = Date.now();
+        const existingRows = await db.select().from(schema.presence)
+          .where(eq(schema.presence.accountId, account.id)).limit(1);
+        const existing = existingRows[0];
+        // Duplicate-session prevention: one live game client per account.
+        if (existing && existing.clientId !== args.clientId
+          && now - existing.updatedAt.getTime() < PRESENCE_TTL_MS && !args.force) {
+          return { ok: true, message: "", noState: true, mp: await multiplayerState(db, account, true) };
+        }
+        // Position intent is re-validated (bounds/collision/speed/zones) like move.
+        let px = char.st.x, py = char.st.y;
+        let notice = "";
+        if (args.x !== undefined && args.y !== undefined
+          && !isBlocked(char.st.world, args.x, args.y)
+          && !zoneEntryError(char.st, args.x, args.y)) {
+          const dist = Math.hypot(args.x - char.st.x, args.y - char.st.y);
+          const elapsed = (now - char.st.lastMoveAt) / 1000;
+          if (dist <= 4 + elapsed * 9) {
+            px = args.x; py = args.y;
+            if (dist > 0.01) {
+              char.st.x = px; char.st.y = py; char.st.lastMoveAt = now;
+              notice = discoverZone(char.st).trim();
+              await saveChar(db, char);
+            }
+          } else {
+            await audit(db, account.id, "sync_move_rejected",
+              `${char.st.name} dist ${dist.toFixed(1)} in ${elapsed.toFixed(1)}s`);
+          }
+        }
+        const values = {
+          accountId: account.id, clientId: args.clientId, world: char.st.world,
+          x: px, y: py, anim: char.st.battle ? "battle" : args.anim,
+          connectedAt: existing && existing.clientId === args.clientId
+            ? existing.connectedAt : new Date(now),
+          updatedAt: new Date(now),
+        };
+        if (existing) {
+          await db.update(schema.presence).set(values)
+            .where(eq(schema.presence.accountId, account.id));
+        } else {
+          await db.insert(schema.presence).values(values);
+        }
+        // Prune long-dead presence rows.
+        await db.delete(schema.presence)
+          .where(lt(schema.presence.updatedAt, new Date(now - 10 * 60_000)))
+          .catch(() => undefined);
+        const mpState = await multiplayerState(db, account);
+        return { ok: true, message: "", noState: true, mp: { ...mpState, notice } };
+      });
+    },
+  }),
+
+  disconnect: defineAction({
+    description: "Marks you offline immediately (presence heartbeat stops).",
+    request: z.object({ ...auth, clientId: z.string().min(4).max(64) }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "disconnect", async (db, account) => {
+        const rows = await db.select().from(schema.presence)
+          .where(eq(schema.presence.accountId, account.id)).limit(1);
+        if (rows[0]?.clientId === args.clientId) {
+          await db.delete(schema.presence).where(eq(schema.presence.accountId, account.id));
+        }
+        return { ok: true, message: "", noState: true };
+      });
+    },
+  }),
+
+  social: defineAction({
+    description: "Friends and safety: send/accept/reject/remove friend requests, join a friend's world, mute or block players.",
+    request: z.object({
+      ...auth,
+      action: z.enum(["friend_request", "friend_accept", "friend_reject", "friend_remove",
+        "join_friend", "block", "mute", "unblock"]),
+      targetAccountId: z.number().int().optional(),
+      targetName: z.string().trim().max(20).optional(),
+      requestId2: z.number().int().optional(),
+    }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "social", async (db, account) => {
+        const char = await loadChar(db, account.id);
+        if (!char) return { ok: false, message: "Create a character first." };
+        const done = async (ok: boolean, message: string): Promise<Outcome> =>
+          ({ ok, message, mp: await multiplayerState(db, account), noState: true });
+
+        if (args.action === "friend_accept" || args.action === "friend_reject") {
+          const rows = await db.select().from(schema.friendships)
+            .where(eq(schema.friendships.id, args.requestId2 ?? -1)).limit(1);
+          const req = rows[0];
+          if (!req || req.addresseeId !== account.id || req.status !== "pending") {
+            return done(false, "That friend request is no longer available.");
+          }
+          const from = await heroByAccount(db, req.requesterId);
+          if (args.action === "friend_reject") {
+            await db.delete(schema.friendships).where(eq(schema.friendships.id, req.id));
+            return done(true, `Declined ${from?.st.name ?? "the"} friend request.`);
+          }
+          await db.update(schema.friendships)
+            .set({ status: "accepted", updatedAt: new Date() })
+            .where(eq(schema.friendships.id, req.id));
+          await audit(db, account.id, "friend_accept", from?.st.name ?? String(req.requesterId));
+          return done(true, `🎉 You and ${from?.st.name} are now friends!`);
+        }
+
+        const target = args.targetAccountId
+          ? await heroByAccount(db, args.targetAccountId)
+          : args.targetName ? await findHeroByName(db, args.targetName) : null;
+        if (!target) return done(false, "That hero was not found. Check the name and try again.");
+        if (target.accountId === account.id) return done(false, "That is you!");
+
+        if (args.action === "friend_request") {
+          const theirBlocks = await blockedIds(db, target.accountId);
+          if (theirBlocks.has(account.id)) return done(false, "That player is not accepting requests from you.");
+          const rows = await db.select().from(schema.friendships);
+          const existing = rows.find((f) =>
+            (f.requesterId === account.id && f.addresseeId === target.accountId)
+            || (f.requesterId === target.accountId && f.addresseeId === account.id));
+          if (existing?.status === "accepted") return done(false, `You are already friends with ${target.st.name}.`);
+          if (existing) {
+            if (existing.requesterId === account.id) return done(false, `Request already sent to ${target.st.name}.`);
+            await db.update(schema.friendships)
+              .set({ status: "accepted", updatedAt: new Date() })
+              .where(eq(schema.friendships.id, existing.id));
+            return done(true, `🎉 You and ${target.st.name} are now friends!`);
+          }
+          await db.insert(schema.friendships)
+            .values({ requesterId: account.id, addresseeId: target.accountId, status: "pending" });
+          return done(true, `Friend request sent to ${target.st.name}.`);
+        }
+        if (args.action === "friend_remove") {
+          const rows = await db.select().from(schema.friendships);
+          const existing = rows.find((f) =>
+            (f.requesterId === account.id && f.addresseeId === target.accountId)
+            || (f.requesterId === target.accountId && f.addresseeId === account.id));
+          if (!existing) return done(false, "You are not friends with that hero.");
+          await db.delete(schema.friendships).where(eq(schema.friendships.id, existing.id));
+          return done(true, `Removed ${target.st.name} from your friends.`);
+        }
+        if (args.action === "join_friend") {
+          const rows = await db.select().from(schema.friendships);
+          const isFriend = rows.some((f) => f.status === "accepted" && (
+            (f.requesterId === account.id && f.addresseeId === target.accountId)
+            || (f.requesterId === target.accountId && f.addresseeId === account.id)));
+          if (!isFriend) return done(false, "You can only join a friend's location.");
+          const world = WORLDS.find((w) => w.id === target.st.world);
+          if (!world) return done(false, "Your friend is somewhere unreachable.");
+          if (totalLevel(char.st) < world.minTotalLevel) {
+            return done(false, `${world.name} needs total level ${world.minTotalLevel} (you are ${totalLevel(char.st)}).`);
+          }
+          const tired = spendEnergy(char.st, 1);
+          if (tired) return done(false, tired);
+          char.st.world = world.id;
+          char.st.x = Math.max(0, Math.min(13, target.st.x + 1));
+          char.st.y = Math.max(0, Math.min(13, target.st.y));
+          if (isBlocked(world.id, char.st.x, char.st.y)
+            || zoneGateFor(char.st, world.id, char.st.x, char.st.y)) {
+            const fallback: Record<string, [number, number]> = { mines: [7, 2], ice: [3, 10] };
+            const fb = fallback[world.id] ?? [7, 7];
+            char.st.x = fb[0]; char.st.y = fb[1];
+          }
+          if (!char.st.discoveredWorlds.includes(world.id)) char.st.discoveredWorlds.push(world.id);
+          discoverZone(char.st);
+          char.st.battle = null; char.st.lastMoveAt = Date.now();
+          await saveChar(db, char);
+          return { ok: true, message: `🧭 Joined ${target.st.name} in ${world.name}!`,
+            mp: await multiplayerState(db, account) };
+        }
+        if (args.action === "block" || args.action === "mute") {
+          const kind = args.action === "block" ? "block" : "mute";
+          const rows = await db.select().from(schema.blocks)
+            .where(and(eq(schema.blocks.blockerId, account.id),
+              eq(schema.blocks.blockedId, target.accountId))).limit(1);
+          if (rows[0]) {
+            await db.update(schema.blocks).set({ kind }).where(eq(schema.blocks.id, rows[0].id));
+          } else {
+            await db.insert(schema.blocks)
+              .values({ blockerId: account.id, blockedId: target.accountId, kind });
+          }
+          if (kind === "block") {
+            const rows2 = await db.select().from(schema.friendships);
+            const existing = rows2.find((f) =>
+              (f.requesterId === account.id && f.addresseeId === target.accountId)
+              || (f.requesterId === target.accountId && f.addresseeId === account.id));
+            if (existing) await db.delete(schema.friendships).where(eq(schema.friendships.id, existing.id));
+          }
+          await audit(db, account.id, kind === "block" ? "player_block" : "player_mute", target.st.name);
+          return done(true, kind === "block"
+            ? `🚫 Blocked ${target.st.name}. Their messages are hidden and they cannot message you.`
+            : `🔇 Muted ${target.st.name}. Their messages are hidden for you.`);
+        }
+        // unblock
+        await db.delete(schema.blocks).where(and(
+          eq(schema.blocks.blockerId, account.id), eq(schema.blocks.blockedId, target.accountId)));
+        return done(true, `Unblocked ${target.st.name}.`);
+      });
+    },
+  }),
+
+  party: defineAction({
+    description: "Party system: create, invite, accept/decline, leave, kick (leader), rally to the Arena boss.",
+    request: z.object({
+      ...auth,
+      action: z.enum(["create", "invite", "accept", "decline", "leave", "kick", "rally"]),
+      targetAccountId: z.number().int().optional(),
+      targetName: z.string().trim().max(20).optional(),
+      inviteId: z.number().int().optional(),
+    }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "party", async (db, account) => {
+        const char = await loadChar(db, account.id);
+        if (!char) return { ok: false, message: "Create a character first." };
+        const done = async (ok: boolean, message: string): Promise<Outcome> =>
+          ({ ok, message, mp: await multiplayerState(db, account), noState: true });
+        const myParty = await partyOf(db, account.id);
+
+        if (args.action === "create") {
+          if (myParty) return done(false, "You are already in a party. Leave it first.");
+          const inserted = await db.insert(schema.parties)
+            .values({ leaderId: account.id }).returning();
+          const party = inserted[0];
+          if (!party) return done(false, "Could not create the party. Please retry.");
+          await db.insert(schema.partyMembers).values({ partyId: party.id, accountId: account.id });
+          return done(true, "🎉 Party created! Invite friends from the People panel.");
+        }
+        if (args.action === "accept" || args.action === "decline") {
+          const rows = await db.select().from(schema.partyInvites)
+            .where(eq(schema.partyInvites.id, args.inviteId ?? -1)).limit(1);
+          const invite = rows[0];
+          if (!invite || invite.toId !== account.id || invite.status !== "pending") {
+            return done(false, "That party invitation is no longer available.");
+          }
+          if (args.action === "decline") {
+            await db.update(schema.partyInvites).set({ status: "declined" })
+              .where(eq(schema.partyInvites.id, invite.id));
+            return done(true, "Party invitation declined.");
+          }
+          if (myParty) return done(false, "Leave your current party first.");
+          const members = await db.select().from(schema.partyMembers)
+            .where(eq(schema.partyMembers.partyId, invite.partyId));
+          if (members.length >= 5) return done(false, "That party is full (5 heroes).");
+          const partyRows = await db.select().from(schema.parties)
+            .where(eq(schema.parties.id, invite.partyId)).limit(1);
+          if (!partyRows[0]) return done(false, "That party no longer exists.");
+          await db.insert(schema.partyMembers)
+            .values({ partyId: invite.partyId, accountId: account.id });
+          await db.update(schema.partyInvites).set({ status: "accepted" })
+            .where(eq(schema.partyInvites.id, invite.id));
+          await db.insert(schema.chatLog).values({
+            accountId: account.id, sender: char.st.name, channel: "party", partyId: invite.partyId,
+            world: char.st.world, text: `👋 ${char.st.name} joined the party!`,
+          });
+          return done(true, "🎉 You joined the party!");
+        }
+        if (!myParty) return done(false, "You are not in a party.");
+        if (args.action === "leave") {
+          await db.delete(schema.partyMembers).where(eq(schema.partyMembers.accountId, account.id));
+          const remaining = await db.select().from(schema.partyMembers)
+            .where(eq(schema.partyMembers.partyId, myParty.party.id));
+          if (remaining.length === 0) {
+            await db.delete(schema.parties).where(eq(schema.parties.id, myParty.party.id));
+            await db.delete(schema.partyInvites).where(eq(schema.partyInvites.partyId, myParty.party.id));
+          } else if (myParty.party.leaderId === account.id) {
+            const next = remaining[0];
+            if (next) {
+              await db.update(schema.parties).set({ leaderId: next.accountId })
+                .where(eq(schema.parties.id, myParty.party.id));
+            }
+          }
+          return done(true, "You left the party.");
+        }
+        if (args.action === "rally") {
+          await db.insert(schema.chatLog).values({
+            accountId: account.id, sender: char.st.name, channel: "party",
+            partyId: myParty.party.id, world: char.st.world,
+            text: "🐉 Party rally: meet in the Christmas Arena for the cooperative Ice Dragon boss!",
+          });
+          return done(true, "📣 Rally call sent to your party.");
+        }
+        const target = args.targetAccountId
+          ? await heroByAccount(db, args.targetAccountId)
+          : args.targetName ? await findHeroByName(db, args.targetName) : null;
+        if (!target) return done(false, "That hero was not found.");
+        if (args.action === "invite") {
+          if (target.accountId === account.id) return done(false, "You are already in your party!");
+          const members = await db.select().from(schema.partyMembers)
+            .where(eq(schema.partyMembers.partyId, myParty.party.id));
+          if (members.length >= 5) return done(false, "Your party is full (5 heroes).");
+          if (members.some((m) => m.accountId === target.accountId)) {
+            return done(false, `${target.st.name} is already in your party.`);
+          }
+          const theirBlocks = await blockedIds(db, target.accountId);
+          if (theirBlocks.has(account.id)) return done(false, "That player is not accepting invitations from you.");
+          const pending = await db.select().from(schema.partyInvites).where(and(
+            eq(schema.partyInvites.partyId, myParty.party.id),
+            eq(schema.partyInvites.toId, target.accountId),
+            eq(schema.partyInvites.status, "pending")));
+          if (pending.length > 0) return done(false, `Invitation already sent to ${target.st.name}.`);
+          await db.insert(schema.partyInvites).values({
+            partyId: myParty.party.id, fromId: account.id, toId: target.accountId, status: "pending",
+          });
+          return done(true, `Party invitation sent to ${target.st.name}.`);
+        }
+        // kick
+        if (myParty.party.leaderId !== account.id) return done(false, "Only the party leader can remove members.");
+        if (target.accountId === account.id) return done(false, "Use Leave to exit your own party.");
+        await db.delete(schema.partyMembers).where(and(
+          eq(schema.partyMembers.partyId, myParty.party.id),
+          eq(schema.partyMembers.accountId, target.accountId)));
+        return done(true, `Removed ${target.st.name} from the party.`);
+      });
+    },
+  }),
+
+  guild: defineAction({
+    description: "Guild system: create, invite, accept/decline, leave, promote/demote officers, kick members.",
+    request: z.object({
+      ...auth,
+      action: z.enum(["create", "invite", "accept", "decline", "leave", "promote", "demote", "kick", "update"]),
+      name: z.string().trim().min(3).max(30).optional(),
+      description: z.string().trim().max(200).optional(),
+      targetAccountId: z.number().int().optional(),
+      targetName: z.string().trim().max(20).optional(),
+      inviteId: z.number().int().optional(),
+    }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "guild", async (db, account) => {
+        const char = await loadChar(db, account.id);
+        if (!char) return { ok: false, message: "Create a character first." };
+        const done = async (ok: boolean, message: string): Promise<Outcome> =>
+          ({ ok, message, mp: await multiplayerState(db, account), noState: true });
+        const myGuild = await guildOf(db, account.id);
+
+        if (args.action === "create") {
+          if (myGuild) return done(false, "You are already in a guild. Leave it first.");
+          const name = (args.name ?? "").trim();
+          if (name.length < 3) return done(false, "Guild name needs at least 3 characters.");
+          const guildProblem = nameProblem(name);
+          if (guildProblem) return done(false, guildProblem);
+          const existing = await db.select().from(schema.guilds)
+            .where(eq(schema.guilds.nameLower, name.toLowerCase())).limit(1);
+          if (existing[0]) return done(false, "That guild name is taken.");
+          const inserted = await db.insert(schema.guilds).values({
+            name, nameLower: name.toLowerCase(),
+            description: args.description ?? "", leaderId: account.id,
+          }).returning();
+          const guild = inserted[0];
+          if (!guild) return done(false, "Could not create the guild. Please retry.");
+          await db.insert(schema.guildMembers)
+            .values({ guildId: guild.id, accountId: account.id, role: "leader" });
+          await audit(db, account.id, "guild_create", name);
+          return done(true, `🏰 Guild founded: ${name}! You are its leader. Invite heroes from the People panel.`);
+        }
+        if (args.action === "accept" || args.action === "decline") {
+          const rows = await db.select().from(schema.guildInvites)
+            .where(eq(schema.guildInvites.id, args.inviteId ?? -1)).limit(1);
+          const invite = rows[0];
+          if (!invite || invite.toId !== account.id || invite.status !== "pending") {
+            return done(false, "That guild invitation is no longer available.");
+          }
+          if (args.action === "decline") {
+            await db.update(schema.guildInvites).set({ status: "declined" })
+              .where(eq(schema.guildInvites.id, invite.id));
+            return done(true, "Guild invitation declined.");
+          }
+          if (myGuild) return done(false, "Leave your current guild first.");
+          const guildRows = await db.select().from(schema.guilds)
+            .where(eq(schema.guilds.id, invite.guildId)).limit(1);
+          if (!guildRows[0]) return done(false, "That guild no longer exists.");
+          await db.insert(schema.guildMembers)
+            .values({ guildId: invite.guildId, accountId: account.id, role: "member" });
+          await db.update(schema.guildInvites).set({ status: "accepted" })
+            .where(eq(schema.guildInvites.id, invite.id));
+          await db.insert(schema.chatLog).values({
+            accountId: account.id, sender: char.st.name, channel: "guild", guildId: invite.guildId,
+            world: char.st.world, text: `👋 ${char.st.name} joined the guild!`,
+          });
+          return done(true, `🏰 Welcome to ${guildRows[0].name}!`);
+        }
+        if (!myGuild) return done(false, "You are not in a guild.");
+        if (args.action === "update") {
+          if (myGuild.member.role !== "leader") return done(false, "Only the guild leader can edit the guild.");
+          await db.update(schema.guilds)
+            .set({ description: args.description ?? myGuild.guild.description })
+            .where(eq(schema.guilds.id, myGuild.guild.id));
+          return done(true, "Guild description updated.");
+        }
+        if (args.action === "leave") {
+          await db.delete(schema.guildMembers).where(eq(schema.guildMembers.accountId, account.id));
+          const remaining = await db.select().from(schema.guildMembers)
+            .where(eq(schema.guildMembers.guildId, myGuild.guild.id));
+          if (remaining.length === 0) {
+            await db.delete(schema.guilds).where(eq(schema.guilds.id, myGuild.guild.id));
+            await db.delete(schema.guildInvites).where(eq(schema.guildInvites.guildId, myGuild.guild.id));
+            return done(true, "You left and the guild was disbanded (no members remained).");
+          }
+          if (myGuild.guild.leaderId === account.id) {
+            const successor = remaining.find((m) => m.role === "officer") ?? remaining[0];
+            if (successor) {
+              await db.update(schema.guilds).set({ leaderId: successor.accountId })
+                .where(eq(schema.guilds.id, myGuild.guild.id));
+              await db.update(schema.guildMembers).set({ role: "leader" }).where(and(
+                eq(schema.guildMembers.guildId, myGuild.guild.id),
+                eq(schema.guildMembers.accountId, successor.accountId)));
+            }
+          }
+          return done(true, `You left ${myGuild.guild.name}.`);
+        }
+        const target = args.targetAccountId
+          ? await heroByAccount(db, args.targetAccountId)
+          : args.targetName ? await findHeroByName(db, args.targetName) : null;
+        if (!target) return done(false, "That hero was not found.");
+        if (args.action === "invite") {
+          if (myGuild.member.role === "member") {
+            return done(false, "Only the leader and officers can invite to the guild.");
+          }
+          if (target.accountId === account.id) return done(false, "You are already in the guild!");
+          const theirGuild = await guildOf(db, target.accountId);
+          if (theirGuild) return done(false, `${target.st.name} is already in a guild.`);
+          const theirBlocks = await blockedIds(db, target.accountId);
+          if (theirBlocks.has(account.id)) return done(false, "That player is not accepting invitations from you.");
+          const pending = await db.select().from(schema.guildInvites).where(and(
+            eq(schema.guildInvites.guildId, myGuild.guild.id),
+            eq(schema.guildInvites.toId, target.accountId),
+            eq(schema.guildInvites.status, "pending")));
+          if (pending.length > 0) return done(false, `Invitation already sent to ${target.st.name}.`);
+          await db.insert(schema.guildInvites).values({
+            guildId: myGuild.guild.id, fromId: account.id, toId: target.accountId, status: "pending",
+          });
+          return done(true, `Guild invitation sent to ${target.st.name}.`);
+        }
+        const memberRows = await db.select().from(schema.guildMembers).where(and(
+          eq(schema.guildMembers.guildId, myGuild.guild.id),
+          eq(schema.guildMembers.accountId, target.accountId))).limit(1);
+        const targetMember = memberRows[0];
+        if (!targetMember) return done(false, `${target.st.name} is not in your guild.`);
+        if (args.action === "promote" || args.action === "demote") {
+          if (myGuild.member.role !== "leader") return done(false, "Only the guild leader manages officers.");
+          if (targetMember.role === "leader") return done(false, "The leader's role cannot be changed this way.");
+          const role = args.action === "promote" ? "officer" : "member";
+          await db.update(schema.guildMembers).set({ role }).where(and(
+            eq(schema.guildMembers.guildId, myGuild.guild.id),
+            eq(schema.guildMembers.accountId, target.accountId)));
+          return done(true, `${target.st.name} is now ${role === "officer" ? "an officer ⭐" : "a member"}.`);
+        }
+        // kick
+        if (myGuild.member.role === "member") return done(false, "Only the leader and officers can remove members.");
+        if (targetMember.role === "leader") return done(false, "The guild leader cannot be removed.");
+        if (myGuild.member.role === "officer" && targetMember.role === "officer") {
+          return done(false, "Officers cannot remove other officers.");
+        }
+        await db.delete(schema.guildMembers).where(and(
+          eq(schema.guildMembers.guildId, myGuild.guild.id),
+          eq(schema.guildMembers.accountId, target.accountId)));
+        await audit(db, account.id, "guild_kick", `${target.st.name} from ${myGuild.guild.name}`);
+        return done(true, `Removed ${target.st.name} from the guild.`);
+      });
+    },
+  }),
+
+  coopBoss: defineAction({
+    description: "Cooperative boss encounters in the Arena, Ice Kingdom and Frozen Mines: start/join the shared encounter or land a server-validated hit (cooldown, energy, eligibility, once-only rewards).",
+    request: z.object({ ...auth, action: z.enum(["start", "attack"]), bossId: z.string().max(40).optional() }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "coopBoss", async (db, account) => {
+        const char = await loadChar(db, account.id);
+        if (!char) return { ok: false, message: "Create a character first." };
+        const st = char.st;
+        const done = async (ok: boolean, message: string): Promise<Outcome> =>
+          ({ ok, message, mp: await multiplayerState(db, account) });
+        const def = COOP_BOSSES.find((b) => b.id === (args.bossId ?? "ice_dragon_coop"));
+        if (!def) return done(false, "That boss does not exist.");
+        if (st.world !== def.world) {
+          const home = WORLDS.find((w) => w.id === def.world);
+          return done(false, `${def.icon} ${def.name} awaits in ${home?.name ?? def.world}. Travel there first.`);
+        }
+        const rows = await db.select().from(schema.bossEncounters)
+          .where(eq(schema.bossEncounters.bossId, def.id))
+          .orderBy(desc(schema.bossEncounters.id)).limit(1);
+        let encounter = rows[0] ?? null;
+        if (encounter && encounter.status === "active" && encounter.endsAt.getTime() < Date.now()) {
+          await db.update(schema.bossEncounters).set({ status: "expired" })
+            .where(eq(schema.bossEncounters.id, encounter.id));
+          encounter = { ...encounter, status: "expired" };
+        }
+
+        if (args.action === "start") {
+          if (encounter?.status === "active") {
+            return done(true, `${def.icon} The ${def.name} encounter is already live — attack to join the fight!`);
+          }
+          if (encounter?.status === "defeated" && encounter.defeatedAt
+            && Date.now() - encounter.defeatedAt.getTime() < BOSS_COOLDOWN_MS) {
+            const secs = Math.ceil((BOSS_COOLDOWN_MS - (Date.now() - encounter.defeatedAt.getTime())) / 1000);
+            return done(false, `${def.name} is recovering. Next encounter in ${Math.ceil(secs / 60)} min.`);
+          }
+          const inserted = await db.insert(schema.bossEncounters).values({
+            bossId: def.id, status: "active", hp: def.hp, maxHp: def.hp,
+            endsAt: new Date(Date.now() + BOSS_DURATION_MS),
+          }).returning();
+          if (!inserted[0]) return done(false, "Could not start the encounter. Please retry.");
+          await db.insert(schema.chatLog).values({
+            sender: def.announce, channel: "global",
+            text: `${def.icon} The cooperative ${def.name} has awakened in ${WORLDS.find((w) => w.id === def.world)?.name} (${def.hp} HP, 10 minutes)! All heroes welcome — rewards by damage dealt.`,
+          });
+          await audit(db, account.id, "coop_boss_start", st.name);
+          return done(true, `${def.icon} Encounter started! Shared ${def.name} HP ${def.hp}. Invite your party and attack!`);
+        }
+
+        // attack
+        if (!encounter || encounter.status !== "active") {
+          return done(false, "No live encounter. Start one in the Arena first.");
+        }
+        if (st.hp <= 5) return done(false, "You are too hurt to fight. Eat food or rest at the village inn.");
+        const damageRows = await db.select().from(schema.bossDamage)
+          .where(eq(schema.bossDamage.encounterId, encounter.id));
+        const mine = damageRows.find((d) => d.accountId === account.id);
+        if (!mine && damageRows.length >= BOSS_MAX_PARTICIPANTS) {
+          return done(false, `The encounter is full (${BOSS_MAX_PARTICIPANTS} heroes).`);
+        }
+        if (mine && Date.now() - mine.lastHitAt.getTime() < BOSS_HIT_COOLDOWN_MS) {
+          const secs = ((BOSS_HIT_COOLDOWN_MS - (Date.now() - mine.lastHitAt.getTime())) / 1000).toFixed(1);
+          return done(false, `Recovering — next hit in ${secs}s.`);
+        }
+        const tired = spendEnergy(st, 2);
+        if (tired) return done(false, tired);
+        const crit = Math.random() < 0.15;
+        const dmg = Math.max(1, Math.round(attackPower(st) * (0.8 + Math.random() * 0.5) * (crit ? 1.8 : 1)));
+        const applied = Math.min(dmg, encounter.hp);
+        const newHp = encounter.hp - applied;
+        if (mine) {
+          await db.update(schema.bossDamage).set({
+            damage: mine.damage + applied, hits: mine.hits + 1,
+            heroName: st.name, lastHitAt: new Date(),
+          }).where(and(eq(schema.bossDamage.encounterId, encounter.id),
+            eq(schema.bossDamage.accountId, account.id)));
+        } else {
+          await db.insert(schema.bossDamage).values({
+            encounterId: encounter.id, accountId: account.id, heroName: st.name,
+            damage: applied, hits: 1, lastHitAt: new Date(),
+          });
+        }
+        bump(st, "coop_boss_hit");
+        let msg = `⚔️ You hit ${def.name} for ${applied}${crit ? " CRITICAL!" : ""}. Shared HP ${newHp}/${encounter.maxHp}.`;
+
+        if (newHp > 0) {
+          await db.update(schema.bossEncounters).set({ hp: newHp })
+            .where(eq(schema.bossEncounters.id, encounter.id));
+          // Dragon breathes back at the attacker sometimes.
+          if (Math.random() < 0.45) {
+            const taken = Math.max(1, Math.round(def.breath * (0.7 + Math.random() * 0.6)));
+            st.hp -= taken;
+            msg += ` ${def.icon} ${def.name} strikes back for ${taken} (HP ${Math.max(0, st.hp)}/${st.maxHp}).`;
+            if (st.hp <= 0) {
+              st.hp = Math.floor(st.maxHp / 2);
+              st.energy = Math.floor(st.maxEnergy / 2);
+              st.world = "village"; st.x = 7; st.y = 7; st.lastMoveAt = Date.now();
+              msg += " 💫 You fainted and woke in Christmas Village — your damage still counts.";
+              await audit(db, account.id, "coop_boss_fainted", st.name);
+            }
+          }
+          await saveChar(db, char);
+          return done(true, msg);
+        }
+
+        // Defeat: verify completion once, reward every eligible participant once.
+        await db.update(schema.bossEncounters)
+          .set({ hp: 0, status: "defeated", defeatedAt: new Date() })
+          .where(eq(schema.bossEncounters.id, encounter.id));
+        const finalRows = await db.select().from(schema.bossDamage)
+          .where(eq(schema.bossDamage.encounterId, encounter.id));
+        const eligible = finalRows.filter((d) => d.rewarded === 0 && d.damage >= 30);
+        for (const row of eligible) {
+          const participant = await loadChar(db, row.accountId);
+          if (!participant) continue;
+          const share = row.damage / encounter.maxHp;
+          const gold = 120 + Math.round(share * 600);
+          const xp = 200 + Math.round(share * 600);
+          bump(participant.st, "boss_win");
+          bump(participant.st, "coop_boss_win");
+          gainXp(participant.st, "combat", xp);
+          if (row.damage >= def.rewardItemDamage) give(participant.st, def.rewardItem);
+          if (Math.random() < 0.25) give(participant.st, "star_shard");
+          await gainGold(db, row.accountId, participant.id, participant.st, gold,
+            `Co-op ${def.name} reward (${row.damage} damage)`);
+          await saveChar(db, participant);
+          await db.update(schema.bossDamage).set({ rewarded: 1 }).where(and(
+            eq(schema.bossDamage.encounterId, encounter.id),
+            eq(schema.bossDamage.accountId, row.accountId)));
+        }
+        // Refresh my character after possible reward save.
+        const refreshed = await loadChar(db, account.id);
+        if (refreshed) { char.st = refreshed.st; char.version = refreshed.version; }
+        await db.insert(schema.chatLog).values({
+          sender: def.announce, channel: "global",
+          text: `🏆 ${def.name} has fallen! ${eligible.length} hero(es) rewarded by damage dealt. Top damage: ${[...finalRows].sort((a, b) => b.damage - a.damage)[0]?.heroName ?? "—"}.`,
+        });
+        await audit(db, account.id, "coop_boss_defeated",
+          `${st.name} landed the final blow; ${eligible.length} rewarded`);
+        const myRow = finalRows.find((d) => d.accountId === account.id);
+        msg += ` 🏆 ${def.name.toUpperCase()} HAS FALLEN! Your damage: ${myRow?.damage ?? applied}.`
+          + ((myRow?.damage ?? 0) >= 30
+            ? " Reward paid to your hero (SNOW GOLD + combat XP by damage share)."
+            : " (30+ damage is needed for a reward.)");
+        return done(true, msg);
+      });
+    },
+  }),
+
+  workshop: defineAction({
+    description: "Santa's Workshop: upgrade your bench, contribute to the cooperative kingdom project, or take/complete Christmas delivery missions. All rewards server-validated.",
+    request: z.object({
+      ...auth,
+      action: z.enum(["upgrade", "contribute", "accept_delivery", "deliver", "abandon_delivery"]),
+      item: z.string().max(40).optional(),
+    }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "workshop", async (db, account) => {
+        const char = await loadChar(db, account.id);
+        if (!char) return { ok: false, message: "Create a character first." };
+        const st = char.st;
+        if (args.action === "upgrade") {
+          if (st.world !== "workshop") return { ok: false, message: "Your bench is in Santa's Workshop." };
+          const next = WORKSHOP_UPGRADES.find((u) => u.level === st.workshopLevel + 1);
+          if (!next) return { ok: false, message: "Your bench is already at the highest upgrade (Starforge)." };
+          for (const [item, qty] of Object.entries(next.inputs)) {
+            if ((st.inventory[item] ?? 0) < qty) {
+              return { ok: false, message: `${next.name} needs ${qty}× ${ITEMS[item]?.name} (have ${st.inventory[item] ?? 0}) and ${next.gold} SNOW GOLD.` };
+            }
+          }
+          if (st.gold < next.gold) return { ok: false, message: `${next.name} costs ${next.gold} SNOW GOLD (have ${st.gold}).` };
+          for (const [item, qty] of Object.entries(next.inputs)) take(st, item, qty);
+          await gainGold(db, account.id, char.id, st, -next.gold, `Workshop upgrade: ${next.name}`);
+          st.workshopLevel = next.level;
+          await audit(db, account.id, "workshop_upgrade", next.name);
+          await saveChar(db, char);
+          return { ok: true, message: `🔨 Bench upgraded: ${next.name} (level ${next.level})! ${next.perk}.` };
+        }
+        if (args.action === "contribute") {
+          if (st.world !== "workshop") return { ok: false, message: "The cooperative project board is in Santa's Workshop (Gift Wrapping Hall)." };
+          const POINTS: Record<string, number> = {
+            decoration: 1, toy_train: 2, toy_bear: 2, toy_sleigh: 3,
+            nutcracker: 3, gift_box: 3, royal_gift: 6,
+          };
+          const item = args.item ?? "";
+          const points = POINTS[item];
+          if (!points) return { ok: false, message: "Contribute a toy, gift or decoration to the project." };
+          if (!take(st, item)) return { ok: false, message: `You have no ${ITEMS[item]?.name ?? item}. Craft one first!` };
+          // Ensure an active project exists (created lazily, cycles forever).
+          let rows = await db.select().from(schema.workshopProjects)
+            .orderBy(desc(schema.workshopProjects.id)).limit(1);
+          let project = rows[0] ?? null;
+          if (!project || project.status !== "active") {
+            const cycle = (project?.cycle ?? 0) + 1;
+            const inserted = await db.insert(schema.workshopProjects).values({
+              cycle, name: PROJECT_NAMES[(cycle - 1) % PROJECT_NAMES.length] ?? "Kingdom Project",
+              goal: PROJECT_GOAL, progress: 0, status: "active",
+            }).returning();
+            project = inserted[0] ?? null;
+            if (!project) return { ok: false, message: "Could not open the project. Please retry." };
+          }
+          const contrib = await db.select().from(schema.workshopContributions)
+            .where(and(eq(schema.workshopContributions.projectId, project.id),
+              eq(schema.workshopContributions.accountId, account.id))).limit(1);
+          if (contrib[0]) {
+            await db.update(schema.workshopContributions)
+              .set({ amount: contrib[0].amount + points, heroName: st.name, updatedAt: new Date() })
+              .where(and(eq(schema.workshopContributions.projectId, project.id),
+                eq(schema.workshopContributions.accountId, account.id)));
+          } else {
+            await db.insert(schema.workshopContributions).values({
+              projectId: project.id, accountId: account.id, heroName: st.name, amount: points,
+            });
+          }
+          const newProgress = project.progress + points;
+          bump(st, "workshop_contribute");
+          if (await guildOf(db, account.id)) bump(st, "guild_contrib");
+          let msg = `🧝 Contributed ${ITEMS[item]?.icon} ${ITEMS[item]?.name} (+${points}) to “${project.name}”: ${Math.min(newProgress, project.goal)}/${project.goal}.`;
+          msg += gainXp(st, "crafting", 20);
+          if (newProgress >= project.goal) {
+            await db.update(schema.workshopProjects)
+              .set({ progress: newProgress, status: "complete", completedAt: new Date() })
+              .where(eq(schema.workshopProjects.id, project.id));
+            const all = await db.select().from(schema.workshopContributions)
+              .where(eq(schema.workshopContributions.projectId, project.id));
+            for (const row of all) {
+              if (row.rewarded === 1) continue;
+              const hero = row.accountId === account.id ? char : await loadChar(db, row.accountId);
+              if (!hero) continue;
+              const gold = 60 + Math.min(240, row.amount * 12);
+              gainXp(hero.st, "crafting", 120);
+              await gainGold(db, row.accountId, hero.id, hero.st, gold,
+                `Cooperative project reward: ${project.name}`);
+              if (row.accountId !== account.id) await saveChar(db, hero);
+              await db.update(schema.workshopContributions).set({ rewarded: 1 })
+                .where(and(eq(schema.workshopContributions.projectId, project.id),
+                  eq(schema.workshopContributions.accountId, row.accountId)));
+            }
+            await db.insert(schema.chatLog).values({
+              sender: "Project Elf Peppermint 🧝‍♀️", channel: "global",
+              text: `🎉 Cooperative project complete: “${project.name}”! ${all.length} hero(es) shared the reward. A new project is on the board in Santa's Workshop.`,
+            });
+            await audit(db, account.id, "workshop_project_complete", project.name);
+            msg += ` 🎉 PROJECT COMPLETE! Every contributor was rewarded by share.`;
+          } else {
+            await db.update(schema.workshopProjects).set({ progress: newProgress })
+              .where(eq(schema.workshopProjects.id, project.id));
+          }
+          await saveChar(db, char);
+          return { ok: true, message: msg };
+        }
+        if (args.action === "accept_delivery") {
+          if (st.world !== "workshop") return { ok: false, message: "Delivery missions start at the Delivery Dock in Santa's Workshop." };
+          if (st.delivery && st.delivery.expiresAt > Date.now()) {
+            return { ok: false, message: "You already have a delivery mission. Finish or abandon it first." };
+          }
+          // Phase 8: abandoning starts a cooldown so missions cannot be
+          // re-rolled until a profitable one appears.
+          if (Date.now() < st.deliveryCooldownUntil) {
+            const mins = Math.ceil((st.deliveryCooldownUntil - Date.now()) / 60_000);
+            return { ok: false, message: `The sleigh crew needs a breather after that abandoned delivery — new missions in about ${mins} min.` };
+          }
+          const pool = DELIVERY_POOL.filter((d) => d.destWorld !== "ice" || totalLevel(st) >= 20);
+          const pick = pool[Math.floor(Math.random() * pool.length)] ?? DELIVERY_POOL[0];
+          if (!pick) return { ok: false, message: "No deliveries today." };
+          st.delivery = { ...pick, expiresAt: Date.now() + 2 * 3600_000 };
+          await saveChar(db, char);
+          const dest = WORLDS.find((w) => w.id === pick.destWorld);
+          return { ok: true, message: `🛷 Delivery mission: carry ${pick.qty}× ${ITEMS[pick.item]?.icon} ${ITEMS[pick.item]?.name} to ${dest?.name} within 2 hours for ${pick.reward} SNOW GOLD.` };
+        }
+        if (args.action === "abandon_delivery") {
+          const hadMission = !!st.delivery;
+          st.delivery = null;
+          if (hadMission) st.deliveryCooldownUntil = Date.now() + 30 * 60_000;
+          await saveChar(db, char);
+          return { ok: true, message: hadMission
+            ? "Delivery mission abandoned. New missions unlock in 30 minutes."
+            : "No delivery mission to abandon." };
+        }
+        // deliver
+        if (!st.delivery) return { ok: false, message: "No active delivery mission. Take one at the Delivery Dock." };
+        if (st.delivery.expiresAt < Date.now()) {
+          st.delivery = null;
+          await saveChar(db, char);
+          return { ok: false, message: "That delivery expired. Take a fresh mission at the Delivery Dock." };
+        }
+        if (st.world !== st.delivery.destWorld) {
+          const dest = WORLDS.find((w) => w.id === st.delivery?.destWorld);
+          return { ok: false, message: `This delivery goes to ${dest?.name}. Travel there with the goods.` };
+        }
+        if (!take(st, st.delivery.item, st.delivery.qty)) {
+          return { ok: false, message: `You need ${st.delivery.qty}× ${ITEMS[st.delivery.item]?.name} in your bag (have ${st.inventory[st.delivery.item] ?? 0}).` };
+        }
+        const reward = st.delivery.reward;
+        st.delivery = null;
+        bump(st, "delivery_done");
+        let msg = `🛷 Delivery complete! +${reward} SNOW GOLD, +40 exploration XP.`;
+        msg += gainXp(st, "exploration", 40);
+        await gainGold(db, account.id, char.id, st, reward, "Christmas delivery mission");
+        await audit(db, account.id, "delivery_done", st.name);
+        await saveChar(db, char);
+        return { ok: true, message: msg };
+      });
+    },
+  }),
+
+  arena: defineAction({
+    description: "Christmas Arena: fair rating matchmaking for snowball duels, server-timed trials and skill competitions. Free entry, no gambling, no paid entry.",
+    request: z.object({
+      ...auth,
+      action: z.enum(["queue", "leave_queue", "throw", "claim_forfeit",
+        "trial_start", "trial_checkpoint", "trial_abandon", "contest_start", "contest_claim"]),
+      choice: z.enum(["high", "low", "curve"]).optional(),
+    }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "arena", async (db, account) => {
+        const char = await loadChar(db, account.id);
+        if (!char) return { ok: false, message: "Create a character first." };
+        const st = char.st;
+        if (args.action === "queue" || args.action === "leave_queue"
+          || args.action === "throw" || args.action === "claim_forfeit") {
+          const matches = await db.select().from(schema.arenaMatches)
+            .orderBy(desc(schema.arenaMatches.id)).limit(20);
+          const myMatch = matches.find((m) => m.status === "active"
+            && (m.aId === account.id || m.bId === account.id)) ?? null;
+          if (args.action === "leave_queue") {
+            await db.delete(schema.arenaQueue).where(eq(schema.arenaQueue.accountId, account.id));
+            return { ok: true, message: "Left the snowball matchmaking queue." };
+          }
+          if (args.action === "queue") {
+            if (st.world !== "arena") return { ok: false, message: "Snowball matchmaking is at the Christmas Arena." };
+            if (myMatch) return { ok: false, message: "You already have a live snowball duel — throw!" };
+            // Phase 8: stale queue entries (10+ min) expire, so nobody is
+            // matched against an absent hero for an easy forfeit.
+            await db.delete(schema.arenaQueue)
+              .where(lt(schema.arenaQueue.queuedAt, new Date(Date.now() - 10 * 60_000)))
+              .catch(() => undefined);
+            const queue = await db.select().from(schema.arenaQueue);
+            const opponent = queue
+              .filter((q) => q.accountId !== account.id)
+              .filter((q) => Math.abs(q.rating - st.arenaRating) <= 250
+                || Date.now() - q.queuedAt.getTime() > 60_000)
+              .sort((a, b) => Math.abs(a.rating - st.arenaRating) - Math.abs(b.rating - st.arenaRating))[0];
+            if (opponent) {
+              await db.delete(schema.arenaQueue).where(eq(schema.arenaQueue.accountId, opponent.accountId));
+              await db.delete(schema.arenaQueue).where(eq(schema.arenaQueue.accountId, account.id));
+              await db.insert(schema.arenaMatches).values({
+                aId: opponent.accountId, bId: account.id,
+                aName: opponent.heroName, bName: st.name,
+              });
+              await audit(db, account.id, "arena_match_start", `${opponent.heroName} vs ${st.name}`);
+              return { ok: true, message: `☃️ Match found! You vs ${opponent.heroName} (rating ${opponent.rating}). Best of 3 rounds — pick your throw: high, low or curve. High beats curve, curve beats low, low beats high.` };
+            }
+            const existing = queue.find((q) => q.accountId === account.id);
+            if (!existing) {
+              await db.insert(schema.arenaQueue).values({
+                accountId: account.id, heroName: st.name, rating: st.arenaRating,
+              });
+            }
+            return { ok: true, message: `☃️ In the matchmaking queue at rating ${st.arenaRating}. Fair pairing within ±250 rating — another hero joining will be matched with you.` };
+          }
+          if (!myMatch) return { ok: false, message: "No live snowball duel. Join the queue first." };
+          const iAmA = myMatch.aId === account.id;
+          if (args.action === "claim_forfeit") {
+            const myLockedChoice = iAmA ? myMatch.aChoice : myMatch.bChoice;
+            // Phase 8: forfeit needs your throw locked in (opponent idle
+            // 5+ min) or a 15+ minute abandoned match.
+            if ((!myLockedChoice && Date.now() - myMatch.updatedAt.getTime() < 15 * 60_000)
+              || Date.now() - myMatch.updatedAt.getTime() < 5 * 60_000) {
+              return { ok: false, message: "Your opponent still has time — forfeit unlocks after 5 minutes of inactivity." };
+            }
+            await db.update(schema.arenaMatches)
+              .set({ status: "forfeit", winnerId: account.id, rewarded: 1, updatedAt: new Date() })
+              .where(eq(schema.arenaMatches.id, myMatch.id));
+            bump(st, "arena_win"); bump(st, "snowball_win");
+            st.arenaRating = Math.min(3000, st.arenaRating + 12);
+            await gainGold(db, account.id, char.id, st, 60, "Snowball duel forfeit win");
+            await saveChar(db, char);
+            return { ok: true, message: "🏆 Opponent forfeited. +60 SNOW GOLD, rating +12." };
+          }
+          // throw
+          if (!args.choice) return { ok: false, message: "Pick a throw: high, low or curve." };
+          const myChoice = iAmA ? myMatch.aChoice : myMatch.bChoice;
+          if (myChoice) return { ok: false, message: "Your throw is locked in — waiting for your opponent." };
+          const tired = spendEnergy(st, 1);
+          if (tired) return { ok: false, message: tired };
+          await saveChar(db, char);
+          const updated = {
+            aChoice: iAmA ? args.choice : myMatch.aChoice,
+            bChoice: iAmA ? myMatch.bChoice : args.choice,
+            updatedAt: new Date(),
+          };
+          if (!updated.aChoice || !updated.bChoice) {
+            await db.update(schema.arenaMatches).set(updated)
+              .where(eq(schema.arenaMatches.id, myMatch.id));
+            return { ok: true, message: `⚪ Throw locked in (${args.choice}). Waiting for ${iAmA ? myMatch.bName : myMatch.aName}…` };
+          }
+          const beats: Record<string, string> = { high: "curve", curve: "low", low: "high" };
+          let aScore = myMatch.aScore, bScore = myMatch.bScore;
+          let roundMsg: string;
+          if (updated.aChoice === updated.bChoice) {
+            roundMsg = `Both threw ${updated.aChoice} — tie round!`;
+          } else if (beats[updated.aChoice] === updated.bChoice) {
+            aScore += 1;
+            roundMsg = `${myMatch.aName}'s ${updated.aChoice} beats ${myMatch.bName}'s ${updated.bChoice}!`;
+          } else {
+            bScore += 1;
+            roundMsg = `${myMatch.bName}'s ${updated.bChoice} beats ${myMatch.aName}'s ${updated.aChoice}!`;
+          }
+          const round = myMatch.round + 1;
+          const finished = aScore >= 2 || bScore >= 2 || round > 5;
+          if (!finished) {
+            await db.update(schema.arenaMatches).set({
+              aChoice: null, bChoice: null, aScore, bScore, round, updatedAt: new Date(),
+            }).where(eq(schema.arenaMatches.id, myMatch.id));
+            return { ok: true, message: `☃️ Round ${myMatch.round}: ${roundMsg} Score ${myMatch.aName} ${aScore} – ${bScore} ${myMatch.bName}. Next throw!` };
+          }
+          const winnerId = aScore === bScore ? null : aScore > bScore ? myMatch.aId : myMatch.bId;
+          await db.update(schema.arenaMatches).set({
+            aChoice: null, bChoice: null, aScore, bScore, round,
+            status: "complete", winnerId, rewarded: 1, updatedAt: new Date(),
+          }).where(eq(schema.arenaMatches.id, myMatch.id));
+          for (const pid of [myMatch.aId, myMatch.bId]) {
+            const hero = await loadChar(db, pid);
+            if (!hero) continue;
+            bump(hero.st, "arena_match");
+            if (winnerId === pid) {
+              bump(hero.st, "arena_win"); bump(hero.st, "snowball_win");
+              hero.st.arenaRating = Math.min(3000, hero.st.arenaRating + 16);
+              give(hero.st, "arena_medal");
+              gainXp(hero.st, "combat", 90);
+              await gainGold(db, pid, hero.id, hero.st, 90, "Snowball duel win");
+            } else if (winnerId === null) {
+              gainXp(hero.st, "combat", 40);
+              await gainGold(db, pid, hero.id, hero.st, 30, "Snowball duel draw");
+            } else {
+              hero.st.arenaRating = Math.max(100, hero.st.arenaRating - 12);
+              gainXp(hero.st, "combat", 40);
+              await gainGold(db, pid, hero.id, hero.st, 20, "Snowball duel played");
+            }
+            await saveChar(db, hero);
+          }
+          await audit(db, account.id, "arena_match_complete",
+            `${myMatch.aName} ${aScore}-${bScore} ${myMatch.bName}`);
+          const iWon = winnerId === account.id;
+          return { ok: true, message: `☃️ Final: ${myMatch.aName} ${aScore} – ${bScore} ${myMatch.bName}. ${winnerId === null ? "A draw! +30 SNOW GOLD." : iWon ? "🏆 YOU WIN! +90 SNOW GOLD, Arena Champion Medal, rating +16." : "Defeat — +20 SNOW GOLD for playing, rating −12. Queue again!"}` };
+        }
+        if (args.action === "trial_start") {
+          if (st.world !== "arena") return { ok: false, message: "The time-trial course is in the Christmas Arena." };
+          st.trial = { startedAt: Date.now(), checkpoint: 0 };
+          await saveChar(db, char);
+          const [cx, cy] = TRIAL_CHECKPOINTS[0] ?? [12, 1];
+          return { ok: true, message: `⏱️ Trial started! Run to checkpoint 1 at (${cx}, ${cy}) in the trial course, then tap “Checkpoint” in the Arena panel. 4 checkpoints, server clock.` };
+        }
+        if (args.action === "trial_abandon") {
+          st.trial = null;
+          await saveChar(db, char);
+          return { ok: true, message: "Time trial abandoned." };
+        }
+        if (args.action === "trial_checkpoint") {
+          if (!st.trial) return { ok: false, message: "Start the time trial first (Arena panel)." };
+          if (st.world !== "arena") return { ok: false, message: "You left the Arena — trial void." };
+          const cp = TRIAL_CHECKPOINTS[st.trial.checkpoint];
+          if (!cp) { st.trial = null; await saveChar(db, char); return { ok: false, message: "Trial state reset — start again." }; }
+          if (Math.hypot(cp[0] - st.x, cp[1] - st.y) > 2.6) {
+            return { ok: false, message: `Checkpoint ${st.trial.checkpoint + 1} is at (${cp[0]}, ${cp[1]}) — run there first (you are at ${Math.round(st.x)}, ${Math.round(st.y)}).` };
+          }
+          st.trial.checkpoint += 1;
+          if (st.trial.checkpoint < TRIAL_CHECKPOINTS.length) {
+            const next = TRIAL_CHECKPOINTS[st.trial.checkpoint] ?? [0, 0];
+            await saveChar(db, char);
+            return { ok: true, message: `✅ Checkpoint ${st.trial.checkpoint}/${TRIAL_CHECKPOINTS.length}! Next at (${next[0]}, ${next[1]}).` };
+          }
+          const elapsedMs = Date.now() - st.trial.startedAt;
+          st.trial = null;
+          bump(st, "trial_done");
+          const isBest = st.bestTrialMs === 0 || elapsedMs < st.bestTrialMs;
+          if (isBest) st.bestTrialMs = elapsedMs;
+          const gold = isBest ? 120 : 60;
+          let msg = `⏱️ Trial complete in ${(elapsedMs / 1000).toFixed(1)}s${isBest ? " — NEW PERSONAL BEST!" : ` (best ${(st.bestTrialMs / 1000).toFixed(1)}s)`} +${gold} SNOW GOLD, +60 exploration XP.`;
+          msg += gainXp(st, "exploration", 60);
+          await gainGold(db, account.id, char.id, st, gold, "Arena time trial");
+          await audit(db, account.id, "trial_done", `${(elapsedMs / 1000).toFixed(1)}s`);
+          await saveChar(db, char);
+          return { ok: true, message: msg };
+        }
+        if (args.action === "contest_start") {
+          if (st.world !== "arena") return { ok: false, message: "Skill competitions start at the Christmas Arena." };
+          if (st.contest) return { ok: false, message: "A skill competition is already running for you — claim it when it ends." };
+          st.contest = { counter: "gather_total", baseline: st.counters.gather_total ?? 0, endsAt: Date.now() + 3 * 60_000 };
+          await saveChar(db, char);
+          return { ok: true, message: "🏅 Skill competition started: gather as much as you can anywhere in 3 minutes, then claim your prize in the Arena panel." };
+        }
+        // contest_claim
+        if (!st.contest) return { ok: false, message: "No skill competition running. Start one in the Arena." };
+        if (Date.now() < st.contest.endsAt) {
+          const secs = Math.ceil((st.contest.endsAt - Date.now()) / 1000);
+          const score = (st.counters[st.contest.counter] ?? 0) - st.contest.baseline;
+          return { ok: false, message: `Competition still running: ${score} gathered, ${secs}s left. Keep gathering!` };
+        }
+        const score = Math.max(0, (st.counters[st.contest.counter] ?? 0) - st.contest.baseline);
+        st.contest = null;
+        bump(st, "contest_done");
+        const gold = Math.min(200, score * 8);
+        let msg = `🏅 Skill competition finished: ${score} gathered! +${gold} SNOW GOLD.`;
+        msg += gainXp(st, "exploration", 30 + score * 2);
+        await gainGold(db, account.id, char.id, st, gold, "Arena skill competition");
+        await saveChar(db, char);
+        return { ok: true, message: msg };
+      });
+    },
+  }),
+
+  dungeon: defineAction({
+    description: "Ice Kingdom royal dungeon challenge: 3 stages of elite monsters, party share for heroes present, 4-hour cooldown. Server-validated.",
+    request: z.object({ ...auth, action: z.enum(["start", "continue", "abandon"]) }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "dungeon", async (db, account) => {
+        const char = await loadChar(db, account.id);
+        if (!char) return { ok: false, message: "Create a character first." };
+        const st = char.st;
+        if (args.action === "abandon") {
+          st.dungeon = null; st.battle = null;
+          await saveChar(db, char);
+          return { ok: true, message: "Dungeon run abandoned. No cooldown — try again when ready." };
+        }
+        if (st.world !== "ice") return { ok: false, message: "The royal dungeon is in the Ice Kingdom (total level 20)." };
+        const gate = zoneGateFor(st, "ice", 11, 10);
+        if (gate) return { ok: false, message: gate };
+        if (args.action === "start") {
+          if (st.dungeon) return { ok: false, message: "A dungeon run is already in progress — continue it." };
+          if (Date.now() < st.dungeonCooldownUntil) {
+            const hrs = Math.ceil((st.dungeonCooldownUntil - Date.now()) / 3600_000);
+            return { ok: false, message: `The dungeon resets in about ${hrs} hour${hrs === 1 ? "" : "s"}.` };
+          }
+          st.dungeon = { stage: 0, startedAt: Date.now() };
+        }
+        if (!st.dungeon) return { ok: false, message: "Start the dungeon challenge first." };
+        const monsterId = DUNGEON_STAGES[st.dungeon.stage];
+        const m = MONSTERS.find((x) => x.id === monsterId);
+        if (!m) { st.dungeon = null; await saveChar(db, char); return { ok: false, message: "Dungeon state reset." }; }
+        if (st.hp <= 5) return { ok: false, message: "You are too hurt for the dungeon. Eat food or rest at the village inn." };
+        st.battle = { monsterId: m.id, hp: m.hp };
+        st.x = m.x; st.y = Math.min(13, m.y + 1); st.lastMoveAt = Date.now();
+        const discovered = discoverZone(st);
+        await saveChar(db, char);
+        await audit(db, account.id, "dungeon_stage", `${st.name} stage ${st.dungeon.stage + 1}: ${m.name}`);
+        return { ok: true, message: `🗝️ Dungeon stage ${st.dungeon.stage + 1}/${DUNGEON_STAGES.length}: ${m.icon} ${m.name} (HP ${m.hp}) blocks the way! Party members in the Ice Kingdom share the clear reward.${discovered}` };
+      });
+    },
+  }),
+
+  seasonAction: defineAction({
+    description: "Phase 6 seasonal events: 12 Days missions, Santa's Gift Hunt, Winter Treasure Expedition, Dragon/Snowball/Guild tiers, and Tree Festival / Gift Factory community contributions. Every reward is server-verified and claimable once.",
+    request: z.object({
+      ...auth,
+      action: z.enum(["claim_twelve", "claim_gift", "claim_expedition", "claim_tier", "contribute_tree", "contribute_factory", "claim_custom_event"]),
+      eventId: z.string().max(40).optional(),
+      targetId: z.string().max(40).optional(),
+      tier: z.number().int().min(1).max(4).optional(),
+      item: z.string().max(40).optional(),
+    }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "seasonAction", async (db, account) => {
+        const char = await loadChar(db, account.id);
+        if (!char) return { ok: false, message: "Create a character first." };
+        const st = char.st;
+        const cfg = await economyConfig(db);
+        const eventFor: Record<string, string> = {
+          claim_twelve: "twelve_days_missions", claim_gift: "gift_hunt",
+          claim_expedition: "treasure_expedition", contribute_tree: "tree_festival_community",
+          contribute_factory: "gift_factory",
+        };
+        if (args.action === "claim_custom_event") {
+          const rows = await db.select().from(schema.customEvents)
+            .where(eq(schema.customEvents.id, args.targetId ?? "")).limit(1);
+          const ev = rows[0];
+          if (!ev || ev.active !== 1) return { ok: false, message: "That event is not available." };
+          const now = Date.now();
+          if (now < ev.startsAt.getTime()) return { ok: false, message: `${ev.name} starts ${ev.startsAt.toISOString().slice(0, 10)}.` };
+          if (now > ev.endsAt.getTime()) return { ok: false, message: `${ev.name} has ended.` };
+          const progress = st.counters[ev.counter] ?? 0;
+          if (progress < ev.target) return { ok: false, message: `${ev.name}: ${progress}/${ev.target}. ${ev.rules || ev.description}` };
+          const gold = scaledGold(ev.gold, cfg);
+          if (!(await claimOnce(db, account.id, `custom_event:${ev.id}`, "custom_event", ev.name, gold))) {
+            return { ok: false, message: "That event reward was already claimed." };
+          }
+          let msg = `${ev.icon} ${ev.name} complete! +${gold} SNOW GOLD.`;
+          if (ev.itemId && ITEMS[ev.itemId]) { give(st, ev.itemId); msg += ` Bonus: ${ITEMS[ev.itemId]?.icon} ${ITEMS[ev.itemId]?.name}!`; }
+          await gainGold(db, account.id, char.id, st, gold, `Event: ${ev.name}`);
+          await audit(db, account.id, "custom_event_claim", ev.name);
+          await saveChar(db, char);
+          return { ok: true, message: msg };
+        }
+        const gateId = args.action === "claim_tier"
+          ? (args.eventId === "dragon" ? "dragon_festival" : args.eventId === "snowball" ? "snowball_championship" : null)
+          : eventFor[args.action];
+        if (gateId && !(await seasonEventOn(db, gateId))) {
+          return { ok: false, message: "This seasonal event is currently switched off by the admin." };
+        }
+
+        if (args.action === "claim_twelve") {
+          const nextDay = TWELVE_DAYS.find((m) => !st.twelveDaysDone.includes(m.day));
+          if (!nextDay) return { ok: false, message: "All 12 Days missions are complete. ⭐" };
+          const today = new Date().toISOString().slice(0, 10);
+          const progress = st.counters[nextDay.counter] ?? 0;
+          if (progress < nextDay.target) {
+            return { ok: false, message: `Day ${nextDay.day} · ${nextDay.name}: ${progress}/${nextDay.target}. ${nextDay.desc}` };
+          }
+          if (!(await claimOnce(db, account.id, `twelve_day_date:${today}`, "twelve_days", `Day ${nextDay.day}`, 0))) {
+            return { ok: false, message: "You already claimed a 12 Days mission today. The next one unlocks tomorrow (UTC)." };
+          }
+          const gold = scaledGold(nextDay.gold, cfg);
+          if (!(await claimOnce(db, account.id, `twelve_day:${nextDay.day}`, "twelve_days", nextDay.name, gold))) {
+            return { ok: false, message: "That mission reward was already claimed." };
+          }
+          st.twelveDaysDone.push(nextDay.day);
+          bump(st, "twelve_days_done");
+          let msg = `📅 Day ${nextDay.day} complete: ${nextDay.icon} ${nextDay.name}! +${gold} SNOW GOLD.`;
+          if (nextDay.item) { give(st, nextDay.item); msg += ` Bonus: ${ITEMS[nextDay.item]?.icon} ${ITEMS[nextDay.item]?.name}!`; }
+          if (nextDay.day === 12) {
+            msg += awardBadge(st, "badge_twelve_days");
+            msg += grantCosmetic(st, "cos_outfit_starlight");
+          }
+          await gainGold(db, account.id, char.id, st, gold, `12 Days of Christmas: day ${nextDay.day}`);
+          await audit(db, account.id, "season_twelve_claim", `Day ${nextDay.day}`);
+          await saveChar(db, char);
+          return { ok: true, message: msg };
+        }
+
+        if (args.action === "claim_gift") {
+          const spot = GIFT_SPOTS.find((g) => g.id === args.targetId);
+          if (!spot) return { ok: false, message: "Pick a hidden gift from the Gift Hunt list." };
+          if (st.giftsFound.includes(spot.id)) return { ok: false, message: "You already found that gift." };
+          const worldName = WORLDS.find((w) => w.id === spot.world)?.name ?? spot.world;
+          if (st.world !== spot.world) {
+            return { ok: false, message: `That gift is hidden in ${worldName} — ${spot.zone}. Hint: ${spot.hint}` };
+          }
+          if (Math.hypot(st.x - spot.x, st.y - spot.y) > 2) {
+            return { ok: false, message: `Not here… ${spot.hint} Search ${spot.zone} and claim when you are close.` };
+          }
+          const gold = scaledGold(spot.gold, cfg);
+          if (!(await claimOnce(db, account.id, `gift:${spot.id}`, "gift_hunt", spot.zone, gold))) {
+            return { ok: false, message: "That gift reward was already claimed." };
+          }
+          st.giftsFound.push(spot.id);
+          bump(st, "gift_found");
+          let msg = `🎁 Hidden gift found in ${spot.zone}! +${gold} SNOW GOLD (${st.giftsFound.length}/12).`;
+          msg += gainXp(st, "exploration", 40);
+          if (spot.item) { give(st, spot.item); msg += ` Inside: ${ITEMS[spot.item]?.icon} ${ITEMS[spot.item]?.name}!`; }
+          if (st.giftsFound.length >= GIFT_SPOTS.length) {
+            msg += awardBadge(st, "badge_gift_hunt");
+            msg += grantCosmetic(st, "cos_pet_reindeer");
+          }
+          await gainGold(db, account.id, char.id, st, gold, `Santa's Gift Hunt: ${spot.zone}`);
+          await audit(db, account.id, "season_gift_claim", spot.id);
+          await saveChar(db, char);
+          return { ok: true, message: msg };
+        }
+
+        if (args.action === "claim_expedition") {
+          const cp = EXPEDITION.find((e) => e.id === args.targetId);
+          if (!cp) return { ok: false, message: "Pick an expedition checkpoint." };
+          if (st.expeditionDone.includes(cp.id)) return { ok: false, message: "Checkpoint reward already claimed." };
+          if (!st.discoveredZones.includes(cp.zoneId)) {
+            return { ok: false, message: `${cp.icon} ${cp.name}: ${cp.desc} (not discovered yet)` };
+          }
+          const gold = scaledGold(cp.gold, cfg);
+          if (!(await claimOnce(db, account.id, `expedition:${cp.id}`, "expedition", cp.name, gold))) {
+            return { ok: false, message: "Checkpoint reward already claimed." };
+          }
+          st.expeditionDone.push(cp.id);
+          bump(st, "expedition_done");
+          let msg = `🧭 Expedition checkpoint reached: ${cp.icon} ${cp.name}! +${gold} SNOW GOLD (${st.expeditionDone.length}/6).`;
+          msg += gainXp(st, "exploration", 60);
+          if (st.expeditionDone.length >= EXPEDITION.length) msg += awardBadge(st, "badge_expedition");
+          await gainGold(db, account.id, char.id, st, gold, `Winter Treasure Expedition: ${cp.name}`);
+          await audit(db, account.id, "season_expedition_claim", cp.id);
+          await saveChar(db, char);
+          return { ok: true, message: msg };
+        }
+
+        if (args.action === "claim_tier") {
+          const tiers = args.eventId === "dragon" ? DRAGON_TIERS
+            : args.eventId === "snowball" ? SNOWBALL_TIERS
+            : args.eventId === "guild" ? GUILD_TIERS : null;
+          if (!tiers) return { ok: false, message: "Unknown tier track." };
+          const def = tiers.find((t) => t.tier === args.tier);
+          if (!def) return { ok: false, message: "Unknown tier." };
+          if (args.eventId === "guild" && !(await guildOf(db, account.id))) {
+            return { ok: false, message: "Guild contribution rewards need guild membership. Join or found a guild in People." };
+          }
+          const progress = st.counters[def.counter] ?? 0;
+          if (progress < def.target) {
+            return { ok: false, message: `Tier ${def.tier}: ${def.label} — ${progress}/${def.target} so far.` };
+          }
+          const gold = scaledGold(def.gold, cfg);
+          if (!(await claimOnce(db, account.id, `tier:${args.eventId}:${def.tier}`, `${args.eventId}_tier`, def.label, gold))) {
+            return { ok: false, message: "That tier reward was already claimed." };
+          }
+          let msg = `🏆 ${args.eventId === "dragon" ? "🐉 Ice Dragon Festival" : args.eventId === "snowball" ? "☃️ Snowball Championship" : "🛡️ Guild Contribution"} tier ${def.tier} claimed! +${gold} SNOW GOLD.`;
+          if (def.item) { give(st, def.item); msg += ` Bonus: ${ITEMS[def.item]?.icon} ${ITEMS[def.item]?.name}!`; }
+          if (def.tier === tiers.length) {
+            msg += awardBadge(st, args.eventId === "dragon" ? "badge_dragon"
+              : args.eventId === "snowball" ? "badge_snowball" : "badge_guild");
+          }
+          await gainGold(db, account.id, char.id, st, gold, `Season tier: ${args.eventId} ${def.tier}`);
+          await audit(db, account.id, "season_tier_claim", `${args.eventId}:${def.tier}`);
+          await saveChar(db, char);
+          return { ok: true, message: msg };
+        }
+
+        // Community contributions
+        const kind = args.action === "contribute_tree" ? "tree" as const : "factory" as const;
+        const def = COMMUNITY_GOALS[kind];
+        const item = args.item ?? (kind === "tree" ? "decoration" : "");
+        const points = def.items[item];
+        if (!points) {
+          return { ok: false, message: kind === "tree"
+            ? "Contribute a tree decoration."
+            : "Contribute a crafted toy or gift (toy train, plush reindeer, toy sleigh, nutcracker, wrapped gift, royal gift)." };
+        }
+        if (!take(st, item)) return { ok: false, message: `You have no ${ITEMS[item]?.name ?? item}. Craft or gather one first!` };
+        if (kind === "tree") bump(st, "contribute_decoration");
+        let msg = `${def.icon} Contributed ${ITEMS[item]?.icon} ${ITEMS[item]?.name} (+${points})!`;
+        msg += gainXp(st, "crafting", 15);
+        msg += await addCommunityProgress(db, account, char, kind, points);
+        await audit(db, account.id, `community_${kind}_contribute`, item);
+        await saveChar(db, char);
+        return { ok: true, message: msg };
+      });
+    },
+  }),
+
+  cosmeticAction: defineAction({
+    description: "Cosmetic store: buy outfits, pets, mount appearances, housing decorations, character cosmetics and bundles with SNOW GOLD earned in-game (no real money, no stats, no pay-to-win), or equip/unequip owned cosmetics.",
+    request: z.object({
+      ...auth,
+      action: z.enum(["buy", "equip", "unequip"]),
+      cosmeticId: z.string().max(60),
+    }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "cosmeticAction", async (db, account) => {
+        const char = await loadChar(db, account.id);
+        if (!char) return { ok: false, message: "Create a character first." };
+        const st = char.st;
+        const def = (await mergedCosmetics(db)).find((c) => c.id === args.cosmeticId);
+        if (!def) return { ok: false, message: "That cosmetic does not exist." };
+        if (args.action === "buy") {
+          if (!def.available) return { ok: false, message: `${def.name} is not currently available in the store.` };
+          if (def.price <= 0) return { ok: false, message: `${def.name} is a seasonal reward — ${def.earnable ?? "earned in events"}, never sold.` };
+          const grants = def.contains ?? [def.id];
+          if (grants.every((g) => st.cosmetics.includes(g))) {
+            return { ok: false, message: "You already own everything in that item." };
+          }
+          if (!(await gainGold(db, account.id, char.id, st, -def.price, `Cosmetic: ${def.name}`))) {
+            return { ok: false, message: `You need ${def.price} SNOW GOLD (have ${st.gold}). Earn it by playing — cosmetics are never sold for real money here.` };
+          }
+          for (const g of grants) if (!st.cosmetics.includes(g)) st.cosmetics.push(g);
+          await db.insert(schema.purchases).values({
+            accountId: account.id, cosmeticId: def.id, priceGold: def.price,
+            currency: "SNOW_GOLD", status: "completed",
+          });
+          bump(st, "cosmetic_buy");
+          await audit(db, account.id, "cosmetic_buy", `${def.name} @ ${def.price}`);
+          await saveChar(db, char);
+          return { ok: true, message: `🎀 Bought ${def.icon} ${def.name} for ${def.price} SNOW GOLD. Equip it below — purely cosmetic, no stats.` };
+        }
+        if (!st.cosmetics.includes(def.id)) return { ok: false, message: "You do not own that cosmetic yet." };
+        if (def.category === "bundle") return { ok: false, message: "Bundles unlock their parts — equip each part instead." };
+        if (args.action === "equip") {
+          st.equippedCosmetics[def.category] = def.id;
+          if (def.outfitColor) st.outfit = def.outfitColor;
+          if (def.petKind) st.pet = def.petKind;
+          await saveChar(db, char);
+          return { ok: true, message: `Equipped ${def.icon} ${def.name} (${def.category}).` };
+        }
+        if (st.equippedCosmetics[def.category] === def.id) delete st.equippedCosmetics[def.category];
+        await saveChar(db, char);
+        return { ok: true, message: `Unequipped ${def.icon} ${def.name}.` };
+      });
+    },
+  }),
+
+  reportPlayer: defineAction({
+    description: "Reports another player to the moderation team with a reason; staff review it in the command center.",
+    request: z.object({
+      ...auth, targetAccountId: z.number().int(),
+      reason: z.enum(["harassment", "spam", "cheating", "scam", "inappropriate_name", "other"]),
+      detail: z.string().trim().max(500).optional(),
+    }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "reportPlayer", async (db, account) => {
+        if (args.targetAccountId === account.id) return { ok: false, message: "You cannot report yourself." };
+        const targets = await db.select().from(schema.accounts)
+          .where(eq(schema.accounts.id, args.targetAccountId)).limit(1);
+        if (!targets[0]) return { ok: false, message: "Player not found." };
+        const open = await db.select().from(schema.playerReports).where(and(
+          eq(schema.playerReports.reporterId, account.id),
+          eq(schema.playerReports.reportedId, args.targetAccountId),
+          eq(schema.playerReports.status, "open"))).limit(1);
+        if (open[0]) return { ok: false, message: "You already have an open report for this player. Staff will review it." };
+        await db.insert(schema.playerReports).values({
+          reporterId: account.id, reportedId: args.targetAccountId,
+          reason: args.reason, detail: args.detail ?? "",
+        });
+        await audit(db, account.id, "player_report", `${args.reason} -> ${targets[0].username}`, args.targetAccountId);
+        return { ok: true, message: "Report sent to the moderation team. Thank you for keeping the kingdom kind." };
+      });
+    },
+  }),
+
+  sponsorImpression: defineAction({
+    description: "Records that an active sponsor credit was shown to this player today (once per sponsor per day).",
+    request: z.object({ ...auth }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "sponsorImpression", async (db, account) => {
+        const active = (await db.select().from(schema.sponsorships)).filter((sp) => sp.status === "active");
+        const day = new Date().toISOString().slice(0, 10);
+        for (const sp of active) {
+          await db.insert(schema.sponsorImpressions)
+            .values({ sponsorId: sp.id, accountId: account.id, day }).catch(() => undefined);
+        }
+        return { ok: true, message: "", noState: true };
+      });
+    },
+  }),
+
+  supportTicket: defineAction({
+    description: "Player support: file a bug report or support request, or close your own ticket. Staff reply in the command center; replies appear in your ticket list.",
+    request: z.object({
+      ...auth,
+      action: z.enum(["create", "close"]),
+      kind: z.enum(["bug", "support"]).optional(),
+      category: z.enum(["gameplay", "account", "economy", "multiplayer", "technical", "other"]).optional(),
+      title: z.string().trim().min(3).max(120).optional(),
+      detail: z.string().trim().max(2000).optional(),
+      ticketId: z.number().int().optional(),
+    }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "supportTicket", async (db, account) => {
+        if (args.action === "close") {
+          const rows = await db.select().from(schema.supportTickets)
+            .where(eq(schema.supportTickets.id, args.ticketId ?? -1)).limit(1);
+          const ticket = rows[0];
+          if (!ticket || ticket.accountId !== account.id) return { ok: false, message: "Ticket not found." };
+          await db.update(schema.supportTickets)
+            .set({ status: "closed", updatedAt: new Date() })
+            .where(eq(schema.supportTickets.id, ticket.id));
+          return { ok: true, message: `Ticket #${ticket.id} closed. Thank you!` };
+        }
+        if (!args.title) return { ok: false, message: "Give your report a short title." };
+        const open = await db.select().from(schema.supportTickets).where(and(
+          eq(schema.supportTickets.accountId, account.id),
+          or(eq(schema.supportTickets.status, "open"),
+            eq(schema.supportTickets.status, "in_progress"))));
+        if (open.length >= 5) {
+          return { ok: false, message: "You already have 5 open tickets. Staff will reply to those first — close any you no longer need." };
+        }
+        const inserted = await db.insert(schema.supportTickets).values({
+          accountId: account.id, kind: args.kind ?? "support",
+          category: args.category ?? "other", title: args.title, detail: args.detail ?? "",
+        }).returning();
+        await audit(db, account.id, "support_ticket_create", `#${inserted[0]?.id} ${args.kind ?? "support"}: ${args.title}`);
+        return { ok: true, message: `🎫 ${args.kind === "bug" ? "Bug report" : "Support request"} #${inserted[0]?.id} received. Staff replies appear here in the Kingdom Menu.` };
+      });
+    },
+  }),
+
+  admin: defineAction({
+    description: "Staff-only command center (Super Admin, Game Administrator, Moderator, Economy Manager, Event Manager, Support Agent) with least-privilege permissions enforced server-side: command overview, player management, world/economy/quest/event control, guilds and reports, marketplace and cosmetics, sponsorships, security center, backups, roles, analytics and CSV/JSON exports. Destructive actions require explicit confirmation and every action is audit-logged. Passwords, recovery codes and session tokens are never exposed.",
+    request: z.object({
+      ...auth,
+      action: z.enum(["overview", "player_detail", "toggle_event", "reset_character", "grant_gold", "grant_item",
+        "set_role", "set_disabled", "export_backup", "mute_player", "unmute_player", "delete_message",
+        "set_fee", "set_reward_pct", "set_npc_pct", "set_npc_limits", "set_reward_cap",
+        "sponsor_add", "sponsor_update", "sponsor_delete", "sponsor_payment_add",
+        "reverse_purchase", "reverse_market", "export_financial", "export_report",
+        "set_spawn", "set_difficulty", "maintenance_toggle", "npc_config",
+        "quest_create", "quest_update", "quest_override", "achievement_override",
+        "custom_event_create", "custom_event_update", "custom_event_delete",
+        "cosmetic_create", "cosmetic_update",
+        "report_resolve", "report_dismiss", "note_add",
+        "backup_create", "backup_verify", "backup_restore_test", "backup_config",
+        "beta_set_mode", "beta_invite_create", "beta_invite_revoke", "beta_announcement", "ticket_reply",
+        "integrity_check"]),
+      eventId: z.string().max(60).optional(),
+      messageId: z.number().int().optional(),
+      minutes: z.number().int().min(1).max(10080).optional(),
+      targetAccountId: z.number().int().optional(),
+      amount: z.number().int().min(0).max(100000).optional(),
+      item: z.string().max(60).optional(),
+      role: z.enum(["player", "super_admin", "game_admin", "moderator", "economy_manager", "event_manager", "support_agent"]).optional(),
+      disabled: z.boolean().optional(),
+      sponsorId: z.number().int().optional(),
+      purchaseId: z.number().int().optional(),
+      transactionId: z.number().int().optional(),
+      brand: z.string().trim().max(80).optional(),
+      contact: z.string().trim().max(120).optional(),
+      valueNote: z.string().trim().max(200).optional(),
+      notes: z.string().trim().max(500).optional(),
+      sponsorStatus: z.enum(["prospect", "active", "ended"]).optional(),
+      confirm: z.string().max(20).optional(),
+      search: z.string().trim().max(60).optional(),
+      questId: z.string().max(60).optional(),
+      achievementId: z.string().max(60).optional(),
+      cosmeticId: z.string().max(60).optional(),
+      customEventId: z.string().max(60).optional(),
+      name: z.string().trim().max(80).optional(),
+      description: z.string().trim().max(500).optional(),
+      counter: z.string().trim().max(60).optional(),
+      target: z.number().int().min(1).max(100000).optional(),
+      xp: z.number().int().min(0).max(100000).optional(),
+      skill: z.string().trim().max(30).optional(),
+      region: z.string().trim().max(30).optional(),
+      category: z.string().trim().max(40).optional(),
+      icon: z.string().trim().max(8).optional(),
+      rules: z.string().trim().max(500).optional(),
+      startsAt: z.string().max(40).optional(),
+      endsAt: z.string().max(40).optional(),
+      active: z.boolean().optional(),
+      priceGold: z.number().int().min(0).max(1000000).optional(),
+      reportId: z.number().int().optional(),
+      resolution: z.string().trim().max(500).optional(),
+      amountMinor: z.number().int().min(1).max(100000000).optional(),
+      currency: z.string().trim().max(8).optional(),
+      reference: z.string().trim().max(200).optional(),
+      backupId: z.number().int().optional(),
+      reportType: z.enum(["daily_players", "weekly_activity", "monthly_economy", "events", "marketplace", "security", "revenue", "sponsors", "players", "ledger"]).optional(),
+      format: z.enum(["csv", "json"]).optional(),
+      npcId: z.string().max(60).optional(),
+      line: z.string().trim().max(300).optional(),
+      enabled: z.boolean().optional(),
+      schedule: z.enum(["off", "daily", "weekly"]).optional(),
+      betaMode: z.enum(["invite", "open", "closed"]).optional(),
+      inviteId: z.number().int().optional(),
+      maxUses: z.number().int().min(1).max(1000).optional(),
+      expiresDays: z.number().int().min(1).max(365).optional(),
+      ticketId: z.number().int().optional(),
+      ticketStatus: z.enum(["open", "in_progress", "resolved", "closed"]).optional(),
+      reply: z.string().trim().max(2000).optional(),
+      retentionDays: z.number().int().min(1).max(3650).optional(),
+    }),
+    response: z.object({
+      ok: z.boolean(), message: z.string(), state: z.any().nullable(),
+      sessionToken: z.string().nullable().optional(),
+      recoveryCode: z.string().nullable().optional(),
+      admin: z.any().nullable(),
+    }),
+    async handler(ctx, args) {
+      // Permission required per sub-action (least privilege, server-enforced).
+      const ACTION_PERMISSION: Record<string, string> = {
+        overview: "overview", player_detail: "player_detail",
+        toggle_event: "events_manage", delete_message: "chat_moderate",
+        reset_character: "reset_character", grant_gold: "grant", grant_item: "grant",
+        set_role: "roles_manage", set_disabled: "suspend",
+        mute_player: "moderate", unmute_player: "moderate", note_add: "reports_manage",
+        export_backup: "backup", backup_create: "backup", backup_verify: "backup",
+        backup_restore_test: "backup", backup_config: "backup",
+        export_financial: "export", export_report: "export",
+        set_fee: "economy_config", set_reward_pct: "economy_config", set_npc_pct: "economy_config",
+        set_npc_limits: "economy_config", set_reward_cap: "economy_config",
+        sponsor_add: "sponsors_manage", sponsor_update: "sponsors_manage",
+        sponsor_delete: "sponsors_manage", sponsor_payment_add: "sponsors_manage",
+        reverse_purchase: "reverse", reverse_market: "reverse",
+        set_spawn: "world_config", set_difficulty: "world_config", npc_config: "world_config",
+        maintenance_toggle: "maintenance",
+        quest_create: "quests_manage", quest_update: "quests_manage",
+        quest_override: "quests_manage", achievement_override: "quests_manage",
+        custom_event_create: "events_manage", custom_event_update: "events_manage",
+        custom_event_delete: "events_manage",
+        cosmetic_create: "cosmetics_manage", cosmetic_update: "cosmetics_manage",
+        report_resolve: "reports_manage", report_dismiss: "reports_manage",
+        integrity_check: "security_view",
+        beta_set_mode: "beta_manage", beta_invite_create: "beta_manage",
+        beta_invite_revoke: "beta_manage", beta_announcement: "beta_manage",
+        ticket_reply: "tickets_manage",
+      };
+      const DESTRUCTIVE = new Set(["reset_character", "sponsor_delete", "custom_event_delete",
+        "reverse_purchase", "reverse_market", "sponsor_payment_add"]);
+      let extra: Record<string, unknown> = {};
+      const buildBackup = async (db: Db) => {
+        const accountRows = await db.select().from(schema.accounts).orderBy(asc(schema.accounts.id));
+        const charRows = await db.select().from(schema.characters);
+        const allLedger = await db.select().from(schema.ledger);
+        const auditRows = await db.select().from(schema.auditLog).orderBy(desc(schema.auditLog.id)).limit(200);
+        return {
+          exportedAt: new Date().toISOString(),
+          format: "christmas-kingdom-backup-v2",
+          note: "Christmas Kingdom backup. Password/recovery/session hashes are never exported; players re-register or use recovery codes after a restore.",
+          accounts: accountRows.map((a) => ({
+            id: a.id, username: a.username, role: staffRole(a) ?? a.role, disabled: a.disabled === 1,
+            createdAt: a.createdAt.toISOString(), lastLoginAt: a.lastLoginAt?.toISOString() ?? null,
+            termsAcceptedAt: a.termsAcceptedAt?.toISOString() ?? null,
+          })),
+          characters: charRows.map((c) => ({
+            id: c.id, accountId: c.accountId, name: c.name, version: c.version,
+            state: JSON.parse(c.state) as unknown,
+            createdAt: c.createdAt.toISOString(), updatedAt: c.updatedAt.toISOString(),
+          })),
+          ledger: allLedger.map((l) => ({
+            id: l.id, accountId: l.accountId, characterId: l.characterId, kind: l.kind,
+            amount: l.amount, balanceAfter: l.balanceAfter, note: l.note, at: l.createdAt.toISOString(),
+          })),
+          listings: (await db.select().from(schema.listings)).map((l) => ({
+            id: l.id, accountId: l.accountId, sellerName: l.sellerName, itemId: l.itemId,
+            qty: l.qty, price: l.price, at: l.createdAt.toISOString(),
+          })),
+          settings: await db.select().from(schema.settings),
+          guilds: await db.select().from(schema.guilds),
+          guildMembers: await db.select().from(schema.guildMembers),
+          workshopProjects: await db.select().from(schema.workshopProjects),
+          workshopContributions: await db.select().from(schema.workshopContributions),
+          arenaMatches: await db.select().from(schema.arenaMatches),
+          bossEncounters: await db.select().from(schema.bossEncounters),
+          rewardClaims: await db.select().from(schema.rewardClaims),
+          purchases: await db.select().from(schema.purchases),
+          marketTransactions: await db.select().from(schema.marketTransactions),
+          communityGoals: await db.select().from(schema.communityGoals),
+          communityContributions: await db.select().from(schema.communityContributions),
+          sponsorships: await db.select().from(schema.sponsorships),
+          sponsorPayments: await db.select().from(schema.sponsorPayments),
+          customQuests: await db.select().from(schema.customQuests),
+          customEvents: await db.select().from(schema.customEvents),
+          customCosmetics: await db.select().from(schema.customCosmetics),
+          playerReports: await db.select().from(schema.playerReports),
+          // Phase 8 beta/support + social tables. Invite code hashes are
+          // credential hashes and are excluded like password hashes; staff
+          // re-issue invites after a restore.
+          betaInvites: (await db.select().from(schema.betaInvites)).map((i) => ({
+            id: i.id, label: i.label, maxUses: i.maxUses, uses: i.uses,
+            expiresAt: i.expiresAt?.toISOString() ?? null, revoked: i.revoked === 1,
+            createdBy: i.createdBy, createdAt: i.createdAt.toISOString(),
+          })),
+          supportTickets: await db.select().from(schema.supportTickets),
+          friendships: await db.select().from(schema.friendships),
+          blocks: await db.select().from(schema.blocks),
+          chatMutes: await db.select().from(schema.chatMutes),
+          parties: await db.select().from(schema.parties),
+          partyMembers: await db.select().from(schema.partyMembers),
+          partyInvites: await db.select().from(schema.partyInvites),
+          guildInvites: await db.select().from(schema.guildInvites),
+          bossDamage: await db.select().from(schema.bossDamage),
+          securityEvents: await db.select().from(schema.securityEvents),
+          sponsorImpressions: await db.select().from(schema.sponsorImpressions),
+          chatLog: await db.select().from(schema.chatLog),
+          audit: auditRows.map((a) => ({ id: a.id, accountId: a.accountId, targetAccountId: a.targetAccountId, action: a.action, detail: a.detail, at: a.createdAt.toISOString() })),
+        };
+      };
+      const out = await guard(ctx, args, "admin", async (db, account) => {
+        const role = staffRole(account);
+        const permission = ACTION_PERMISSION[args.action] ?? "overview";
+        if (!can(role, permission)) {
+          await audit(db, account.id, "admin_denied", `${account.username} (${role ?? "player"}) tried ${args.action} without ${permission}`);
+          await securityEvent(db, account.id, "admin_denied", `${account.username} (${role ?? "player"}) tried ${args.action}`);
+          return { ok: false, message: `Your role (${role ?? "player"}) cannot do that. This attempt was logged.` };
+        }
+        const needsConfirm = DESTRUCTIVE.has(args.action)
+          || (args.action === "set_disabled" && args.disabled === true)
+          || (args.action === "set_role")
+          || (args.action === "grant_gold" && (args.amount ?? 0) > 1000)
+          || (args.action === "maintenance_toggle" && args.enabled === true)
+          || (args.action === "beta_set_mode" && args.betaMode === "open");
+        if (needsConfirm && args.confirm !== "CONFIRM") {
+          return { ok: false, message: "Confirmation required: this is a destructive or sensitive action. Confirm it in the panel to proceed." };
+        }
+        const targetAccount = async () => {
+          const rows = await db.select().from(schema.accounts)
+            .where(eq(schema.accounts.id, args.targetAccountId ?? -1)).limit(1);
+          return rows[0] ?? null;
+        };
+
+        if (args.action === "overview" || args.action === "player_detail" || args.action === "integrity_check") {
+          if (args.action === "integrity_check") {
+            extra = { integrity: await integrityReport(db) };
+            await audit(db, account.id, "admin_integrity_check", account.username);
+            return { ok: true, message: "Database integrity check complete — see Security tab." };
+          }
+          return { ok: true, message: "" };
+        }
+        if (args.action === "toggle_event" && args.eventId) {
+          // Phase 8: only real event ids may write settings keys.
+          const known = [...EVENTS.map((e) => e.id), ...SEASON_EVENTS.map((e) => e.id)];
+          if (!known.includes(args.eventId)) return { ok: false, message: "Unknown event." };
+          const key = `event_${args.eventId}`;
+          const rows = await db.select().from(schema.settings).where(eq(schema.settings.key, key));
+          const next = rows[0]?.value === "off" ? "on" : "off";
+          await setSetting(db, key, next);
+          await audit(db, account.id, "admin_toggle_event", `${args.eventId} -> ${next}`);
+          return { ok: true, message: `Event ${args.eventId} switched ${next}.` };
+        }
+        if (args.action === "delete_message") {
+          const rows = await db.select().from(schema.chatLog)
+            .where(eq(schema.chatLog.id, args.messageId ?? -1)).limit(1);
+          if (!rows[0]) return { ok: false, message: "Message not found." };
+          await db.delete(schema.chatLog).where(eq(schema.chatLog.id, rows[0].id));
+          await audit(db, account.id, "admin_delete_message",
+            `#${rows[0].id} by ${rows[0].sender} (${rows[0].channel})`, rows[0].accountId);
+          return { ok: true, message: "Message deleted.", mp: await multiplayerState(db, account), noState: true };
+        }
+        if (args.action === "export_backup" || args.action === "backup_create") {
+          const backup = await buildBackup(db);
+          const payload = JSON.stringify(backup);
+          const checksum = await sha256Hex(payload);
+          const tableCounts: Record<string, number> = {};
+          for (const [k, v] of Object.entries(backup)) if (Array.isArray(v)) tableCounts[k] = v.length;
+          if (args.action === "backup_create") {
+            await db.insert(schema.backupRecords).values({
+              kind: "manual", checksum, sizeBytes: payload.length,
+              tableCounts: JSON.stringify(tableCounts), payload, createdBy: account.id,
+            });
+            const retentionRaw = await getSetting(db, "backup_retention_days");
+            const retentionDays = retentionRaw ? Number(retentionRaw) : 90;
+            const records = await db.select().from(schema.backupRecords).orderBy(desc(schema.backupRecords.id));
+            for (const [i, rec] of records.entries()) {
+              if (i >= 3 && Date.now() - rec.createdAt.getTime() > retentionDays * 24 * 3600_000) {
+                await db.delete(schema.backupRecords).where(eq(schema.backupRecords.id, rec.id));
+              }
+            }
+          }
+          extra = { backup, backupChecksum: checksum };
+          await audit(db, account.id, "admin_backup", `${args.action} sha256:${checksum.slice(0, 12)}… ${payload.length} bytes`);
+          return { ok: true, message: `Backup ${args.action === "backup_create" ? "created and stored" : "exported"} (${payload.length} bytes, SHA-256 ${checksum.slice(0, 12)}…). No password or recovery hashes included.` };
+        }
+        if (args.action === "backup_verify" || args.action === "backup_restore_test") {
+          const rows = await db.select().from(schema.backupRecords)
+            .where(eq(schema.backupRecords.id, args.backupId ?? -1)).limit(1);
+          const rec = rows[0];
+          if (!rec) return { ok: false, message: "Backup record not found. Create a backup first." };
+          const checksum = await sha256Hex(rec.payload);
+          const checksumOk = checksum === rec.checksum;
+          if (args.action === "backup_verify") {
+            await db.update(schema.backupRecords).set({ verified: checksumOk ? 1 : 0 })
+              .where(eq(schema.backupRecords.id, rec.id));
+            await audit(db, account.id, "admin_backup_verify", `#${rec.id} checksum ${checksumOk ? "OK" : "MISMATCH"}`);
+            return { ok: checksumOk, message: checksumOk
+              ? `Backup #${rec.id} verified: checksum matches, ${rec.sizeBytes} bytes.`
+              : `Backup #${rec.id} FAILED verification: checksum mismatch — do not rely on it.` };
+          }
+          // Isolated restore test: parse + validate into in-memory structures
+          // only. Production data is never touched by this test.
+          let result = "";
+          let okTest = false;
+          try {
+            const data = JSON.parse(rec.payload) as Record<string, unknown>;
+            const counts = JSON.parse(rec.tableCounts) as Record<string, number>;
+            const problems: string[] = [];
+            if (!checksumOk) problems.push("checksum mismatch");
+            for (const [table, n] of Object.entries(counts)) {
+              const arr = data[table];
+              if (!Array.isArray(arr) || arr.length !== n) problems.push(`${table} count mismatch`);
+            }
+            const accountIds = new Set((data.accounts as { id: number }[] ?? []).map((a) => a.id));
+            const charIds = new Set((data.characters as { id: number }[] ?? []).map((c) => c.id));
+            for (const c of (data.characters as { accountId: number | null; state: { gold?: number } }[] ?? [])) {
+              if (c.accountId !== null && !accountIds.has(c.accountId)) problems.push("character with missing account");
+              if ((c.state?.gold ?? 0) < 0) problems.push("character with negative gold");
+            }
+            for (const l of (data.ledger as { characterId: number | null }[] ?? [])) {
+              if (l.characterId !== null && !charIds.has(l.characterId)) problems.push("ledger row with missing character");
+            }
+            const uniqueProblems = [...new Set(problems)];
+            okTest = uniqueProblems.length === 0;
+            result = okTest
+              ? `Isolated restore test PASSED: ${accountIds.size} accounts, ${charIds.size} heroes, ${(data.ledger as unknown[] ?? []).length} ledger rows parsed and referentially consistent. Production was not modified.`
+              : `Isolated restore test FAILED: ${uniqueProblems.join("; ")}. Production was not modified.`;
+          } catch {
+            result = "Isolated restore test FAILED: backup payload is not valid JSON. Production was not modified.";
+          }
+          await db.update(schema.backupRecords)
+            .set({ restoreTestedAt: new Date(), restoreResult: result, verified: checksumOk ? 1 : 0 })
+            .where(eq(schema.backupRecords.id, rec.id));
+          await audit(db, account.id, "admin_backup_restore_test", `#${rec.id} ${okTest ? "passed" : "FAILED"}`);
+          return { ok: okTest, message: result };
+        }
+        if (args.action === "backup_config") {
+          if (args.schedule) await setSetting(db, "backup_schedule", args.schedule);
+          if (args.retentionDays) await setSetting(db, "backup_retention_days", String(args.retentionDays));
+          await audit(db, account.id, "admin_backup_config", `schedule=${args.schedule ?? "unchanged"} retention=${args.retentionDays ?? "unchanged"}d`);
+          return { ok: true, message: "Backup configuration saved. Note: this runtime has no background scheduler, so scheduled backups run when a staff member creates one (or via an external reminder); the schedule setting records the intended cadence." };
+        }
+        if (args.action === "export_financial" || args.action === "export_report") {
+          const reportType = args.action === "export_financial" ? "revenue" : (args.reportType ?? "daily_players");
+          // Least privilege per report: economy reports need economy_view,
+          // security needs security_view, sponsor/revenue need sponsors_manage,
+          // event reports need events_manage; player/activity need overview.
+          const REPORT_PERMISSION: Record<string, string> = {
+            monthly_economy: "economy_view", marketplace: "economy_view", ledger: "economy_view",
+            security: "security_view", revenue: "sponsors_manage", sponsors: "sponsors_manage",
+            events: "events_manage",
+          };
+          const needed = REPORT_PERMISSION[reportType];
+          if (needed && !can(role, needed)) {
+            await audit(db, account.id, "admin_denied", `${account.username} (${role}) tried export ${reportType} without ${needed}`);
+            await securityEvent(db, account.id, "admin_denied", `${account.username} (${role}) tried export ${reportType}`);
+            return { ok: false, message: `Your role (${role}) cannot export the ${reportType.replace(/_/g, " ")} report. This attempt was logged.` };
+          }
+          const report = await buildReport(db, reportType);
+          const format = args.format ?? "json";
+          const content = format === "csv" ? toCsv(report.rows) : JSON.stringify({ report: report.title, generatedAt: new Date().toISOString(), note: report.note, rows: report.rows }, null, 2);
+          extra = { exportPayload: { filename: `${report.slug}-${new Date().toISOString().slice(0, 10)}.${format}`, mime: format === "csv" ? "text/csv" : "application/json", content } };
+          await audit(db, account.id, "admin_export_report", `${report.slug} (${format}, ${report.rows.length} rows)`);
+          return { ok: true, message: `${report.title} exported as ${format.toUpperCase()} (${report.rows.length} rows, real records only).` };
+        }
+        if (["set_fee", "set_reward_pct", "set_npc_pct", "set_npc_limits", "set_reward_cap", "set_spawn", "set_difficulty"].includes(args.action)) {
+          const value = args.amount ?? -1;
+          const ranges: Record<string, [number, number, string, string]> = {
+            set_fee: [0, 25, "marketplace_fee_pct", "Marketplace fee"],
+            set_reward_pct: [50, 200, "season_reward_pct", "Season reward"],
+            set_npc_pct: [25, 300, "npc_price_pct", "NPC price"],
+            set_reward_cap: [1, 100000, "reward_cap_gold", "Reward cap (SNOW GOLD per claim)"],
+            set_spawn: [25, 400, "resource_spawn_pct", "Resource spawn rate"],
+            set_difficulty: [25, 300, "monster_difficulty_pct", "Monster difficulty"],
+          };
+          if (args.action === "set_npc_limits") {
+            const min = args.amount ?? -1; const max = args.target ?? -1;
+            if (min < 25 || min > 200 || max < min || max > 300) {
+              return { ok: false, message: "NPC price limits must satisfy 25 ≤ min ≤ max ≤ 300 (%)." };
+            }
+            await setSetting(db, "npc_price_min_pct", String(min));
+            await setSetting(db, "npc_price_max_pct", String(max));
+            await audit(db, account.id, "admin_set_npc_limits", `${min}%–${max}%`);
+            return { ok: true, message: `NPC pricing limits set to ${min}%–${max}%.` };
+          }
+          const range = ranges[args.action];
+          if (!range) return { ok: false, message: "Unknown setting." };
+          const [lo, hi, key, label] = range;
+          if (value < lo || value > hi) return { ok: false, message: `${label} must be ${lo}–${hi}.` };
+          await setSetting(db, key, String(value));
+          await audit(db, account.id, `admin_${args.action}`, `${value}`);
+          return { ok: true, message: `${label} set to ${value}${args.action === "set_reward_cap" ? "" : "%"}.` };
+        }
+        if (args.action === "maintenance_toggle") {
+          const on = args.enabled === true;
+          await setSetting(db, "maintenance_mode", on ? "on" : "off");
+          if (args.description) await setSetting(db, "maintenance_message", args.description);
+          await audit(db, account.id, "admin_maintenance", on ? "ON" : "OFF");
+          await securityEvent(db, account.id, "maintenance", `Maintenance mode ${on ? "enabled" : "disabled"} by ${account.username}`);
+          return { ok: true, message: on
+            ? "Maintenance mode ON: players are blocked from game actions (staff can still operate). Turn it off when ready."
+            : "Maintenance mode OFF: the kingdom is open to players again." };
+        }
+        if (args.action === "npc_config") {
+          const npc = NPCS.find((n) => n.id === args.npcId);
+          if (!npc) return { ok: false, message: "Unknown NPC." };
+          const current = (await jsonSetting(db, `npc_config_${npc.id}`)) ?? {};
+          const next = { ...current,
+            ...(args.name ? { name: args.name } : {}),
+            ...(args.line ? { line: args.line } : {}),
+            ...(args.enabled !== undefined ? { enabled: args.enabled } : {}) };
+          await setSetting(db, `npc_config_${npc.id}`, JSON.stringify(next));
+          await audit(db, account.id, "admin_npc_config", `${npc.id} ${JSON.stringify(next).slice(0, 120)}`);
+          return { ok: true, message: `NPC ${npc.name} configuration updated.` };
+        }
+        if (args.action === "quest_create" || args.action === "quest_update") {
+          if (args.action === "quest_create") {
+            if (!args.name || !args.counter) return { ok: false, message: "A quest needs a name and an objective counter." };
+            // Phase 8: cap admin-authored rewards so quest/event authoring
+            // cannot become a currency-creation backdoor.
+            if ((args.amount ?? 50) > 1000 || (args.xp ?? 50) > 1000) {
+              return { ok: false, message: "Custom quest rewards are capped at 1,000 SNOW GOLD and 1,000 XP. Larger grants go through Grant with a recorded reason." };
+            }
+            const id = `cq_${Date.now().toString(36)}`;
+            await db.insert(schema.customQuests).values({
+              id, name: args.name, category: args.category ?? "Admin",
+              description: args.description ?? "", counter: args.counter,
+              target: args.target ?? 1, skill: args.skill ?? "exploration",
+              xp: args.xp ?? 50, gold: args.amount ?? 50, region: args.region ?? "village",
+              active: args.active === false ? 0 : 1, createdBy: account.id,
+            });
+            await audit(db, account.id, "admin_quest_create", `${args.name} (${args.counter} × ${args.target ?? 1}, ${args.amount ?? 50} gold)`);
+            return { ok: true, message: `Quest created: ${args.name}. Players can accept it from the Quest Board.` };
+          }
+          const rows = await db.select().from(schema.customQuests)
+            .where(eq(schema.customQuests.id, args.questId ?? "")).limit(1);
+          const quest = rows[0];
+          if (!quest) return { ok: false, message: "Custom quest not found (built-in quests use Override)." };
+          if ((args.amount ?? quest.gold) > 1000 || (args.xp ?? quest.xp) > 1000) {
+            return { ok: false, message: "Custom quest rewards are capped at 1,000 SNOW GOLD and 1,000 XP." };
+          }
+          await db.update(schema.customQuests).set({
+            name: args.name ?? quest.name, category: args.category ?? quest.category,
+            description: args.description ?? quest.description, counter: args.counter ?? quest.counter,
+            target: args.target ?? quest.target, skill: args.skill ?? quest.skill,
+            xp: args.xp ?? quest.xp, gold: args.amount ?? quest.gold, region: args.region ?? quest.region,
+            active: args.active === undefined ? quest.active : args.active ? 1 : 0, updatedAt: new Date(),
+          }).where(eq(schema.customQuests.id, quest.id));
+          await audit(db, account.id, "admin_quest_update", quest.name);
+          return { ok: true, message: `Quest updated: ${args.name ?? quest.name}.` };
+        }
+        if (args.action === "quest_override" || args.action === "achievement_override") {
+          const isQuest = args.action === "quest_override";
+          const id = isQuest ? args.questId : args.achievementId;
+          const exists = isQuest ? QUESTS.some((q) => q.id === id) : ACHIEVEMENTS.some((a) => a.id === id);
+          if (!id || !exists) return { ok: false, message: isQuest ? "Unknown built-in quest." : "Unknown achievement." };
+          if ((args.amount ?? 0) > 2000 || (args.xp ?? 0) > 2000) {
+            return { ok: false, message: "Reward overrides are capped at 2,000 SNOW GOLD / XP." };
+          }
+          const key = `${isQuest ? "quest" : "achievement"}_override_${id}`;
+          const current = (await jsonSetting(db, key)) ?? {};
+          const next: Record<string, unknown> = { ...current };
+          if (args.amount !== undefined) { if (isQuest) next.gold = args.amount; else next.rewardGold = args.amount; }
+          if (args.xp !== undefined && isQuest) next.xp = args.xp;
+          if (args.target !== undefined) next.target = args.target;
+          if (args.active !== undefined) next.active = args.active;
+          await setSetting(db, key, JSON.stringify(next));
+          await audit(db, account.id, `admin_${args.action}`, `${id} ${JSON.stringify(next)}`);
+          return { ok: true, message: `${isQuest ? "Quest" : "Achievement"} ${id} override saved (applies immediately, server-validated).` };
+        }
+        if (args.action === "custom_event_create" || args.action === "custom_event_update" || args.action === "custom_event_delete") {
+          if (args.action === "custom_event_create") {
+            if (!args.name || !args.counter) return { ok: false, message: "An event needs a name and an objective counter." };
+            if ((args.amount ?? 50) > 1000) {
+              return { ok: false, message: "Custom event rewards are capped at 1,000 SNOW GOLD per claim." };
+            }
+            const starts = args.startsAt ? new Date(args.startsAt) : new Date();
+            const ends = args.endsAt ? new Date(args.endsAt) : new Date(Date.now() + 14 * 24 * 3600_000);
+            if (Number.isNaN(starts.getTime()) || Number.isNaN(ends.getTime()) || ends <= starts) {
+              return { ok: false, message: "Event end date must be after the start date." };
+            }
+            const id = `ce_${Date.now().toString(36)}`;
+            await db.insert(schema.customEvents).values({
+              id, name: args.name, icon: args.icon ?? "🎄", description: args.description ?? "",
+              rules: args.rules ?? "", counter: args.counter, target: args.target ?? 1,
+              gold: args.amount ?? 50, itemId: args.item && ITEMS[args.item] ? args.item : null,
+              startsAt: starts, endsAt: ends, active: args.active === false ? 0 : 1, createdBy: account.id,
+            });
+            await audit(db, account.id, "admin_custom_event_create", `${args.name} ${starts.toISOString().slice(0, 10)}→${ends.toISOString().slice(0, 10)}`);
+            return { ok: true, message: `Seasonal event created: ${args.name}. Players claim it once from the Events panel during its window.` };
+          }
+          const rows = await db.select().from(schema.customEvents)
+            .where(eq(schema.customEvents.id, args.customEventId ?? "")).limit(1);
+          const ev = rows[0];
+          if (!ev) return { ok: false, message: "Custom event not found." };
+          if ((args.amount ?? ev.gold) > 1000) {
+            return { ok: false, message: "Custom event rewards are capped at 1,000 SNOW GOLD per claim." };
+          }
+          if (args.action === "custom_event_delete") {
+            await db.delete(schema.customEvents).where(eq(schema.customEvents.id, ev.id));
+            await audit(db, account.id, "admin_custom_event_delete", ev.name);
+            return { ok: true, message: `Event deleted: ${ev.name}. Past claims stay in the ledger.` };
+          }
+          const starts = args.startsAt ? new Date(args.startsAt) : ev.startsAt;
+          const ends = args.endsAt ? new Date(args.endsAt) : ev.endsAt;
+          if (Number.isNaN(starts.getTime()) || Number.isNaN(ends.getTime()) || ends <= starts) {
+            return { ok: false, message: "Event end date must be after the start date." };
+          }
+          await db.update(schema.customEvents).set({
+            name: args.name ?? ev.name, icon: args.icon ?? ev.icon,
+            description: args.description ?? ev.description, rules: args.rules ?? ev.rules,
+            counter: args.counter ?? ev.counter, target: args.target ?? ev.target,
+            gold: args.amount ?? ev.gold,
+            itemId: args.item === undefined ? ev.itemId : args.item && ITEMS[args.item] ? args.item : null,
+            startsAt: starts, endsAt: ends,
+            active: args.active === undefined ? ev.active : args.active ? 1 : 0, updatedAt: new Date(),
+          }).where(eq(schema.customEvents.id, ev.id));
+          await audit(db, account.id, "admin_custom_event_update", ev.name);
+          return { ok: true, message: `Event updated: ${args.name ?? ev.name}.` };
+        }
+        if (args.action === "cosmetic_create" || args.action === "cosmetic_update") {
+          const categories = ["outfit", "pet", "mount", "housing", "character", "bundle"];
+          if (args.action === "cosmetic_create") {
+            if (!args.name) return { ok: false, message: "Enter the cosmetic name." };
+            const id = `cc_${Date.now().toString(36)}`;
+            await db.insert(schema.customCosmetics).values({
+              id, name: args.name, icon: args.icon ?? "🎀",
+              category: categories.includes(args.category ?? "") ? args.category as string : "character",
+              description: args.description ?? "Purely cosmetic. No stats.",
+              priceGold: args.priceGold ?? 500, available: args.active === false ? 0 : 1, createdBy: account.id,
+            });
+            await audit(db, account.id, "admin_cosmetic_create", `${args.name} @ ${args.priceGold ?? 500} SNOW GOLD`);
+            return { ok: true, message: `Cosmetic added to the store: ${args.name} (${args.priceGold ?? 500} SNOW GOLD, cosmetic only).` };
+          }
+          const rows = await db.select().from(schema.customCosmetics)
+            .where(eq(schema.customCosmetics.id, args.cosmeticId ?? "")).limit(1);
+          const cos = rows[0];
+          if (!cos) return { ok: false, message: "Custom cosmetic not found (built-in cosmetics keep their catalog price)." };
+          await db.update(schema.customCosmetics).set({
+            name: args.name ?? cos.name, icon: args.icon ?? cos.icon,
+            category: categories.includes(args.category ?? "") ? args.category as string : cos.category,
+            description: args.description ?? cos.description,
+            priceGold: args.priceGold ?? cos.priceGold,
+            available: args.active === undefined ? cos.available : args.active ? 1 : 0, updatedAt: new Date(),
+          }).where(eq(schema.customCosmetics.id, cos.id));
+          await audit(db, account.id, "admin_cosmetic_update", cos.name);
+          return { ok: true, message: `Cosmetic updated: ${args.name ?? cos.name}.` };
+        }
+        if (args.action === "report_resolve" || args.action === "report_dismiss") {
+          const rows = await db.select().from(schema.playerReports)
+            .where(eq(schema.playerReports.id, args.reportId ?? -1)).limit(1);
+          const report = rows[0];
+          if (!report) return { ok: false, message: "Report not found." };
+          if (report.status !== "open") return { ok: false, message: "That report was already handled." };
+          const status = args.action === "report_resolve" ? "resolved" : "dismissed";
+          await db.update(schema.playerReports).set({
+            status, resolution: args.resolution ?? "", resolvedBy: account.id, resolvedAt: new Date(),
+          }).where(eq(schema.playerReports.id, report.id));
+          await audit(db, account.id, `admin_report_${status}`, `#${report.id} ${report.reason}${args.resolution ? `: ${args.resolution}` : ""}`, report.reportedId);
+          return { ok: true, message: `Report #${report.id} ${status}.` };
+        }
+        if (args.action === "sponsor_add" || args.action === "sponsor_update" || args.action === "sponsor_delete" || args.action === "sponsor_payment_add") {
+          if (args.action === "sponsor_add") {
+            if (!args.brand) return { ok: false, message: "Enter the brand / partner name." };
+            await db.insert(schema.sponsorships).values({
+              brand: args.brand, contact: args.contact ?? "", status: args.sponsorStatus ?? "prospect",
+              valueNote: args.valueNote ?? "", notes: args.notes ?? "",
+              startsAt: args.startsAt ? new Date(args.startsAt) : args.sponsorStatus === "active" ? new Date() : null,
+              endsAt: args.endsAt ? new Date(args.endsAt) : null,
+            });
+            await audit(db, account.id, "admin_sponsor_add", args.brand);
+            return { ok: true, message: `Sponsorship record added: ${args.brand} (${args.sponsorStatus ?? "prospect"}).` };
+          }
+          const rows = await db.select().from(schema.sponsorships)
+            .where(eq(schema.sponsorships.id, args.sponsorId ?? -1)).limit(1);
+          const sponsor = rows[0];
+          if (!sponsor) return { ok: false, message: "Sponsorship record not found." };
+          if (args.action === "sponsor_delete") {
+            await db.delete(schema.sponsorships).where(eq(schema.sponsorships.id, sponsor.id));
+            await audit(db, account.id, "admin_sponsor_delete", sponsor.brand);
+            return { ok: true, message: `Sponsorship record deleted: ${sponsor.brand}.` };
+          }
+          if (args.action === "sponsor_payment_add") {
+            if (!args.amountMinor || !args.reference) {
+              return { ok: false, message: "Record only verified payments: amount and a payment reference are required." };
+            }
+            await db.insert(schema.sponsorPayments).values({
+              sponsorId: sponsor.id, amountMinor: args.amountMinor,
+              currency: (args.currency ?? "USD").toUpperCase(), reference: args.reference, verifiedBy: account.id,
+            });
+            await audit(db, account.id, "admin_sponsor_payment", `${sponsor.brand} ${args.amountMinor / 100} ${(args.currency ?? "USD").toUpperCase()} ref ${args.reference}`);
+            return { ok: true, message: `Verified sponsorship payment recorded for ${sponsor.brand}: ${(args.amountMinor / 100).toFixed(2)} ${(args.currency ?? "USD").toUpperCase()}.` };
+          }
+          const status = args.sponsorStatus ?? sponsor.status;
+          await db.update(schema.sponsorships).set({
+            brand: args.brand ?? sponsor.brand, contact: args.contact ?? sponsor.contact,
+            status, valueNote: args.valueNote ?? sponsor.valueNote, notes: args.notes ?? sponsor.notes,
+            startsAt: args.startsAt ? new Date(args.startsAt) : status === "active" && !sponsor.startsAt ? new Date() : sponsor.startsAt,
+            endsAt: args.endsAt ? new Date(args.endsAt) : status === "ended" ? new Date() : sponsor.endsAt,
+            updatedAt: new Date(),
+          }).where(eq(schema.sponsorships.id, sponsor.id));
+          await audit(db, account.id, "admin_sponsor_update", `${sponsor.brand} -> ${status}`);
+          return { ok: true, message: `Sponsorship updated: ${args.brand ?? sponsor.brand} (${status}).` };
+        }
+        if (args.action === "reverse_purchase") {
+          const rows = await db.select().from(schema.purchases)
+            .where(eq(schema.purchases.id, args.purchaseId ?? -1)).limit(1);
+          const purchase = rows[0];
+          if (!purchase) return { ok: false, message: "Purchase not found." };
+          if (purchase.status === "reversed") return { ok: false, message: "That purchase was already reversed." };
+          const def = (await mergedCosmetics(db)).find((c) => c.id === purchase.cosmeticId);
+          const hero = await loadChar(db, purchase.accountId);
+          if (!hero) return { ok: false, message: "The buyer's hero no longer exists." };
+          const grants = (def && "contains" in def ? def.contains : undefined) ?? [purchase.cosmeticId];
+          hero.st.cosmetics = hero.st.cosmetics.filter((c) => !grants.includes(c));
+          for (const [cat, id] of Object.entries(hero.st.equippedCosmetics)) {
+            if (grants.includes(id)) delete hero.st.equippedCosmetics[cat];
+          }
+          await gainGold(db, purchase.accountId, hero.id, hero.st, purchase.priceGold,
+            `Reversal: cosmetic refund ${def?.name ?? purchase.cosmeticId}`);
+          await saveChar(db, hero);
+          await db.update(schema.purchases)
+            .set({ status: "reversed", reversedAt: new Date(), reversedBy: account.id })
+            .where(eq(schema.purchases.id, purchase.id));
+          await audit(db, account.id, "admin_reverse_purchase",
+            `#${purchase.id} ${def?.name ?? purchase.cosmeticId} refund ${purchase.priceGold}`, purchase.accountId);
+          return { ok: true, message: `Purchase #${purchase.id} reversed: ${purchase.priceGold} SNOW GOLD refunded, cosmetic removed.` };
+        }
+        if (args.action === "reverse_market") {
+          const rows = await db.select().from(schema.marketTransactions)
+            .where(eq(schema.marketTransactions.id, args.transactionId ?? -1)).limit(1);
+          const tx = rows[0];
+          if (!tx) return { ok: false, message: "Marketplace transaction not found." };
+          if (tx.status === "reversed") return { ok: false, message: "That sale was already reversed." };
+          const buyer = await loadChar(db, tx.buyerId);
+          const seller = await loadChar(db, tx.sellerId);
+          if (!buyer || !seller) return { ok: false, message: "Buyer or seller hero no longer exists." };
+          if ((buyer.st.inventory[tx.itemId] ?? 0) < tx.qty) {
+            return { ok: false, message: "Buyer no longer holds the item, so the sale cannot be cleanly reversed." };
+          }
+          if (seller.st.gold < tx.price - tx.fee) {
+            return { ok: false, message: "Seller no longer holds the proceeds, so the sale cannot be cleanly reversed." };
+          }
+          take(buyer.st, tx.itemId, tx.qty);
+          give(seller.st, tx.itemId, tx.qty);
+          await gainGold(db, tx.sellerId, seller.id, seller.st, -(tx.price - tx.fee),
+            `Reversal: marketplace sale of ${ITEMS[tx.itemId]?.name}`);
+          await gainGold(db, tx.buyerId, buyer.id, buyer.st, tx.price,
+            `Reversal: marketplace refund for ${ITEMS[tx.itemId]?.name} (fee returned)`);
+          await saveChar(db, seller);
+          await saveChar(db, buyer);
+          await db.update(schema.marketTransactions)
+            .set({ status: "reversed", reversedAt: new Date(), reversedBy: account.id })
+            .where(eq(schema.marketTransactions.id, tx.id));
+          await audit(db, account.id, "admin_reverse_market",
+            `#${tx.id} ${tx.qty}x ${ITEMS[tx.itemId]?.name} @ ${tx.price} fee ${tx.fee}`, tx.buyerId);
+          return { ok: true, message: `Marketplace sale #${tx.id} reversed: item returned to seller, ${tx.price} SNOW GOLD refunded to buyer (fee included).` };
+        }
+        if (args.action === "beta_set_mode") {
+          if (!args.betaMode) return { ok: false, message: "Choose a beta mode: invite, open or closed." };
+          await setSetting(db, "beta_mode", args.betaMode);
+          await audit(db, account.id, "admin_beta_mode", args.betaMode);
+          await securityEvent(db, account.id, "beta_mode", `Beta registration set to ${args.betaMode} by ${account.username}`);
+          return { ok: true, message: args.betaMode === "open"
+            ? "🌍 Public beta OPEN: anyone can register (terms acceptance still required)."
+            : args.betaMode === "invite"
+              ? "✉️ Invite-only beta: new accounts need an invite code."
+              : "🔒 Beta registration CLOSED: existing heroes can still log in." };
+        }
+        if (args.action === "beta_invite_create") {
+          const code = newInviteCode();
+          const expiresAt = args.expiresDays
+            ? new Date(Date.now() + args.expiresDays * 24 * 3600_000) : null;
+          const inserted = await db.insert(schema.betaInvites).values({
+            codeHash: await sha256Hex(normalizeInvite(code)),
+            label: args.name ?? "", maxUses: args.maxUses ?? 1,
+            expiresAt, createdBy: account.id,
+          }).returning();
+          extra = { newInviteCode: code };
+          await audit(db, account.id, "admin_beta_invite_create",
+            `#${inserted[0]?.id} ${args.name ?? ""} maxUses=${args.maxUses ?? 1}${expiresAt ? ` expires ${expiresAt.toISOString().slice(0, 10)}` : ""}`);
+          return { ok: true, message: `Invite created — share this code once (only its hash is stored): ${code}` };
+        }
+        if (args.action === "beta_invite_revoke") {
+          const rows = await db.select().from(schema.betaInvites)
+            .where(eq(schema.betaInvites.id, args.inviteId ?? -1)).limit(1);
+          if (!rows[0]) return { ok: false, message: "Invite not found." };
+          await db.update(schema.betaInvites).set({ revoked: 1 })
+            .where(eq(schema.betaInvites.id, rows[0].id));
+          await audit(db, account.id, "admin_beta_invite_revoke", `#${rows[0].id} ${rows[0].label}`);
+          return { ok: true, message: `Invite #${rows[0].id} revoked.` };
+        }
+        if (args.action === "beta_announcement") {
+          await setSetting(db, "beta_announcement", (args.description ?? "").slice(0, 300));
+          await audit(db, account.id, "admin_beta_announcement", (args.description ?? "").slice(0, 120));
+          return { ok: true, message: args.description
+            ? "Announcement published on the status page and in-game banner."
+            : "Announcement cleared." };
+        }
+        if (args.action === "ticket_reply") {
+          const rows = await db.select().from(schema.supportTickets)
+            .where(eq(schema.supportTickets.id, args.ticketId ?? -1)).limit(1);
+          const ticket = rows[0];
+          if (!ticket) return { ok: false, message: "Ticket not found." };
+          await db.update(schema.supportTickets).set({
+            status: args.ticketStatus ?? ticket.status,
+            staffReply: args.reply ?? ticket.staffReply,
+            repliedBy: account.id, updatedAt: new Date(),
+          }).where(eq(schema.supportTickets.id, ticket.id));
+          await audit(db, account.id, "admin_ticket_reply",
+            `#${ticket.id} -> ${args.ticketStatus ?? ticket.status}`, ticket.accountId);
+          return { ok: true, message: `Ticket #${ticket.id} updated (${args.ticketStatus ?? ticket.status}). The player sees your reply in their Kingdom Menu.` };
+        }
+        // Player-targeted actions.
+        const target = await targetAccount();
+        if (!target) return { ok: false, message: "Player account not found." };
+        if (args.action === "note_add") {
+          if (!args.notes) return { ok: false, message: "Write the staff note first." };
+          await audit(db, account.id, "staff_note", args.notes, target.id);
+          return { ok: true, message: `Staff note saved on ${target.username}.` };
+        }
+        if (args.action === "reset_character") {
+          const char = await loadChar(db, target.id);
+          if (char) await db.delete(schema.characters).where(eq(schema.characters.id, char.id));
+          await db.delete(schema.listings).where(eq(schema.listings.accountId, target.id));
+          await audit(db, account.id, "admin_reset_character", target.username, target.id);
+          return { ok: true, message: `Hero reset for ${target.username}.` };
+        }
+        if (args.action === "set_role") {
+          const newRole = args.role ?? "player";
+          if (target.id === account.id) return { ok: false, message: "You cannot change your own role." };
+          if (staffRole(target) === "super_admin" && newRole !== "super_admin") {
+            const supers = (await db.select().from(schema.accounts)).filter((a) => staffRole(a) === "super_admin");
+            if (supers.length <= 1) return { ok: false, message: "Cannot demote the last Super Admin." };
+          }
+          await db.update(schema.accounts).set({ role: newRole })
+            .where(eq(schema.accounts.id, target.id));
+          await audit(db, account.id, "admin_set_role", `${target.username} ${staffRole(target) ?? "player"} -> ${newRole}`, target.id);
+          await securityEvent(db, target.id, "role_change", `${target.username} role set to ${newRole} by ${account.username}`);
+          return { ok: true, message: `${target.username} is now ${newRole.replace(/_/g, " ")}.` };
+        }
+        if (args.action === "mute_player" || args.action === "unmute_player") {
+          if (target.id === account.id) return { ok: false, message: "You cannot mute yourself." };
+          if (args.action === "unmute_player") {
+            await db.delete(schema.chatMutes).where(eq(schema.chatMutes.accountId, target.id));
+            await audit(db, account.id, "admin_unmute", target.username, target.id);
+            return { ok: true, message: `${target.username} unmuted.` };
+          }
+          const minutes = args.minutes ?? 60;
+          const until = new Date(Date.now() + minutes * 60_000);
+          const existingMute = await db.select().from(schema.chatMutes)
+            .where(eq(schema.chatMutes.accountId, target.id)).limit(1);
+          if (existingMute[0]) {
+            await db.update(schema.chatMutes)
+              .set({ mutedUntil: until, mutedBy: account.id, reason: args.notes ?? "Moderator mute" })
+              .where(eq(schema.chatMutes.accountId, target.id));
+          } else {
+            await db.insert(schema.chatMutes).values({
+              accountId: target.id, mutedUntil: until, mutedBy: account.id, reason: args.notes ?? "Moderator mute",
+            });
+          }
+          await audit(db, account.id, "admin_mute", `${target.username} for ${minutes} min${args.notes ? `: ${args.notes}` : ""}`, target.id);
+          return { ok: true, message: `${target.username} muted for ${minutes} minutes.` };
+        }
+        if (args.action === "set_disabled") {
+          if (target.id === account.id) return { ok: false, message: "You cannot suspend yourself." };
+          if (staffRole(target) === "super_admin" && args.disabled) {
+            return { ok: false, message: "A Super Admin cannot be suspended. Demote the role first (Super Admin only)." };
+          }
+          await db.update(schema.accounts).set({ disabled: args.disabled ? 1 : 0 })
+            .where(eq(schema.accounts.id, target.id));
+          if (args.disabled) {
+            await db.delete(schema.sessions).where(eq(schema.sessions.accountId, target.id));
+            await db.delete(schema.presence).where(eq(schema.presence.accountId, target.id));
+          }
+          await audit(db, account.id, "admin_set_disabled", `${target.username} -> ${args.disabled ? "suspended" : "active"}${args.notes ? `: ${args.notes}` : ""}`, target.id);
+          return { ok: true, message: `${target.username} ${args.disabled ? "suspended and signed out" : "reinstated"}.` };
+        }
+        const char = await loadChar(db, target.id);
+        if (!char) return { ok: false, message: `${target.username} has no hero yet.` };
+        if (args.action === "grant_gold") {
+          const amount = args.amount ?? 0;
+          if (amount < 1 || amount > 10000) return { ok: false, message: "Grant amount must be 1–10,000 SNOW GOLD." };
+          if (!args.notes) return { ok: false, message: "Currency grants require a recorded reason (strict authorization + audit)." };
+          await gainGold(db, target.id, char.id, char.st, amount, `Admin grant from ${account.username}: ${args.notes}`);
+          await saveChar(db, char);
+          await audit(db, account.id, "admin_grant_gold", `${amount} to ${target.username}: ${args.notes}`, target.id);
+          return { ok: true, message: `Granted ${amount} SNOW GOLD to ${char.st.name} (reason recorded in ledger + audit).` };
+        }
+        if (args.action === "grant_item") {
+          if (!args.item || !ITEMS[args.item]) return { ok: false, message: "Unknown item." };
+          give(char.st, args.item, 1);
+          await saveChar(db, char);
+          await audit(db, account.id, "admin_grant_item", `${ITEMS[args.item]?.name} to ${target.username}${args.notes ? `: ${args.notes}` : ""}`, target.id);
+          return { ok: true, message: `Granted ${ITEMS[args.item]?.icon} ${ITEMS[args.item]?.name} to ${char.st.name}.` };
+        }
+        return { ok: false, message: "Unknown admin action." };
+      });
+      // Attach command-center data only for staff, filtered by permission.
+      const db = ctx.db<typeof schema>();
+      const account = await resolveSession(db, args.sessionToken);
+      const role = account ? staffRole(account) : null;
+      let adminData: unknown = null;
+      if (account && role) {
+        adminData = await adminOverview(db, account, role, args, extra);
+      }
+      return { ...out, admin: adminData };
+    },
+  }),
+
+} satisfies ActionsModule;

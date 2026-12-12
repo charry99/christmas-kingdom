@@ -1,0 +1,139 @@
+# Data Plan — Christmas Kingdom Phase 8
+
+## Phase 8 public beta (2026-12-12)
+Additive only; existing data preserved. Migration
+`drizzle/0008_phase8_beta_invites_support_tickets.sql`:
+`accounts.terms_accepted_at`, `beta_invites` (SHA-256 hash of the invite code
+only, label/max uses/uses/expiry/revoked/created-by), `support_tickets`
+(kind bug/support, category, status, staff reply). Beta rollout state lives in
+`settings`: `beta_mode` (setup until the first account exists, then invite by
+default; open/closed set by Super Admin, opening requires confirmation) and
+`beta_announcement`. Registration requires terms acceptance in every mode.
+Manual backup payload now also includes beta invites (code hashes excluded,
+like password/recovery/session hashes), support tickets, friendships, blocks,
+chat mutes, parties/invites, guild invites, boss damage, security events,
+sponsor impressions, chat log and terms-acceptance timestamps. Backups remain
+manual — the schedule setting records intended cadence only, no background
+scheduler exists. Real-money revenue $0, no payment provider. Full detail +
+QA evidence: PHASE8-REPORT.md.
+
+# Data Plan — Christmas Kingdom Phase 7
+
+## Phase 7 admin command center (2026-12-12)
+Additive only; existing data preserved. Migration
+`drizzle/0007_phase7_admin_command_center.sql`: legacy `admin` role →
+`super_admin`, `audit_log.target_account_id`, `player_reports`,
+`security_events`, `custom_quests`, `custom_events`, `custom_cosmetics`,
+`sponsor_payments`, `sponsor_impressions` (unique sponsor+account+day),
+`backup_records` (checksum/size/table counts/payload/verification/
+restore-test fields). Six staff roles with a server-enforced permission
+map; per-report export permissions; destructive actions require
+confirmation. World/economy configuration is settings-backed and applied
+in gameplay. Backups exclude password/recovery/session hashes; restore
+testing is isolated in-memory validation, never a production overwrite.
+Verified revenue derives from staff-recorded sponsor payments only (no
+payment provider). Full detail + QA evidence: PHASE7-REPORT.md.
+
+# Data Plan — Christmas Kingdom Phase 6
+
+## Phase 6 economy / events / rewards (2026-12-12)
+Additive only; existing accounts/heroes/economy preserved. New tables
+(migration `drizzle/0006_phase6_economy_events_rewards.sql`): `reward_claims`
+(unique account+claim key, inserted before payout), `purchases` (SNOW GOLD
+cosmetic purchases, reversible), `market_transactions` (price/fee, reversible),
+`community_goals` + `community_contributions` (Tree Festival / Gift Factory,
+once-only completion payout by share), `sponsorships` (brand partnership
+tracking, starts empty). Character JSON gained cosmetics/equipped/badges/
+gifts/expedition/twelve-days; legacy heroes normalize empty. Economy config in
+`settings`: marketplace fee (default 5%), season reward % and NPC price %
+(default 100%). Dynamic NPC prices derive from real ledger demand + marketplace
+supply. Gift coordinates stay server-side. Blockchain: BNB Chain (56) and
+Base (8453) recorded prepared-not-deployed; no token/contract/wallet/gas.
+Real-money revenue $0 — no payment provider connected. Full detail + QA
+evidence: PHASE6-REPORT.md.
+
+# Data Plan — Christmas Kingdom Phase 5
+
+## Phase 5 world expansion (2026-12-12)
+Additive only; existing accounts/heroes/economy preserved. New tables
+(migration `drizzle/0005_phase5_world_expansion.sql`): `workshop_projects`,
+`workshop_contributions` (unique project+account, once-only `rewarded`
+payout), `arena_queue`, `arena_matches`. Character JSON gained discovery
+sets, workshop bench level, delivery/dungeon/trial/contest state, quest
+cooldowns and arena rating; legacy heroes normalize with defaults and
+seeded discoveries (no seed XP). All Phase 5 rewards (exploration XP,
+project/delivery payouts, duel/trial/contest prizes, dungeon and co-op
+boss rewards) are computed and validated server-side with ledger entries
+where SNOW GOLD moves. Full detail + QA evidence: PHASE5-REPORT.md.
+Known payload cost: full-state responses include the whole catalog
+(~80 KB); catalog-once + delta state is a future optimization.
+
+# Data Plan — Christmas Kingdom Phase 4
+
+## Phase 4 multiplayer transport decision (2026-12-12)
+This runtime exposes request/response server actions only — no WebSocket
+channel — so multiplayer runs on server-authoritative heartbeat sync
+(~2 s `sync` action) over the existing shared database. No migration, $0.
+External zero-cost WebSocket options evaluated for a future migration
+(owner approval + account required, none adopted):
+- Supabase Free: 200 concurrent Realtime connections, 100 msgs/s, 2M
+  messages/month, 500 MB DB; pauses after ~1 week inactive.
+  https://supabase.com/docs/guides/realtime/limits
+- Firebase Spark: Realtime Database 100 simultaneous connections, 1 GB,
+  10 GB/month downloads; authoritative logic needs Cloud Functions.
+  https://firebase.google.com/docs/database/usage/limits
+- Cloudflare Workers + Durable Objects Free: WebSocket hibernation,
+  100k requests/day, 13,000 GB-s/day, 5 GB SQLite; Pages alone is static
+  hosting, not a game server.
+Full assessment, test evidence and limitations: PHASE4-REPORT.md.
+Phase 4 persisted additions: presence (heartbeat, 15 s TTL, one live
+client per account), channel-scoped chat (global/local/guild/party/
+private), friendships, blocks, chat mutes, parties + invites, guilds +
+members/invites, cooperative boss encounters + per-hero damage/rewarded
+flags. Migration drizzle/0004_phase4_multiplayer.sql (additive only).
+
+## Database decision (Supabase Free vs Firebase Spark vs existing storage)
+Evaluated 2026-12-12. Chosen: the artifact's existing server database
+(SQLite via Drizzle, accessed only through typed server actions).
+
+- Supabase Free: real Postgres + auth + realtime, but requires the owner to
+  create an external account/project and supply keys; free projects pause
+  after inactivity. Not provisionable by the builder, and unnecessary while
+  the game runs as a single artifact instance.
+- Firebase Spark: auth + Firestore, also requires an external Google project
+  and config keys; document model fits the current JSON character state, but
+  server-authoritative economy logic would need Cloud Functions (Blaze plan
+  for outbound/advanced use), risking the zero-cost rule.
+- Existing storage: zero cost, no external account, already server-
+  authoritative (client sends intents only), transactional tables for
+  accounts/sessions/ledger/audit. Per the quality gate, no migration unless
+  this storage fails documented reliability/security requirements — it does
+  not for the current single-instance deployment.
+- Limitation: accounts/players live inside this artifact instance. A public
+  multi-instance launch (own domain, many concurrent players) is the point
+  to re-evaluate Supabase (preferred: Postgres + RLS + realtime) with the
+  owner's account and approval.
+
+## Persisted (server database)
+Accounts (PBKDF2 password + recovery hashes, role, disabled flag), sessions
+(SHA-256 token hashes, 30-day expiry), characters (skills/XP, inventory,
+bank, equipment, SNOW GOLD, quest progress, achievements, event claims,
+energy, position, counters/statistics), currency ledger (every transaction
+with balance-after), marketplace listings, chat, audit log, event settings,
+processed request ids (idempotency, pruned after 7 days).
+
+## Client-side-only systems (no server trust)
+Canvas rendering/animation, falling snow, sound beeps, camera, movement
+prediction between server saves, panel open/close, bag search text, toast
+display, snow/sound toggles. None of these can grant XP, gold, items or
+rewards; movement targets are re-validated server-side (bounds, collision,
+speed) and gathering/combat check server position.
+
+## Backup and recovery
+Admin backup export (Admin panel → Download backup JSON) exports accounts
+(no password/recovery/session hashes), characters, full currency ledger,
+listings, settings and recent audit entries; the export itself is
+audit-logged. Player account recovery uses one-time recovery codes
+(PBKDF2-hashed, rotated on use). Automated restore/import is not yet built;
+see PHASE3-REPORT.md unresolved issues. Full Phase 3 delivery report,
+security test evidence and unresolved-issues list: PHASE3-REPORT.md.

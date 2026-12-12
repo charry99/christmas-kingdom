@@ -1,0 +1,8 @@
+{
+  "description": "Christmas Kingdom, a playable browser Christmas fantasy MMORPG with character progression, gathering, crafting, quests, and SNOW GOLD economy.",
+  "entry": "client/dist/index.html",
+  "name": "Christmas Kingdom",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "christmas-kingdom"
+}

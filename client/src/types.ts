@@ -1,0 +1,239 @@
+export interface ItemDef { id: string; name: string; icon: string; rarity: string; sell: number; desc: string; slot?: string; power?: number; heal?: number; reqSkill?: string; reqLevel?: number }
+export interface WorldDef { id: string; name: string; desc: string; palette: [string, string, string]; minTotalLevel: number; decor: string }
+export interface NodeDef { id: string; world: string; kind: string; label: string; x: number; y: number; item: string; bonusItem?: string; bonusChance?: number; skill: string; xp: number; respawnSec: number; minLevel: number; counter: string }
+export interface MonsterDef { id: string; world: string; name: string; icon: string; x: number; y: number; hp: number; attack: number; xp: number; gold: [number, number]; loot: string; lootChance: number; counter: string; boss?: boolean }
+export interface NpcDef { id: string; world: string; name: string; role: string; icon: string; x: number; y: number; line: string }
+export interface Recipe { id: string; name: string; icon: string; skill: string; xp: number; inputs: Record<string, number>; output: string; minLevel: number; counter: string; reqWorkshop?: number }
+export interface QuestDef { id: string; name: string; category: string; desc: string; counter: string; target: number; skill: string; xp: number; gold: number; difficulty: string; prereq?: string; region?: string; repeat?: "daily" | "weekly"; custom?: boolean; active?: boolean }
+export interface ZoneDef { id: string; world: string; name: string; icon: string; desc: string; x1: number; y1: number; x2: number; y2: number; reqSkill?: string; reqLevel?: number }
+export interface CoopBossDef { id: string; world: string; name: string; icon: string; hp: number; breath: number; rewardItem: string; rewardItemDamage: number; announce: string }
+export interface WorkshopUpgrade { level: number; name: string; gold: number; inputs: Record<string, number>; perk: string }
+export interface EventDef { id: string; name: string; icon: string; desc: string; counter: string; milestones: number[]; rewardGold: number; rewardItem?: string }
+export interface Achievement { id: string; name: string; icon: string; counter: string; target: number; rewardGold: number }
+
+export interface CharState {
+  name: string; outfit: string; hair: string; pet: string;
+  world: string; x: number; y: number; hp: number; maxHp: number; gold: number;
+  skills: Record<string, number>;
+  inventory: Record<string, number>;
+  bank: Record<string, number>;
+  equipment: Record<string, string>;
+  counters: Record<string, number>;
+  activeQuests: Record<string, number>;
+  doneQuests: string[];
+  eventClaims: Record<string, number>;
+  nodeReadyAt: Record<string, number>;
+  battle: { monsterId: string; hp: number } | null;
+  lastDaily: string; dailyStreak: number; createdAt: number;
+  energy: number; maxEnergy: number; lastEnergyAt: number; lastMoveAt: number;
+  claimedAchievements: string[];
+  discoveredWorlds: string[]; discoveredZones: string[]; workshopLevel: number;
+  delivery: { item: string; qty: number; destWorld: string; reward: number; expiresAt: number } | null;
+  deliveryCooldownUntil?: number;
+  dungeon: { stage: number; startedAt: number } | null; dungeonCooldownUntil: number;
+  trial: { startedAt: number; checkpoint: number } | null; bestTrialMs: number;
+  contest: { counter: string; baseline: number; endsAt: number } | null;
+  questCooldowns: Record<string, number>; arenaRating: number;
+  cosmetics: string[]; equippedCosmetics: Record<string, string>; badges: string[];
+  giftsFound: string[]; expeditionDone: string[]; twelveDaysDone: number[];
+}
+export interface AccountInfo {
+  username: string; role: string; createdAt: string;
+  lastLoginAt: string | null; sessionCount: number;
+}
+export interface OtherPlayer {
+  accountId?: number | null;
+  name: string; world: string; x: number; y: number;
+  outfit: string; hair: string; pet: string; online: boolean;
+  anim?: string; equipment?: Record<string, string>;
+  totalLevel?: number; combatLevel?: number; guild?: string | null;
+}
+export interface PlayerSummary {
+  accountId: number; name: string; world: string; x: number; y: number;
+  anim: string; outfit: string; hair: string; pet: string;
+  equipment: Record<string, string>;
+  totalLevel: number; combatLevel: number; hp: number; maxHp: number;
+  guild: string | null; online: boolean; isYou: boolean; lastSeenAt: string | null;
+}
+export interface MpChatMessage {
+  id: number; sender: string; text: string; at: string; channel: string;
+  world: string | null; accountId: number | null;
+  recipientAccountId: number | null; recipientName: string | null; mine: boolean;
+}
+export interface MpState {
+  serverTime: string; duplicate: boolean; onlineCount: number;
+  players: PlayerSummary[]; chat: MpChatMessage[];
+  friends: PlayerSummary[];
+  friendRequests: { id: number; from: PlayerSummary; at: string }[];
+  friendSent: { id: number; to: PlayerSummary }[];
+  party: { id: number; leaderId: number; members: (PlayerSummary & { leader: boolean })[] } | null;
+  partyInvites: { id: number; partyId: number; from: PlayerSummary; at: string }[];
+  guild: {
+    id: number; name: string; description: string; leaderId: number; myRole: string;
+    totals: { quests: number; bossWins: number; gathered: number; totalXp: number };
+    achievements: { id: string; name: string; icon: string; progress: number; target: number }[];
+    members: (PlayerSummary & { role: string })[];
+  } | null;
+  guildInvites: { id: number; guildId: number; guildName: string; from: PlayerSummary; at: string }[];
+  guildLeaderboard: { id: number; name: string; description: string; members: number; totalXp: number; bossWins: number; quests: number; mine: boolean }[];
+  boss: BossState | null;
+  bosses: BossState[];
+  notice?: string;
+  blocks: { accountId: number; kind: string; name: string }[];
+  mutedUntil: string | null;
+}
+export interface BossState {
+    id: number; bossId: string; name: string; icon: string; world: string;
+    status: string; hp: number; maxHp: number;
+    startedAt: string; endsAt: string; defeatedAt: string | null; cooldownUntil: string | null;
+    participants: { accountId: number; name: string; damage: number; hits: number; rewarded: boolean; online: boolean; inMyParty: boolean }[];
+    myDamage: number; partyDamage: number;
+}
+export interface LeaderRow {
+  accountId?: number | null;
+  name: string; totalXp: number; totalLevel: number; combat: number; mining: number;
+  woodcutting: number; fishing: number; crafting: number; quests: number;
+  bossWins: number; eventPoints: number; goldEarned: number; isYou: boolean;
+  arenaWins: number; arenaRating: number; snowballWins: number; bestTrialMs: number;
+  dungeonClears: number; deliveries: number; zonesDiscovered: number;
+}
+export interface Phase5State {
+  project: {
+    id: number; cycle: number; name: string; goal: number; progress: number; status: string;
+    contributors: { accountId: number; name: string; amount: number; mine: boolean }[];
+    myContribution: number;
+  } | null;
+  arenaQueue: { accountId: number; name: string; rating: number; mine: boolean }[];
+  arenaMatch: {
+    id: number; round: number; status: string; aName: string; bName: string;
+    aScore: number; bScore: number; iAmA: boolean; myChoice: string | null;
+    opponentChoiceLocked: boolean; winnerId: number | null;
+  } | null;
+  arenaRankings: LeaderRow[]; trialRankings: LeaderRow[];
+  guildArena: { id: number; name: string; members: number; arenaWins: number; snowballWins: number; dungeonClears: number }[];
+}
+
+export interface GameState {
+  character: CharState | null;
+  account: AccountInfo | null;
+  others: OtherPlayer[];
+  leaderboard: LeaderRow[];
+  legacyAvailable: boolean;
+  accountCount: number;
+  listings: { id: number; item: string; qty: number; price: number; seller: string; mine: boolean }[];
+  chat: { id: number; sender: string; text: string; at: string; channel?: string }[];
+  settings: Record<string, string>;
+  phase5: Phase5State | null;
+  phase6: Phase6State | null;
+  phase7: Phase7State | null;
+  phase8?: Phase8State | null;
+  catalog: {
+    items: Record<string, ItemDef>; worlds: WorldDef[]; nodes: NodeDef[];
+    monsters: MonsterDef[]; npcs: NpcDef[]; recipes: Recipe[];
+    shop: { item: string; price: number }[]; quests: QuestDef[];
+    events: EventDef[]; achievements: Achievement[];
+    zones: ZoneDef[]; coopBosses: CoopBossDef[]; dungeonStages: string[];
+    trialCheckpoints: [number, number][]; workshopUpgrades: WorkshopUpgrade[];
+    seasonEvents: SeasonEventDef[]; twelveDays: TwelveDayMission[];
+    giftSpots: GiftSpotHint[]; expedition: ExpeditionCheckpoint[];
+    dragonTiers: TierDef[]; snowballTiers: TierDef[]; guildTiers: TierDef[];
+    cosmetics: CosmeticDef[]; badges: BadgeDef[];
+    communityGoals: Record<string, { kind: string; name: string; icon: string; goal: number; items: Record<string, number>; desc: string }>;
+    chainPrep: { id: string; name: string; chainId: number; status: string; note: string }[];
+  };
+}
+
+export const SKILLS = ["woodcutting", "mining", "fishing", "cooking", "crafting", "farming", "combat", "smithing", "exploration"];
+export const SKILL_ICON: Record<string, string> = {
+  woodcutting: "🪓", mining: "⛏️", fishing: "🎣", cooking: "🍳", crafting: "🔨",
+  farming: "🌱", combat: "⚔️", smithing: "⚒️", exploration: "🧭",
+};
+export function levelForXp(xp: number) { return Math.min(50, Math.floor(Math.sqrt(Math.max(0, xp) / 50)) + 1); }
+export function xpForLevel(l: number) { return 50 * (l - 1) * (l - 1); }
+export const RARITY_COLOR: Record<string, string> = {
+  Common: "#9fb3c8", Uncommon: "#3ecf6e", Rare: "#3aa0ff", Epic: "#b45cff", Legendary: "#ffb020", Mythic: "#ff4d6d",
+};
+export const OUTFITS: Record<string, string> = {
+  red: "#d63a2f", green: "#1e8a4c", blue: "#2563eb", purple: "#7c3aed", gold: "#d99a16", pink: "#ec4899",
+};
+export const HAIRS: Record<string, string> = {
+  brown: "#6b4226", black: "#222222", blonde: "#e8c766", red: "#b84a1e", silver: "#d7dde6", teal: "#14b8a6",
+};
+export const PETS: Record<string, string> = { penguin: "🐧", fox: "🦊", reindeer: "🦌", owl: "🦉", cat: "🐱", none: "✨" };
+
+export const BLOCKED: Record<string, [number, number][]> = {
+  village: [[2,2],[11,2],[2,11],[11,11],[7,1]],
+  forest: [[1,1],[12,1],[1,12],[12,12],[7,6]],
+  mines: [[1,1],[12,12],[7,1]],
+  workshop: [[7,1],[2,2],[11,11]],
+  ice: [[7,1]],
+  arena: [[1,1],[12,1],[1,12],[12,12],[7,1]],
+};
+export function isBlocked(world: string, x: number, y: number): boolean {
+  return (BLOCKED[world] ?? []).some(([bx, by]) => bx === Math.round(x) && by === Math.round(y));
+}
+export function zoneAt(zones: ZoneDef[], world: string, x: number, y: number): ZoneDef | null {
+  const rx = Math.round(x), ry = Math.round(y);
+  return zones.find((z) => z.world === world && rx >= z.x1 && rx <= z.x2 && ry >= z.y1 && ry <= z.y2) ?? null;
+}
+
+// ---- Phase 6 ----
+export interface SeasonEventDef { id: string; name: string; icon: string; desc: string; how: string }
+export interface TwelveDayMission { day: number; name: string; icon: string; counter: string; target: number; gold: number; item?: string; desc: string }
+export interface GiftSpotHint { id: string; world: string; zone: string; hint: string; gold: number; item?: string }
+export interface ExpeditionCheckpoint { id: string; world: string; zoneId: string; name: string; icon: string; gold: number; desc: string }
+export interface TierDef { tier: number; counter: string; target: number; gold: number; item?: string; label: string }
+export interface CosmeticDef {
+  id: string; name: string; icon: string; category: string; price: number;
+  desc: string; outfitColor?: string; petKind?: string; contains?: string[]; earnable?: string;
+  custom?: boolean; available?: boolean;
+}
+export interface CustomEventDef {
+  id: string; name: string; icon: string; desc: string; rules: string;
+  counter: string; target: number; gold: number; itemId: string | null;
+  startsAt: string; endsAt: string; live: boolean;
+}
+export interface Phase7State {
+  maintenance: boolean; maintenanceMessage: string;
+  myRole?: string | null; customEvents: CustomEventDef[];
+}
+export interface BadgeDef { id: string; name: string; icon: string; desc: string }
+export interface CommunityGoalState {
+  id: number; kind: string; cycle: number; name: string; goal: number; progress: number;
+  status: string; contributors: { accountId: number; name: string; amount: number; mine: boolean }[];
+  myContribution: number;
+}
+export interface Phase6State {
+  config: { feePct: number; rewardPct: number; npcPct: number };
+  shopPrices: { item: string; base: number; price: number; demand: number; supply: number }[];
+  sellPrices: Record<string, number>;
+  marketSupply: { item: string; supply: number; listings: number; avgPrice: number; npcSell: number; demand7d: number }[];
+  economy: {
+    circulation: number; heroes: number; averageBalance: number; medianBalance: number;
+    earned7d: number; spent7d: number; net7d: number; earned30d: number; spent30d: number; net30d: number;
+    inflation7dPct: number; transactions: number; marketVolume: number; marketFees: number; marketSales: number;
+  };
+  treeGoal: CommunityGoalState | null;
+  factoryGoal: CommunityGoalState | null;
+  myLedger: { id: number; kind: string; amount: number; note: string; balanceAfter: number | null; at: string }[];
+  myClaims: { id: number; key: string; kind: string; detail: string; gold: number; at: string }[];
+  myPurchases: { id: number; cosmeticId: string; priceGold: number; status: string; at: string }[];
+  activeSponsors: { id: number; brand: string }[];
+  revenue: { realMoneyReceived: { currency: string; amount: number }[]; currency: string | null; note: string };
+}
+
+// ---- Phase 8 public beta ----
+export interface SupportTicket {
+  id: number; kind: string; category: string; title: string; detail: string;
+  status: string; staffReply: string; createdAt: string; updatedAt: string;
+}
+export interface Phase8State {
+  version: string;
+  mode: "setup" | "invite" | "open" | "closed";
+  maintenance: boolean; maintenanceMessage: string;
+  announcement: string; onlineNow: number; registeredAccounts: number;
+  serverTime: string;
+  releaseNotes: { version: string; date: string; notes: string[] }[];
+  payments: string;
+  myTickets: SupportTicket[];
+}
