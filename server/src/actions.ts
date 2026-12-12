@@ -79,6 +79,13 @@ import {
   parseOwnerApproval, parsePaymentLedger, purchaseHistory, revenueBreakdown,
   type OwnerApprovalId,
 } from "./launchops";
+import {
+  COSMETIC_LISTING_DAYS, FREE_PROFILE_FRAMES, MAX_COSMETIC_LISTINGS,
+  PROFILE_FRAMES, PROFILE_VISIBILITIES, canViewProfile, cosmeticPriceBounds,
+  cosmeticTradeProblem, feeSplit, financialSummary, guildAchievements,
+  parseEcosystemState, privacyFor, pruneEcosystemState, registrationTrend,
+  validateVideoUrl, validateWebsite, type EcosystemState,
+} from "./ecosystem";
 
 const result = z.object({
   ok: z.boolean(),
@@ -87,6 +94,7 @@ const result = z.object({
   sessionToken: z.string().nullable().optional(),
   recoveryCode: z.string().nullable().optional(),
   mp: z.any().nullable().optional(),
+  exportData: z.any().nullable().optional(),
 });
 const auth = {
   sessionToken: z.string().max(200).optional(),
@@ -94,7 +102,7 @@ const auth = {
 };
 type Db = ReturnType<Ctx["db"]>;
 type Account = typeof schema.accounts.$inferSelect;
-type Outcome = { ok: boolean; message: string; sessionToken?: string | null; recoveryCode?: string | null; noState?: boolean; mp?: unknown; accountDeleted?: boolean; adminDenied?: boolean };
+type Outcome = { ok: boolean; message: string; sessionToken?: string | null; recoveryCode?: string | null; noState?: boolean; mp?: unknown; accountDeleted?: boolean; adminDenied?: boolean; exportData?: unknown };
 
 // ---- serialization: one mutation at a time prevents read-modify-write races
 // (simultaneous gather/claim/buy calls cannot duplicate rewards or items).
@@ -442,8 +450,18 @@ async function worldConfig(db: Db): Promise<WorldConfig> {
 // required), "open" (public beta), "closed" (no new accounts). The Super
 // Admin switches modes in the command center; public registration never
 // opens by itself.
-export const BETA_VERSION = "Beta 0.15.0 · Public launch & revenue operations";
+export const BETA_VERSION = "Beta 0.16.0 · Ecosystem 2.0";
 export const RELEASE_NOTES = [
+  { version: "Ecosystem 2.0 · Beta 0.16.0", date: "2026-12-12", notes: [
+    "Player Web Portal (Kingdom Menu → Ecosystem, key O; public section on the landing page): character showcases with achievement collections and player statistics, guild directory with headquarters and rankings, leaderboards, public event calendar, and account security settings — all on your existing account, no duplicate login.",
+    "Privacy controls: choose public / members-only / private profile visibility and toggle stats, achievements, guild and social links. Logged-out visitors only ever see profiles you marked public. Export your data as JSON from Ecosystem → Privacy; account deletion stays in Settings.",
+    "Guild ecosystem: headquarters showcase, recruitment pages, guild achievements, weekly competitions, guild event scheduling with RSVPs, rankings, and leader/officer management tools (announcement, rules, events).",
+    "Creator ecosystem: approved creator profiles and referral codes, gameplay video showcases and creator campaigns (staff-reviewed before they appear), referral analytics, and transparent SNOW GOLD reward records. Sponsorship applications are open in Ecosystem → Sponsors.",
+    "Player marketplace: cosmetic trading for SNOW GOLD only, escrowed server-side with verified purchase provenance — earned, membership, season and supporter cosmetics can never be traded. Transaction history, listing reports, staff moderation and the disclosed marketplace fee are in Ecosystem → Market. No real-money cash-out or asset transfers, ever.",
+    "Kingdom Plus membership (monthly/annual) stays cosmetic/social and not on sale while payments are disabled; profile customization, cancellation and refund support are in Ecosystem → Plus. Sponsor dashboards show approved sponsors their own campaign reporting.",
+    "Owner Business Center (Admin → Ecosystem): active players, registration trends, retention, creator performance, guild and marketplace activity, membership subscriptions, sponsor revenue, verified financial reports, expenses and net profit — verified records only, SNOW GOLD always separate, real-money revenue $0.",
+    "Registration stays invite-only; payments stay disabled; existing accounts, heroes and SNOW GOLD are untouched. No gambling, no pay-to-win, no paid infrastructure added.",
+  ] },
   { version: "Public launch & revenue operations · Beta 0.15.0", date: "2026-12-12", notes: [
     "Store collections: Eternal Winter, Aurora Nights, Companion, Festive Classics and Founder & Member collections, plus a Gilded Celebration outfit, Aurora Owl companion, Crystal Sleigh appearance and two new SNOW GOLD bundles. Cosmetic only — no pay-to-win, no loot boxes.",
     "Kingdom Plus now lists cosmetic collection bundles with clear benefits, your real-money purchase history (empty — nothing is on sale), and how refunds will work once payments exist.",
@@ -1699,6 +1717,416 @@ async function expansionPublicState(
   };
 }
 
+// ---- Ecosystem 2.0 helpers (Beta 0.16.0, no migration: settings JSON) ----
+// One bounded settings key; every mutation runs inside exclusive() via
+// guard(), so load-modify-save cannot race. Unified auth: existing
+// accounts/sessions/roles only — sponsor dashboards are an account link.
+const ECOSYSTEM_SETTING_KEY = "ecosystem_state_v1";
+async function loadEcosystem(db: Db): Promise<EcosystemState> {
+  return pruneEcosystemState(
+    parseEcosystemState(await getSetting(db, ECOSYSTEM_SETTING_KEY)), Date.now());
+}
+async function saveEcosystem(db: Db, state: EcosystemState) {
+  await setSetting(db, ECOSYSTEM_SETTING_KEY,
+    JSON.stringify(pruneEcosystemState(state, Date.now())));
+}
+function newEcosystemId(prefix: string): string {
+  return `${prefix}_${randomHex(6)}`;
+}
+/** Verified provenance for cosmetic trading: completed store purchase of
+ *  the cosmetic or a bundle containing it, or a prior verified trade. */
+async function cosmeticProvenance(
+  db: Db, eco: EcosystemState, accountId: number, cosmeticId: string,
+): Promise<boolean> {
+  const purchases = await db.select().from(schema.purchases)
+    .where(eq(schema.purchases.accountId, accountId));
+  for (const pp of purchases) {
+    if (pp.status !== "completed") continue;
+    if (pp.cosmeticId === cosmeticId) return true;
+    const bundle = COSMETICS.find((c) => c.id === pp.cosmeticId);
+    if (bundle?.contains?.includes(cosmeticId)) return true;
+  }
+  return eco.cosmeticListings.some((l) => l.status === "sold"
+    && l.buyerId === accountId && l.cosmeticId === cosmeticId);
+}
+/** Return expired cosmetic escrow to sellers. Called on marketplace
+ *  actions (never on read), inside exclusive(). */
+async function sweepCosmeticListings(db: Db, eco: EcosystemState): Promise<boolean> {
+  let dirty = false;
+  for (const listing of eco.cosmeticListings) {
+    if (listing.status !== "active" || listing.expiresAt > Date.now()) continue;
+    const seller = await loadChar(db, listing.sellerId);
+    if (seller && !seller.st.cosmetics.includes(listing.cosmeticId)) {
+      seller.st.cosmetics.push(listing.cosmeticId);
+      await saveChar(db, seller);
+    }
+    listing.status = "expired";
+    dirty = true;
+    await audit(db, listing.sellerId, "cosmetic_listing_expired",
+      `${listing.cosmeticId} returned after ${COSMETIC_LISTING_DAYS} days unsold`);
+  }
+  return dirty;
+}
+
+async function ecosystemPayload(db: Db, account: Account | null) {
+  const now = Date.now();
+  const eco = await loadEcosystem(db);
+  const growth = await loadGrowth(db);
+  const heroes = await allHeroes(db);
+  const heroOf = (id: number) => heroes.find((h) => h.accountId === id) ?? null;
+  const guildRows = await db.select().from(schema.guilds);
+  const guildMemberRows = await db.select().from(schema.guildMembers);
+  const online = account ? await onlineMap(db) : new Map();
+  const shared = await loadExpansionShared(db);
+  const cosmeticsAll = await mergedCosmetics(db);
+  const cosmeticName = (id: string | null) => id
+    ? cosmeticsAll.find((c) => c.id === id) ?? null : null;
+  const badgeName = (id: string | null) => id
+    ? EVENT_BADGES.find((b) => b.id === id) ?? null : null;
+  const guildOfHero = (accountId: number) => {
+    const m = guildMemberRows.find((g) => g.accountId === accountId);
+    return m ? guildRows.find((g) => g.id === m.guildId) ?? null : null;
+  };
+  // ---- Player Web Portal: privacy-filtered character showcases ----
+  const profiles = heroes
+    .filter((h) => canViewProfile(privacyFor(eco, h.accountId), account?.id ?? null, h.accountId))
+    .map((h) => {
+      const privacy = privacyFor(eco, h.accountId);
+      const profile = growth.profiles[String(h.accountId)];
+      const guild = guildOfHero(h.accountId);
+      const showcaseBadge = badgeName(privacy.showcaseBadge);
+      const showcaseCosmetic = cosmeticName(privacy.showcaseCosmetic);
+      return {
+        accountId: h.accountId, heroName: h.st.name,
+        outfit: h.st.outfit, hair: h.st.hair, pet: h.st.pet,
+        totalLevel: totalLevel(h.st),
+        classId: h.st.expansion.classId,
+        className: CLASSES.find((c) => c.id === h.st.expansion.classId)?.name ?? null,
+        title: TITLES.find((t) => t.id === h.st.expansion.titleId)?.name ?? null,
+        guild: privacy.showGuild && guild ? guild.name : null,
+        bio: profile?.bio ?? "",
+        links: privacy.showLinks ? profile?.links ?? {} : {},
+        creator: growth.creators[String(h.accountId)]?.status === "approved",
+        member: isMember(h.st.commercial.membership, now),
+        online: account ? online.has(h.accountId) : false,
+        isYou: account?.id === h.accountId,
+        visibility: privacy.visibility, frame: privacy.frame,
+        showcaseBadge: showcaseBadge
+          ? { id: showcaseBadge.id, name: showcaseBadge.name, icon: showcaseBadge.icon } : null,
+        showcaseCosmetic: showcaseCosmetic
+          ? { id: showcaseCosmetic.id, name: showcaseCosmetic.name, icon: showcaseCosmetic.icon } : null,
+        achievements: privacy.showAchievements ? {
+          badges: h.st.badges.map((id) => badgeName(id))
+            .filter((b): b is NonNullable<typeof b> => !!b)
+            .map((b) => ({ id: b.id, name: b.name, icon: b.icon })),
+          claimed: ACHIEVEMENTS.filter((a) => h.st.claimedAchievements.includes(a.id))
+            .map((a) => ({ id: a.id, name: a.name, icon: a.icon })),
+          cosmeticsOwned: h.st.cosmetics.length,
+        } : null,
+        stats: privacy.showStats ? {
+          quests: h.st.doneQuests.length,
+          bossWins: h.st.counters.boss_win ?? 0,
+          coopBossHits: h.st.counters.coop_boss_hit ?? 0,
+          dungeonClears: h.st.counters.dungeon_clear_total ?? h.st.counters.dungeon_clear ?? 0,
+          arenaRating: h.st.arenaRating,
+          arenaWins: h.st.counters.arena_win ?? 0,
+          zonesDiscovered: h.st.discoveredZones.length,
+          companionLevel: companionLevel(h.st.expansion.companion.xp),
+          masteryTier: masteryTier(totalLevel(h.st), h.st.counters),
+          skills: Object.fromEntries(Object.entries(h.st.skills)
+            .map(([k, xp]) => [k, levelForXp(xp)])),
+        } : null,
+      };
+    })
+    .sort((a, b) => Number(b.online) - Number(a.online) || b.totalLevel - a.totalLevel)
+    .slice(0, 50);
+  // ---- Guild directory / headquarters / rankings ----
+  const myGuildRow = account
+    ? guildMemberRows.find((g) => g.accountId === account.id) ?? null : null;
+  const guildDirectory = guildRows.map((g) => {
+    const members = guildMemberRows.filter((m) => m.guildId === g.id);
+    const memberHeroes = members.map((m) => heroOf(m.accountId))
+      .filter((h): h is NonNullable<typeof h> => !!h);
+    const totals = {
+      quests: memberHeroes.reduce((s, h) => s + h.st.doneQuests.length, 0),
+      bossWins: memberHeroes.reduce((s, h) => s + (h.st.counters.boss_win ?? 0), 0),
+      gathered: memberHeroes.reduce((s, h) => s + (h.st.counters.gather_total ?? 0), 0),
+      totalXp: memberHeroes.reduce((s, h) => s + Object.values(h.st.skills)
+        .reduce((a, v) => a + v, 0), 0),
+      members: members.length,
+    };
+    const hq = shared.guildHq[String(g.id)];
+    const meta = eco.guildMeta[String(g.id)];
+    const leader = heroOf(g.leaderId);
+    return {
+      id: g.id, name: g.name, description: g.description,
+      leaderName: leader?.st.name ?? null,
+      members: members.length, totalXp: totals.totalXp,
+      quests: totals.quests, bossWins: totals.bossWins,
+      level: guildLevelFromTotals(totals),
+      hqLevel: hq?.level ?? 0, hqContributedGold: hq?.contributedGold ?? 0,
+      hqTierName: GUILD_HQ_TIERS.find((t) => t.level === (hq?.level ?? 0))?.name
+        ?? "No headquarters yet",
+      recruiting: growth.guildRecruitment[String(g.id)]?.recruiting ?? false,
+      pitch: growth.guildRecruitment[String(g.id)]?.pitch ?? "",
+      announcement: meta?.announcement ?? "", rules: meta?.rules ?? "",
+      achievements: guildAchievements(totals),
+      upcomingEvents: eco.guildEvents.filter((e) => e.guildId === g.id
+        && e.status === "scheduled" && e.endsAt >= now).length,
+      mine: myGuildRow?.guildId === g.id,
+      requested: account ? growth.guildJoinRequests.some((r) => r.guildId === g.id
+        && r.accountId === account.id && r.status === "pending") : false,
+    };
+  }).sort((a, b) => b.totalXp - a.totalXp).slice(0, 30)
+    .map((g, i) => ({ ...g, rank: i + 1 }));
+  // ---- Creator directory (approved only) + showcases/campaigns ----
+  const approvedVideos = eco.creatorVideos.filter((v) => v.status === "approved");
+  const liveCampaigns = eco.creatorCampaigns.filter((c) => c.status === "approved"
+    && c.endsAt >= now);
+  const creators = Object.entries(growth.creators)
+    .filter(([, c]) => c.status === "approved")
+    .map(([id, c]) => {
+      const accountId = Number(id);
+      const hero = heroOf(accountId);
+      return {
+        accountId, heroName: hero?.st.name ?? null,
+        platform: c.platform, channelUrl: c.channelUrl,
+        referralCode: growth.codes[id] ? formatReferralCode(growth.codes[id] as string) : null,
+        videos: approvedVideos.filter((v) => v.accountId === accountId)
+          .sort((a, b) => b.at - a.at).slice(0, 6)
+          .map((v) => ({ id: v.id, title: v.title, url: v.url, platform: v.platform,
+            at: new Date(v.at).toISOString() })),
+        campaigns: liveCampaigns.filter((x) => x.accountId === accountId)
+          .map((x) => ({ id: x.id, title: x.title, desc: x.desc,
+            startsAt: new Date(x.startsAt).toISOString(),
+            endsAt: new Date(x.endsAt).toISOString(),
+            live: x.startsAt <= now })),
+      };
+    })
+    .filter((c) => c.heroName !== null)
+    .slice(0, 30);
+  // ---- Sponsors (displayable only) + marketplace browse ----
+  const sponsorRows = await db.select().from(schema.sponsorships);
+  const displayableSponsors = sponsorRows
+    .filter((sp) => sponsorDisplayable(sp, now))
+    .map((sp) => {
+      const meta = parseSponsorMeta(sp.notes);
+      return { id: sp.id, brand: sp.brand, campaignType: meta.campaignType,
+        placement: meta.placement,
+        startsAt: sp.startsAt?.toISOString() ?? null,
+        endsAt: sp.endsAt?.toISOString() ?? null };
+    });
+  const cfg = await economyConfig(db);
+  const itemListings = await db.select().from(schema.listings)
+    .orderBy(desc(schema.listings.id)).limit(50);
+  const cosmeticListings = eco.cosmeticListings
+    .filter((l) => l.status === "active" && l.expiresAt > now)
+    .sort((a, b) => b.at - a.at).slice(0, 50)
+    .map((l) => {
+      const def = cosmeticName(l.cosmeticId);
+      const split = feeSplit(l.price, cfg.feePct);
+      return {
+        id: l.id, cosmeticId: l.cosmeticId,
+        name: def?.name ?? l.cosmeticId, icon: def?.icon ?? "🎀",
+        category: def?.category ?? "", storePrice: def?.price ?? null,
+        price: l.price, sellerName: l.sellerName,
+        mine: account?.id === l.sellerId,
+        fee: split.fee, sellerReceives: split.sellerReceives,
+        expiresAt: new Date(l.expiresAt).toISOString(),
+      };
+    });
+  const leaders = [...heroes]
+    .map((h) => ({
+      accountId: h.accountId, name: h.st.name, totalLevel: totalLevel(h.st),
+      totalXp: Object.values(h.st.skills).reduce((s, v) => s + v, 0),
+      quests: h.st.doneQuests.length, bossWins: h.st.counters.boss_win ?? 0,
+      guild: privacyFor(eco, h.accountId).showGuild
+        ? guildOfHero(h.accountId)?.name ?? null : null,
+      isYou: account?.id === h.accountId,
+    }))
+    .filter((l) => canViewProfile(privacyFor(eco, l.accountId), account?.id ?? null, l.accountId))
+    .sort((a, b) => b.totalXp - a.totalXp).slice(0, 10);
+  const calendar = [
+    ...(await communityCalendar(db)),
+    ...liveCampaigns.map((c) => ({
+      id: `campaign:${c.id}`, kind: "creator_campaign",
+      name: c.title,
+      detail: `${heroOf(c.accountId)?.st.name ?? "Creator"} · ${c.desc}`,
+      startsAt: new Date(c.startsAt).toISOString(),
+      endsAt: new Date(c.endsAt).toISOString(), live: c.startsAt <= now,
+    })),
+    ...displayableSponsors.map((sp) => ({
+      id: `sponsor:${sp.id}`, kind: "sponsored",
+      name: `${sp.brand} (sponsored)`,
+      detail: `Sponsored ${sp.campaignType.replace(/_/g, " ")}${sp.placement ? ` · ${sp.placement}` : ""}. Sponsors never affect gameplay, rewards or rankings.`,
+      startsAt: sp.startsAt, endsAt: sp.endsAt, live: true,
+    })),
+  ];
+  const portal = {
+    profiles, guilds: guildDirectory, creators, leaders, calendar,
+    sponsors: displayableSponsors,
+    market: {
+      feePct: cfg.feePct,
+      feeNote: `Marketplace fee is ${cfg.feePct}% of the sale price, burned (removed from circulation). The seller receives the rest. SNOW GOLD only — no real-money cash-out, ever.`,
+      itemListings: itemListings.map((l) => ({
+        id: l.id, item: l.itemId, name: ITEMS[l.itemId]?.name ?? l.itemId,
+        icon: ITEMS[l.itemId]?.icon ?? "🎁", qty: l.qty, price: l.price,
+        seller: l.sellerName ?? "Unknown hero", mine: account?.id === l.accountId,
+        expiresAt: new Date(l.createdAt.getTime() + 7 * 24 * 3600_000).toISOString(),
+      })),
+      cosmeticListings,
+    },
+  };
+  if (!account) return { portal, me: null };
+  // ---- Signed-in ecosystem state ----
+  const myHero = heroOf(account.id);
+  const myClaims = await db.select().from(schema.rewardClaims)
+    .where(eq(schema.rewardClaims.accountId, account.id))
+    .orderBy(desc(schema.rewardClaims.id));
+  const myReferrals = Object.entries(growth.referrals)
+    .filter(([, r]) => r.referrerId === account.id);
+  const referralFacts = await Promise.all(myReferrals.map(async ([id]) =>
+    referredFacts(db, Number(id))));
+  const marketTxRows = (await db.select().from(schema.marketTransactions)
+    .orderBy(desc(schema.marketTransactions.id)).limit(200))
+    .filter((t) => t.sellerId === account.id || t.buyerId === account.id)
+    .slice(0, 30);
+  const tradeable = myHero ? await Promise.all(myHero.st.cosmetics.map(async (id) => {
+    const def = cosmeticName(id);
+    const provenance = def ? await cosmeticProvenance(db, eco, account.id, id) : false;
+    const problem = cosmeticTradeProblem(
+      def ? { id: def.id, category: def.category, price: def.price,
+        earnable: def.earnable, contains: def.contains } : null, provenance);
+    const bounds = def ? cosmeticPriceBounds(def.price) : { min: 50, max: 1000 };
+    return {
+      cosmeticId: id, name: def?.name ?? id, icon: def?.icon ?? "🎀",
+      category: def?.category ?? "", storePrice: def?.price ?? 0,
+      tradeable: problem === null, problem,
+      minPrice: bounds.min, maxPrice: bounds.max,
+      listed: eco.cosmeticListings.some((l) => l.status === "active"
+        && l.sellerId === account.id && l.cosmeticId === id),
+    };
+  })) : [];
+  const linkedSponsorIds = Object.entries(eco.sponsorLinks)
+    .filter(([, accountId]) => accountId === account.id)
+    .map(([sponsorId]) => Number(sponsorId));
+  const impressionRows = linkedSponsorIds.length
+    ? await db.select().from(schema.sponsorImpressions) : [];
+  const paymentRows = linkedSponsorIds.length
+    ? await db.select().from(schema.sponsorPayments) : [];
+  const sponsorDashboards = linkedSponsorIds.map((sponsorId) => {
+    const sp = sponsorRows.find((x) => x.id === sponsorId);
+    if (!sp) return null;
+    const meta = parseSponsorMeta(sp.notes);
+    const impressions = impressionRows.filter((i) => i.sponsorId === sponsorId);
+    return {
+      sponsorId, brand: sp.brand, status: sp.status,
+      campaignType: meta.campaignType, placement: meta.placement,
+      agreementApproved: meta.agreementApproved,
+      displayable: sponsorDisplayable(sp, now),
+      startsAt: sp.startsAt?.toISOString() ?? null,
+      endsAt: sp.endsAt?.toISOString() ?? null,
+      impressions: impressions.length,
+      impressionDays: new Set(impressions.map((i) => i.day)).size,
+      payments: paymentRows.filter((pp) => pp.sponsorId === sponsorId)
+        .map((pp) => ({ amount: pp.amountMinor / 100, currency: pp.currency,
+          at: pp.createdAt.toISOString() })),
+      note: "Impressions count unique player-days your approved sponsor credit was shown. Payments shown are staff-recorded verified payments only.",
+    };
+  }).filter((d): d is NonNullable<typeof d> => d !== null);
+  const myGuild = myGuildRow ? guildRows.find((g) => g.id === myGuildRow.guildId) : null;
+  return {
+    portal,
+    me: {
+      privacy: privacyFor(eco, account.id),
+      frames: PROFILE_FRAMES, freeFrames: FREE_PROFILE_FRAMES,
+      guild: myGuild && myGuildRow ? {
+        guildId: myGuild.id, name: myGuild.name, myRole: myGuildRow.role,
+        canManage: myGuildRow.role === "leader" || myGuildRow.role === "officer",
+        announcement: eco.guildMeta[String(myGuild.id)]?.announcement ?? "",
+        rules: eco.guildMeta[String(myGuild.id)]?.rules ?? "",
+        events: eco.guildEvents
+          .filter((e) => e.guildId === myGuild.id && e.endsAt >= now - 7 * 24 * 3600_000)
+          .sort((a, b) => a.startsAt - b.startsAt).slice(0, 20)
+          .map((e) => ({
+            id: e.id, title: e.title, desc: e.desc, status: e.status,
+            startsAt: new Date(e.startsAt).toISOString(),
+            endsAt: new Date(e.endsAt).toISOString(),
+            rsvpCount: e.rsvps.length, rsvped: e.rsvps.includes(account.id),
+            mine: e.createdBy === account.id,
+          })),
+      } : null,
+      creator: {
+        status: growth.creators[String(account.id)]?.status ?? null,
+        videos: eco.creatorVideos.filter((v) => v.accountId === account.id)
+          .sort((a, b) => b.at - a.at).slice(0, 20)
+          .map((v) => ({ id: v.id, title: v.title, url: v.url, platform: v.platform,
+            status: v.status, reviewNote: v.reviewNote,
+            at: new Date(v.at).toISOString() })),
+        campaigns: eco.creatorCampaigns.filter((c) => c.accountId === account.id)
+          .sort((a, b) => b.at - a.at).slice(0, 20)
+          .map((c) => ({ id: c.id, title: c.title, desc: c.desc, status: c.status,
+            startsAt: new Date(c.startsAt).toISOString(),
+            endsAt: new Date(c.endsAt).toISOString() })),
+        analytics: {
+          referredHeroes: myReferrals.length,
+          referredLevel20: referralFacts.filter((f) => f.totalLevel >= 20).length,
+          referredLevel35: referralFacts.filter((f) => f.totalLevel >= 35).length,
+          referralGoldEarned: myClaims.filter((c) => c.kind === "referral")
+            .reduce((s, c) => s + c.gold, 0),
+          creatorBonusPaid: myClaims.filter((c) => c.kind === "creator_bonus")
+            .reduce((s, c) => s + c.gold, 0),
+          videosApproved: eco.creatorVideos.filter((v) =>
+            v.accountId === account.id && v.status === "approved").length,
+          campaignsApproved: eco.creatorCampaigns.filter((c) =>
+            c.accountId === account.id && c.status === "approved").length,
+        },
+        rewards: myClaims
+          .filter((c) => c.kind === "referral" || c.kind === "creator_bonus")
+          .slice(0, 30)
+          .map((c) => ({ id: c.id, kind: c.kind, detail: c.detail, gold: c.gold,
+            at: c.createdAt.toISOString() })),
+      },
+      sponsor: {
+        applications: eco.sponsorApplications
+          .filter((a) => a.accountId === account.id)
+          .sort((a, b) => b.at - a.at).slice(0, 10)
+          .map((a) => ({ id: a.id, brand: a.brand, campaignType: a.campaignType,
+            placement: a.placement, status: a.status,
+            at: new Date(a.at).toISOString() })),
+        dashboards: sponsorDashboards,
+      },
+      market: {
+        feePct: cfg.feePct,
+        tradeable,
+        myCosmeticListings: eco.cosmeticListings
+          .filter((l) => l.sellerId === account.id)
+          .sort((a, b) => b.at - a.at).slice(0, 20)
+          .map((l) => ({ id: l.id, cosmeticId: l.cosmeticId,
+            name: cosmeticName(l.cosmeticId)?.name ?? l.cosmeticId,
+            icon: cosmeticName(l.cosmeticId)?.icon ?? "🎀",
+            price: l.price, status: l.status,
+            buyerName: l.buyerName, fee: l.fee,
+            at: new Date(l.at).toISOString(),
+            expiresAt: new Date(l.expiresAt).toISOString() })),
+        transactions: marketTxRows.map((t) => ({
+          id: t.id,
+          item: ITEMS[t.itemId]?.name ?? cosmeticName(t.itemId)?.name ?? t.itemId,
+          icon: ITEMS[t.itemId]?.icon ?? cosmeticName(t.itemId)?.icon ?? "🎁",
+          qty: t.qty, price: t.price, fee: t.fee, status: t.status,
+          direction: t.sellerId === account.id ? "sold" : "bought",
+          counterparty: heroOf(t.sellerId === account.id ? t.buyerId : t.sellerId)?.st.name ?? null,
+          at: t.createdAt.toISOString(),
+        })),
+        myReports: eco.marketReports.filter((r) => r.reporterId === account.id)
+          .sort((a, b) => b.at - a.at).slice(0, 10)
+          .map((r) => ({ id: r.id, kind: r.kind, listingId: r.listingId,
+            reason: r.reason, status: r.status, at: new Date(r.at).toISOString() })),
+      },
+    },
+  };
+}
+
 async function fullState(ctx: Ctx, account: Account | null) {
   const db = ctx.db<typeof schema>();
   const questsAll = await mergedQuests(db);
@@ -1763,6 +2191,7 @@ async function fullState(ctx: Ctx, account: Account | null) {
       },
       phase7: { maintenance: wcfg.maintenance, maintenanceMessage: wcfg.maintenanceMessage, customEvents: [] },
       phase8: { ...(await betaStatus(db)), myTickets: [], myFeedback: [] },
+      ecosystem: await ecosystemPayload(db, null),
       legacyAvailable: legacy.length > 0 && acctCount === 0,
       accountCount: acctCount,
     };
@@ -2255,6 +2684,7 @@ async function fullState(ctx: Ctx, account: Account | null) {
     expansion: char ? await expansionPublicState(db, account, char.st, parsed) : null,
     growth,
     launch: publicLaunch(await loadLaunch(db), claimedKeys),
+    ecosystem: await ecosystemPayload(db, account),
     legacyAvailable: false,
     accountCount: (await db.select().from(schema.accounts)).length,
   };
@@ -2269,6 +2699,7 @@ async function respond(ctx: Ctx, account: Account | null, out: Outcome) {
     recoveryCode: out.recoveryCode ?? null,
     mp: out.mp ?? null,
     adminDenied: out.adminDenied ?? false,
+    exportData: out.exportData ?? null,
   };
 }
 
@@ -2954,6 +3385,149 @@ async function adminOverview(
           funnelNote: "Real counted records only. Invite-only registration caps conversion by design; paying customers stay 0 while payments are disabled.",
         };
       })(),
+    };
+  }
+  // ---- Ecosystem 2.0 Owner Business Center + moderation queues ----
+  // Verified records only; sections are permission-filtered server-side.
+  {
+    const eco = await loadEcosystem(db);
+    const growth = await loadGrowth(db);
+    const expenses = await loadExpenses(db);
+    const guildRowsEco = await db.select().from(schema.guilds);
+    const guildMemberRowsEco = await db.select().from(schema.guildMembers);
+    const listingRowsEco = await db.select().from(schema.listings);
+    const activityDays = new Map<number, Set<string>>();
+    const markDay = (id: number | null, at: number) => {
+      if (id === null) return;
+      const set = activityDays.get(id) ?? new Set<string>();
+      set.add(new Date(at).toISOString().slice(0, 10));
+      activityDays.set(id, set);
+    };
+    for (const l of ledgerRows) markDay(l.accountId, l.createdAt.getTime());
+    for (const c of chatRows) markDay(c.accountId, c.createdAt.getTime());
+    for (const c of claimRows) markDay(c.accountId, c.createdAt.getTime());
+    for (const a of accountRows) if (a.lastLoginAt) markDay(a.id, a.lastLoginAt.getTime());
+    const retentionFor = (dayN: number) => dayRetention(
+      accountRows.map((a) => ({ id: a.id, createdAt: a.createdAt.getTime() })),
+      activityDays, dayN, now);
+    const creatorPerf = Object.entries(growth.creators).map(([id, c]) => {
+      const accountId = Number(id);
+      const referrals = Object.entries(growth.referrals)
+        .filter(([, r]) => r.referrerId === accountId);
+      return {
+        accountId, account: nameOf(accountId),
+        hero: heroOf(accountId)?.st.name ?? null, status: c.status,
+        platform: c.platform, referredHeroes: referrals.length,
+        referralGold: claimRows.filter((x) => x.accountId === accountId && x.kind === "referral")
+          .reduce((s, x) => s + x.gold, 0),
+        creatorBonusPaid: claimRows.filter((x) => x.accountId === accountId && x.kind === "creator_bonus")
+          .reduce((s, x) => s + x.gold, 0),
+        videosApproved: eco.creatorVideos.filter((v) => v.accountId === accountId && v.status === "approved").length,
+        videosPending: eco.creatorVideos.filter((v) => v.accountId === accountId && v.status === "pending").length,
+        campaignsApproved: eco.creatorCampaigns.filter((x) => x.accountId === accountId && x.status === "approved").length,
+      };
+    }).sort((a, b) => b.referredHeroes - a.referredHeroes);
+    const flows = [
+      ...validPayments.map((pp) => ({ currency: pp.currency, grossMinor: pp.amountMinor,
+        refundsMinor: 0, feesMinor: 0, expensesMinor: 0 })),
+      ...expenses.map((e) => ({ currency: e.currency, grossMinor: 0,
+        refundsMinor: 0, feesMinor: 0, expensesMinor: e.amountMinor })),
+    ];
+    const memberHeroesEco = parsed.filter((pp) => isMember(pp.st.commercial.membership, now));
+    data.ecosystem = {
+      business: (can(role, "economy_view") || can(role, "growth_view")) ? {
+        activePlayers: { online: online.size, dau: dau.size, wau: wau.size, mau: mau.size,
+          accounts: accountRows.length, heroes: charRows.length },
+        registrationTrend14d: registrationTrend(
+          accountRows.map((a) => a.createdAt.getTime()), 14, now),
+        retention: { day1: retentionFor(1), day7: retentionFor(7), day30: retentionFor(30),
+          note: "Cohort = accounts old enough for that day to have passed; retained = ledger/chat/claim/login activity on that exact UTC day. Null % = no cohort yet, never estimated." },
+        creatorPerformance: creatorPerf.slice(0, 20),
+        guildActivity: {
+          guilds: guildRowsEco.length,
+          guildMembers: guildMemberRowsEco.length,
+          recruiting: Object.values(growth.guildRecruitment).filter((r) => r.recruiting).length,
+          upcomingEvents: eco.guildEvents.filter((e) => e.status === "scheduled" && e.endsAt >= now).length,
+          eventRsvps: eco.guildEvents.filter((e) => e.status === "scheduled")
+            .reduce((s, e) => s + e.rsvps.length, 0),
+          topGuilds: guildRowsEco.map((g) => ({
+            name: g.name,
+            members: guildMemberRowsEco.filter((m) => m.guildId === g.id).length,
+          })).sort((a, b) => b.members - a.members).slice(0, 10),
+        },
+        marketplace: {
+          itemListings: listingRowsEco.length,
+          cosmeticListings: eco.cosmeticListings.filter((l) => l.status === "active").length,
+          cosmeticSales: eco.cosmeticListings.filter((l) => l.status === "sold").length,
+          sales: completedMarket.length,
+          volumeGold: completedMarket.reduce((s, t) => s + t.price, 0),
+          feesBurnedGold: completedMarket.reduce((s, t) => s + t.fee, 0),
+          openReports: eco.marketReports.filter((r) => r.status === "open").length,
+          feePct: cfg.feePct,
+          note: "SNOW GOLD only. Fees are burned; there is no real-money cash-out.",
+        },
+        membership: {
+          activeMembers: memberHeroesEco.length,
+          byPlan: Object.fromEntries(MEMBERSHIP_PLANS.map((plan) => [
+            plan.id, memberHeroesEco.filter((pp) =>
+              pp.st.commercial.membership?.planId === plan.id).length])),
+          subscriptionsSold: 0,
+          note: "Not on sale while payments are disabled; active members are staff test grants, never revenue.",
+        },
+        sponsorRevenue: {
+          sponsors: sponsorRows.length,
+          displayable: sponsorRows.filter((sp) => sponsorDisplayable(sp, now)).length,
+          impressions: impressionRows.length,
+          applicationsPending: eco.sponsorApplications.filter((a) => a.status === "pending").length,
+          verifiedIncome: Object.entries(revenueByCurrency)
+            .map(([currency, minor]) => ({ currency, amount: minor / 100 })),
+        },
+        finances: financialSummary(flows).map((f) => ({
+          currency: f.currency, gross: f.grossMinor / 100,
+          refunds: f.refundsMinor / 100, fees: f.feesMinor / 100,
+          expenses: f.expensesMinor / 100, net: f.netMinor / 100,
+        })),
+        financesNote: validPayments.length === 0 && expenses.length === 0
+          ? "Verified gross $0, refunds $0, fees $0, expenses $0 recorded, net $0. Payments are disabled and no verified sponsorship payments or expenses are recorded — record real bills in Admin → Business."
+          : "Gross = verified sponsorship payments only (player payments disabled, so cosmetic/membership/season revenue is $0). Net = gross − refunds − fees − recorded expenses, per currency. SNOW GOLD is never included.",
+        expenses: expenses.map((e) => ({ ...e, amount: e.amountMinor / 100 })),
+      } : null,
+      moderation: {
+        videos: can(role, "creator_manage") ? eco.creatorVideos
+          .filter((v) => v.status === "pending")
+          .map((v) => ({ id: v.id, account: nameOf(v.accountId),
+            hero: heroOf(v.accountId)?.st.name ?? null, title: v.title,
+            url: v.url, platform: v.platform, at: new Date(v.at).toISOString() })) : [],
+        campaigns: can(role, "creator_manage") ? eco.creatorCampaigns
+          .filter((c) => c.status === "pending")
+          .map((c) => ({ id: c.id, account: nameOf(c.accountId),
+            hero: heroOf(c.accountId)?.st.name ?? null, title: c.title, desc: c.desc,
+            startsAt: new Date(c.startsAt).toISOString(),
+            endsAt: new Date(c.endsAt).toISOString() })) : [],
+        sponsorApplications: can(role, "sponsors_manage") ? eco.sponsorApplications
+          .filter((a) => a.status === "pending")
+          .map((a) => ({ id: a.id, account: nameOf(a.accountId), brand: a.brand,
+            contact: a.contact, website: a.website, campaignType: a.campaignType,
+            placement: a.placement, budgetNote: a.budgetNote, message: a.message,
+            at: new Date(a.at).toISOString() })) : [],
+        marketReports: can(role, "reports_manage") ? eco.marketReports
+          .filter((r) => r.status === "open")
+          .map((r) => ({ id: r.id, reporter: nameOf(r.reporterId), kind: r.kind,
+            listingId: r.listingId, reason: r.reason, detail: r.detail,
+            at: new Date(r.at).toISOString() })) : [],
+        cosmeticListings: can(role, "reports_manage") ? eco.cosmeticListings
+          .filter((l) => l.status === "active")
+          .map((l) => ({ id: l.id, seller: l.sellerName, cosmeticId: l.cosmeticId,
+            price: l.price, expiresAt: new Date(l.expiresAt).toISOString(),
+            reports: eco.marketReports.filter((r) => r.kind === "cosmetic"
+              && r.listingId === l.id && r.status === "open").length })) : [],
+        sponsorLinks: can(role, "sponsors_manage")
+          ? Object.entries(eco.sponsorLinks).map(([sponsorId, accountId]) => ({
+            sponsorId: Number(sponsorId),
+            brand: sponsorRows.find((sp) => sp.id === Number(sponsorId))?.brand ?? `#${sponsorId}`,
+            accountId, account: nameOf(accountId),
+          })) : [],
+      },
     };
   }
   if (can(role, "players_view")) {
@@ -4392,6 +4966,29 @@ export const Actions = {
             }
           }
         }
+        // Ecosystem 2.0 privacy cleanup: privacy/showcase, creator media,
+        // sponsor applications/links, market reports and escrow listings
+        // die with the account (the hero is gone, so escrow cannot return).
+        // Sold listing history is kept for counterparty provenance.
+        const ecoCleanup = await loadEcosystem(db);
+        delete ecoCleanup.privacy[String(account.id)];
+        ecoCleanup.creatorVideos = ecoCleanup.creatorVideos
+          .filter((v) => v.accountId !== account.id);
+        ecoCleanup.creatorCampaigns = ecoCleanup.creatorCampaigns
+          .filter((c) => c.accountId !== account.id);
+        ecoCleanup.sponsorApplications = ecoCleanup.sponsorApplications
+          .filter((a) => a.accountId !== account.id);
+        for (const [sponsorId, linkedId] of Object.entries(ecoCleanup.sponsorLinks)) {
+          if (linkedId === account.id) delete ecoCleanup.sponsorLinks[sponsorId];
+        }
+        ecoCleanup.cosmeticListings = ecoCleanup.cosmeticListings
+          .filter((l) => !(l.sellerId === account.id && l.status === "active"));
+        ecoCleanup.marketReports = ecoCleanup.marketReports
+          .filter((r) => r.reporterId !== account.id);
+        for (const ev of ecoCleanup.guildEvents) {
+          ev.rsvps = ev.rsvps.filter((id) => id !== account.id);
+        }
+        await saveEcosystem(db, ecoCleanup);
         // Growth Engine privacy cleanup: profile, creator record, referral
         // code/source and pending guild requests die with the account.
         // Referral records where this account was the referrer are kept
@@ -8210,6 +8807,441 @@ export const Actions = {
     },
   }),
 
+  ecosystem: defineAction({
+    description: "Ecosystem 2.0 player actions on your existing account (no duplicate login): profile privacy/showcase controls and data export, guild announcement/rules and event scheduling with RSVPs (leader/officer managed), creator gameplay video showcases and campaigns (approved creators, staff-reviewed before they appear), sponsorship applications, SNOW GOLD cosmetic marketplace trading with server-side escrow and verified purchase provenance (earned/membership/season cosmetics can never trade; no real-money cash-out ever), and marketplace listing reports for staff moderation.",
+    request: z.object({
+      ...auth,
+      action: z.enum(["set_privacy", "export_data",
+        "guild_meta_set", "guild_event_create", "guild_event_cancel", "guild_event_rsvp",
+        "creator_video_submit", "creator_video_delete",
+        "creator_campaign_propose", "creator_campaign_cancel",
+        "sponsor_apply",
+        "cosmetic_list", "cosmetic_cancel", "cosmetic_buy",
+        "market_report"]),
+      visibility: z.enum(["public", "members", "private"]).optional(),
+      showStats: z.boolean().optional(),
+      showAchievements: z.boolean().optional(),
+      showGuild: z.boolean().optional(),
+      showLinks: z.boolean().optional(),
+      showcaseBadge: z.string().trim().max(60).optional(),
+      showcaseCosmetic: z.string().trim().max(60).optional(),
+      frame: z.enum(["evergreen", "frost", "aurora", "crimson", "gold"]).optional(),
+      announcement: z.string().trim().max(300).optional(),
+      rules: z.string().trim().max(500).optional(),
+      title: z.string().trim().max(100).optional(),
+      description: z.string().trim().max(500).optional(),
+      startsAt: z.string().max(40).optional(),
+      endsAt: z.string().max(40).optional(),
+      eventId: z.string().max(60).optional(),
+      videoUrl: z.string().trim().max(300).optional(),
+      videoId: z.string().max(60).optional(),
+      campaignId: z.string().max(60).optional(),
+      brand: z.string().trim().max(80).optional(),
+      contact: z.string().trim().max(120).optional(),
+      website: z.string().trim().max(200).optional(),
+      campaignType: z.enum(["seasonal_event", "brand_placement", "community_competition", "cosmetic_collection", "general"]).optional(),
+      placement: z.string().trim().max(80).optional(),
+      budgetNote: z.string().trim().max(200).optional(),
+      message: z.string().trim().max(500).optional(),
+      cosmeticId: z.string().trim().max(60).optional(),
+      price: z.number().int().min(1).max(100000).optional(),
+      listingId: z.string().trim().max(60).optional(),
+      reportKind: z.enum(["item", "cosmetic"]).optional(),
+      reason: z.enum(["scam", "price_manipulation", "inappropriate", "duplicate", "other"]).optional(),
+      detail: z.string().trim().max(300).optional(),
+    }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "ecosystem", async (db, account) => {
+        const eco = await loadEcosystem(db);
+        const char = await loadChar(db, account.id);
+        if (args.action === "set_privacy") {
+          if (!char) return { ok: false, message: "Create a character first." };
+          const privacy = privacyFor(eco, account.id);
+          if (args.visibility && PROFILE_VISIBILITIES.includes(args.visibility)) {
+            privacy.visibility = args.visibility;
+          }
+          if (args.showStats !== undefined) privacy.showStats = args.showStats;
+          if (args.showAchievements !== undefined) privacy.showAchievements = args.showAchievements;
+          if (args.showGuild !== undefined) privacy.showGuild = args.showGuild;
+          if (args.showLinks !== undefined) privacy.showLinks = args.showLinks;
+          if (args.showcaseBadge !== undefined) {
+            if (args.showcaseBadge && !char.st.badges.includes(args.showcaseBadge)) {
+              return { ok: false, message: "You can only showcase a badge you have earned." };
+            }
+            privacy.showcaseBadge = args.showcaseBadge || null;
+          }
+          if (args.showcaseCosmetic !== undefined) {
+            if (args.showcaseCosmetic && !char.st.cosmetics.includes(args.showcaseCosmetic)) {
+              return { ok: false, message: "You can only showcase a cosmetic you own." };
+            }
+            privacy.showcaseCosmetic = args.showcaseCosmetic || null;
+          }
+          if (args.frame) {
+            if (!(PROFILE_FRAMES as readonly string[]).includes(args.frame)) {
+              return { ok: false, message: "Unknown profile frame." };
+            }
+            if (!FREE_PROFILE_FRAMES.includes(args.frame)
+              && !isMember(char.st.commercial.membership, Date.now())) {
+              return { ok: false, message: "That profile frame is a Kingdom Plus cosmetic perk. Membership is not on sale yet — free frames stay available to everyone." };
+            }
+            privacy.frame = args.frame;
+          }
+          privacy.updatedAt = Date.now();
+          eco.privacy[String(account.id)] = privacy;
+          await saveEcosystem(db, eco);
+          await audit(db, account.id, "ecosystem_privacy", `visibility=${privacy.visibility}`);
+          return { ok: true, message: privacy.visibility === "public"
+            ? "Profile is public: logged-out visitors can see your showcase on the landing portal."
+            : privacy.visibility === "members"
+              ? "Profile is members-only: only logged-in heroes can see your showcase."
+              : "Profile is private: only you can see your showcase." };
+        }
+        if (args.action === "export_data") {
+          const growth = await loadGrowth(db);
+          const [ledgerRows, claimRows, purchaseRows, ticketRows, marketRows] = await Promise.all([
+            db.select().from(schema.ledger).where(eq(schema.ledger.accountId, account.id)),
+            db.select().from(schema.rewardClaims).where(eq(schema.rewardClaims.accountId, account.id)),
+            db.select().from(schema.purchases).where(eq(schema.purchases.accountId, account.id)),
+            db.select().from(schema.supportTickets).where(eq(schema.supportTickets.accountId, account.id)),
+            db.select().from(schema.marketTransactions),
+          ]);
+          await audit(db, account.id, "ecosystem_export", account.username);
+          return {
+            ok: true, noState: true,
+            message: "Your data export is ready — it downloads as JSON. It never contains your password, recovery code or session tokens.",
+            exportData: {
+              exportedAt: new Date().toISOString(),
+              format: "christmas-kingdom-player-export-v1",
+              account: {
+                username: account.username, role: staffRole(account) ?? account.role,
+                createdAt: account.createdAt.toISOString(),
+                lastLoginAt: account.lastLoginAt?.toISOString() ?? null,
+                termsAcceptedAt: account.termsAcceptedAt?.toISOString() ?? null,
+              },
+              hero: char?.st ?? null,
+              profile: growth.profiles[String(account.id)] ?? null,
+              privacy: privacyFor(eco, account.id),
+              referralCode: growth.codes[String(account.id)]
+                ? formatReferralCode(growth.codes[String(account.id)] as string) : null,
+              creator: growth.creators[String(account.id)] ?? null,
+              creatorVideos: eco.creatorVideos.filter((v) => v.accountId === account.id),
+              creatorCampaigns: eco.creatorCampaigns.filter((c) => c.accountId === account.id),
+              sponsorApplications: eco.sponsorApplications
+                .filter((a) => a.accountId === account.id),
+              cosmeticListings: eco.cosmeticListings.filter((l) => l.sellerId === account.id),
+              ledger: ledgerRows.map((l) => ({ kind: l.kind, amount: l.amount,
+                balanceAfter: l.balanceAfter, note: l.note, at: l.createdAt.toISOString() })),
+              rewardClaims: claimRows.map((c) => ({ key: c.claimKey, kind: c.kind,
+                detail: c.detail, gold: c.gold, at: c.createdAt.toISOString() })),
+              cosmeticPurchases: purchaseRows.map((pp) => ({ cosmeticId: pp.cosmeticId,
+                priceGold: pp.priceGold, status: pp.status, at: pp.createdAt.toISOString() })),
+              marketplaceTransactions: marketRows
+                .filter((t) => t.sellerId === account.id || t.buyerId === account.id)
+                .map((t) => ({ itemId: t.itemId, qty: t.qty, price: t.price, fee: t.fee,
+                  status: t.status,
+                  direction: t.sellerId === account.id ? "sold" : "bought",
+                  at: t.createdAt.toISOString() })),
+              supportTickets: ticketRows.map((t) => ({ kind: t.kind, category: t.category,
+                title: t.title, detail: t.detail, status: t.status,
+                staffReply: t.staffReply, at: t.createdAt.toISOString() })),
+            },
+          };
+        }
+        if (args.action.startsWith("guild_")) {
+          const myGuild = await guildOf(db, account.id);
+          if (!myGuild) return { ok: false, message: "Join a guild first." };
+          const canManage = myGuild.member.role === "leader" || myGuild.member.role === "officer";
+          if (args.action === "guild_meta_set") {
+            if (!canManage) return { ok: false, message: "Only the guild leader or officers can set the announcement and rules." };
+            eco.guildMeta[String(myGuild.guild.id)] = {
+              announcement: (args.announcement ?? "").slice(0, 300),
+              rules: (args.rules ?? "").slice(0, 500),
+              updatedBy: account.id, updatedAt: Date.now(),
+            };
+            await saveEcosystem(db, eco);
+            await audit(db, account.id, "guild_meta_set", myGuild.guild.name);
+            return { ok: true, message: `🏰 ${myGuild.guild.name} announcement and rules updated on the guild directory.` };
+          }
+          if (args.action === "guild_event_create") {
+            if (!canManage) return { ok: false, message: "Only the guild leader or officers can schedule guild events." };
+            const title = (args.title ?? "").trim();
+            if (title.length < 3) return { ok: false, message: "Give the guild event a title (3+ characters)." };
+            const startsAt = args.startsAt ? Date.parse(args.startsAt) : NaN;
+            const endsAt = args.endsAt ? Date.parse(args.endsAt) : NaN;
+            if (!Number.isFinite(startsAt) || !Number.isFinite(endsAt) || endsAt <= startsAt) {
+              return { ok: false, message: "Guild event end must be after its start." };
+            }
+            if (endsAt < Date.now()) return { ok: false, message: "That guild event is already over — pick a future time." };
+            if (startsAt > Date.now() + 90 * 24 * 3600_000) {
+              return { ok: false, message: "Guild events can be scheduled up to 90 days ahead." };
+            }
+            const upcoming = eco.guildEvents.filter((e) => e.guildId === myGuild.guild.id
+              && e.status === "scheduled" && e.endsAt >= Date.now()).length;
+            if (upcoming >= 10) return { ok: false, message: "Your guild already has 10 upcoming events scheduled." };
+            eco.guildEvents.push({
+              id: newEcosystemId("gev"), guildId: myGuild.guild.id, title: title.slice(0, 100),
+              desc: (args.description ?? "").slice(0, 500), startsAt, endsAt,
+              createdBy: account.id, status: "scheduled", rsvps: [account.id], at: Date.now(),
+            });
+            await saveEcosystem(db, eco);
+            await audit(db, account.id, "guild_event_create", `${myGuild.guild.name}: ${title}`);
+            return { ok: true, message: `🏰 Guild event scheduled: ${title} (${new Date(startsAt).toLocaleString()}). Members can RSVP in Ecosystem → Guilds.` };
+          }
+          const event = eco.guildEvents.find((e) => e.id === args.eventId);
+          if (!event || event.guildId !== myGuild.guild.id) {
+            return { ok: false, message: "That guild event was not found." };
+          }
+          if (args.action === "guild_event_cancel") {
+            if (!canManage && event.createdBy !== account.id) {
+              return { ok: false, message: "Only the event creator, leader or officers can cancel it." };
+            }
+            event.status = "cancelled";
+            await saveEcosystem(db, eco);
+            await audit(db, account.id, "guild_event_cancel", event.title);
+            return { ok: true, message: `Guild event cancelled: ${event.title}.` };
+          }
+          // guild_event_rsvp (toggle)
+          if (event.status !== "scheduled") return { ok: false, message: "That guild event is cancelled." };
+          if (event.rsvps.includes(account.id)) {
+            event.rsvps = event.rsvps.filter((id) => id !== account.id);
+            await saveEcosystem(db, eco);
+            return { ok: true, message: `RSVP removed for ${event.title}.` };
+          }
+          event.rsvps.push(account.id);
+          await saveEcosystem(db, eco);
+          return { ok: true, message: `✅ RSVP confirmed for ${event.title} (${event.rsvps.length} hero(es) going).` };
+        }
+        if (args.action.startsWith("creator_")) {
+          const growth = await loadGrowth(db);
+          const creator = growth.creators[String(account.id)];
+          if (!creator || creator.status !== "approved") {
+            return { ok: false, message: "Only approved creators can submit showcases and campaigns. Apply in Invite & Rewards → Creator first." };
+          }
+          if (args.action === "creator_video_submit") {
+            const title = (args.title ?? "").trim();
+            if (title.length < 3) return { ok: false, message: "Give your gameplay video a title (3+ characters)." };
+            const valid = validateVideoUrl(args.videoUrl ?? "");
+            if (!valid) {
+              return { ok: false, message: "Enter a valid https YouTube, Twitch or X video link. Tracking parameters are stripped before storage." };
+            }
+            if (eco.creatorVideos.some((v) => v.accountId === account.id
+              && v.url === valid.url && v.status !== "rejected")) {
+              return { ok: false, message: "That video is already in your showcase queue." };
+            }
+            if (eco.creatorVideos.filter((v) => v.accountId === account.id
+              && v.status === "pending").length >= 5) {
+              return { ok: false, message: "You already have 5 videos awaiting staff review." };
+            }
+            eco.creatorVideos.push({
+              id: newEcosystemId("vid"), accountId: account.id, title: title.slice(0, 100),
+              url: valid.url, platform: valid.platform, status: "pending",
+              at: Date.now(), reviewedBy: null, reviewNote: "",
+            });
+            await saveEcosystem(db, eco);
+            await audit(db, account.id, "creator_video_submit", title);
+            return { ok: true, message: "🎬 Video submitted. It appears on your creator profile after staff review — nothing is published automatically." };
+          }
+          if (args.action === "creator_video_delete") {
+            const before = eco.creatorVideos.length;
+            eco.creatorVideos = eco.creatorVideos.filter((v) =>
+              !(v.id === args.videoId && v.accountId === account.id));
+            if (eco.creatorVideos.length === before) return { ok: false, message: "That video was not found in your showcase." };
+            await saveEcosystem(db, eco);
+            return { ok: true, message: "Video removed from your showcase." };
+          }
+          if (args.action === "creator_campaign_propose") {
+            const title = (args.title ?? "").trim();
+            if (title.length < 3) return { ok: false, message: "Give your creator campaign a title (3+ characters)." };
+            const startsAt = args.startsAt ? Date.parse(args.startsAt) : Date.now();
+            const endsAt = args.endsAt ? Date.parse(args.endsAt) : NaN;
+            if (!Number.isFinite(startsAt) || !Number.isFinite(endsAt) || endsAt <= startsAt) {
+              return { ok: false, message: "Campaign end must be after its start." };
+            }
+            if (endsAt < Date.now() || startsAt > Date.now() + 90 * 24 * 3600_000) {
+              return { ok: false, message: "Campaigns run within the next 90 days." };
+            }
+            if (eco.creatorCampaigns.filter((c) => c.accountId === account.id
+              && c.status === "pending").length >= 3) {
+              return { ok: false, message: "You already have 3 campaigns awaiting staff review." };
+            }
+            eco.creatorCampaigns.push({
+              id: newEcosystemId("cmp"), accountId: account.id, title: title.slice(0, 100),
+              desc: (args.description ?? "").slice(0, 500), startsAt, endsAt,
+              status: "pending", at: Date.now(), reviewedBy: null,
+            });
+            await saveEcosystem(db, eco);
+            await audit(db, account.id, "creator_campaign_propose", title);
+            return { ok: true, message: "📣 Campaign proposed. Staff review it before it appears on the public calendar; disclose sponsorship in your content as agreed." };
+          }
+          const campaign = eco.creatorCampaigns.find((c) => c.id === args.campaignId
+            && c.accountId === account.id);
+          if (!campaign) return { ok: false, message: "That campaign was not found." };
+          campaign.status = "cancelled";
+          await saveEcosystem(db, eco);
+          return { ok: true, message: `Campaign cancelled: ${campaign.title}.` };
+        }
+        if (args.action === "sponsor_apply") {
+          const brand = (args.brand ?? "").trim();
+          const contact = (args.contact ?? "").trim();
+          if (brand.length < 2) return { ok: false, message: "Tell us your brand or organisation name." };
+          if (contact.length < 3) return { ok: false, message: "Tell us how the owner can reach you about sponsorship." };
+          const website = validateWebsite(args.website ?? "");
+          if (website === null) return { ok: false, message: "Website must be a valid https URL (or leave it blank)." };
+          if (eco.sponsorApplications.some((a) => a.accountId === account.id
+            && a.status === "pending")) {
+            return { ok: false, message: "You already have a sponsorship application awaiting review." };
+          }
+          eco.sponsorApplications.push({
+            id: newEcosystemId("spa"), accountId: account.id, brand: brand.slice(0, 80),
+            contact: contact.slice(0, 120), website,
+            campaignType: args.campaignType ?? "general",
+            placement: (args.placement ?? "").slice(0, 80),
+            budgetNote: (args.budgetNote ?? "").slice(0, 200),
+            message: (args.message ?? "").slice(0, 500),
+            status: "pending", at: Date.now(), reviewedBy: null, sponsorId: null,
+          });
+          await saveEcosystem(db, eco);
+          await audit(db, account.id, "sponsor_apply", brand);
+          return { ok: true, message: "🤝 Sponsorship application received. Nothing is displayed or charged until the owner approves a written agreement — sponsors never affect gameplay, rewards or rankings." };
+        }
+        if (args.action.startsWith("cosmetic_")) {
+          if (!char) return { ok: false, message: "Create a character first." };
+          const swept = await sweepCosmeticListings(db, eco);
+          const cfg = await economyConfig(db);
+          if (args.action === "cosmetic_list") {
+            const cosmeticId = args.cosmeticId ?? "";
+            const def = (await mergedCosmetics(db)).find((c) => c.id === cosmeticId);
+            if (!def || !char.st.cosmetics.includes(cosmeticId)) {
+              if (swept) await saveEcosystem(db, eco);
+              return { ok: false, message: "You do not own that cosmetic, so it cannot be listed. Ownership is verified on the server." };
+            }
+            const provenance = await cosmeticProvenance(db, eco, account.id, cosmeticId);
+            const problem = cosmeticTradeProblem(
+              { id: def.id, category: def.category, price: def.price,
+                earnable: def.earnable, contains: def.contains }, provenance);
+            if (problem) {
+              if (swept) await saveEcosystem(db, eco);
+              return { ok: false, message: problem };
+            }
+            const price = args.price ?? 0;
+            const bounds = cosmeticPriceBounds(def.price);
+            if (price < bounds.min || price > bounds.max) {
+              if (swept) await saveEcosystem(db, eco);
+              return { ok: false, message: `Price must be between ${bounds.min} and ${bounds.max} SNOW GOLD for ${def.name} (store price ${def.price}) — this blocks market manipulation.` };
+            }
+            if (eco.cosmeticListings.filter((l) => l.status === "active"
+              && l.sellerId === account.id).length >= MAX_COSMETIC_LISTINGS) {
+              if (swept) await saveEcosystem(db, eco);
+              return { ok: false, message: `You already have ${MAX_COSMETIC_LISTINGS} active cosmetic listings.` };
+            }
+            // Escrow: the cosmetic leaves the seller's collection until it
+            // sells, is cancelled, expires or is removed by moderation.
+            char.st.cosmetics = char.st.cosmetics.filter((id) => id !== cosmeticId);
+            for (const [slot, equipped] of Object.entries(char.st.equippedCosmetics)) {
+              if (equipped === cosmeticId) delete char.st.equippedCosmetics[slot];
+            }
+            eco.cosmeticListings.push({
+              id: newEcosystemId("cos"), sellerId: account.id, sellerName: char.st.name,
+              cosmeticId, price, at: Date.now(),
+              expiresAt: Date.now() + COSMETIC_LISTING_DAYS * 24 * 3600_000,
+              status: "active", buyerId: null, buyerName: null, soldAt: null, fee: null,
+            });
+            await saveChar(db, char);
+            await saveEcosystem(db, eco);
+            await audit(db, account.id, "cosmetic_list", `${def.name} @ ${price}`);
+            const split = feeSplit(price, cfg.feePct);
+            return { ok: true, message: `🎀 Listed ${def.icon} ${def.name} for ${price} SNOW GOLD (escrowed for ${COSMETIC_LISTING_DAYS} days). On sale you receive ${split.sellerReceives} after the ${cfg.feePct}% marketplace fee (${split.fee} burned). SNOW GOLD only — no cash-out.` };
+          }
+          const listing = eco.cosmeticListings.find((l) => l.id === args.listingId);
+          if (!listing || listing.status !== "active") {
+            if (swept) await saveEcosystem(db, eco);
+            return { ok: false, message: "That cosmetic listing is no longer active." };
+          }
+          const def = (await mergedCosmetics(db)).find((c) => c.id === listing.cosmeticId);
+          if (args.action === "cosmetic_cancel") {
+            if (listing.sellerId !== account.id) {
+              if (swept) await saveEcosystem(db, eco);
+              return { ok: false, message: "You can only cancel your own listings." };
+            }
+            if (!char.st.cosmetics.includes(listing.cosmeticId)) {
+              char.st.cosmetics.push(listing.cosmeticId);
+            }
+            listing.status = "cancelled";
+            await saveChar(db, char);
+            await saveEcosystem(db, eco);
+            return { ok: true, message: `Listing cancelled — ${def?.name ?? listing.cosmeticId} returned to your collection.` };
+          }
+          // cosmetic_buy
+          if (listing.sellerId === account.id) {
+            if (swept) await saveEcosystem(db, eco);
+            return { ok: false, message: "That is your own listing — cancel it instead." };
+          }
+          if (char.st.cosmetics.includes(listing.cosmeticId)) {
+            if (swept) await saveEcosystem(db, eco);
+            return { ok: false, message: `You already own ${def?.name ?? listing.cosmeticId}; cosmetics are one-per-hero.` };
+          }
+          const seller = await loadChar(db, listing.sellerId);
+          if (!seller) {
+            if (swept) await saveEcosystem(db, eco);
+            return { ok: false, message: "The seller's hero no longer exists. Report the listing and staff will clear it." };
+          }
+          if (!(await gainGold(db, account.id, char.id, char.st, -listing.price,
+            `Cosmetic marketplace: bought ${def?.name ?? listing.cosmeticId} from ${seller.st.name}`))) {
+            if (swept) await saveEcosystem(db, eco);
+            return { ok: false, message: `You need ${listing.price} SNOW GOLD (have ${char.st.gold}).` };
+          }
+          const split = feeSplit(listing.price, cfg.feePct);
+          char.st.cosmetics.push(listing.cosmeticId);
+          bump(char.st, "cosmetic_trade_buy");
+          await gainGold(db, listing.sellerId, seller.id, seller.st, split.sellerReceives,
+            `Cosmetic marketplace: sold ${def?.name ?? listing.cosmeticId} to ${char.st.name} (fee ${split.fee})`);
+          bump(seller.st, "cosmetic_trade_sell");
+          listing.status = "sold";
+          listing.buyerId = account.id; listing.buyerName = char.st.name;
+          listing.soldAt = Date.now(); listing.fee = split.fee;
+          await db.insert(schema.marketTransactions).values({
+            sellerId: listing.sellerId, buyerId: account.id, itemId: listing.cosmeticId,
+            qty: 1, price: listing.price, fee: split.fee, status: "completed",
+          });
+          await saveChar(db, seller);
+          await saveChar(db, char);
+          await saveEcosystem(db, eco);
+          await audit(db, account.id, "cosmetic_buy",
+            `${def?.name ?? listing.cosmeticId} @ ${listing.price} (fee ${split.fee}) from ${seller.st.name}`);
+          return { ok: true, message: `🎀 Bought ${def?.icon ?? ""} ${def?.name ?? listing.cosmeticId} from ${seller.st.name} for ${listing.price} SNOW GOLD! Seller received ${split.sellerReceives} after the ${cfg.feePct}% fee (${split.fee} burned). Equip it in Shop → Cosmetics.` };
+        }
+        // market_report
+        const kind = args.reportKind ?? "item";
+        const listingId = (args.listingId ?? "").trim();
+        if (!listingId) return { ok: false, message: "Pick a listing to report." };
+        if (kind === "item") {
+          const rows = await db.select().from(schema.listings)
+            .where(eq(schema.listings.id, Number(listingId) || -1)).limit(1);
+          if (!rows[0]) return { ok: false, message: "That item listing no longer exists." };
+          if (rows[0].accountId === account.id) return { ok: false, message: "You cannot report your own listing — cancel it instead." };
+        } else {
+          const listing = eco.cosmeticListings.find((l) => l.id === listingId
+            && l.status === "active");
+          if (!listing) return { ok: false, message: "That cosmetic listing is no longer active." };
+          if (listing.sellerId === account.id) return { ok: false, message: "You cannot report your own listing — cancel it instead." };
+        }
+        if (eco.marketReports.some((r) => r.reporterId === account.id
+          && r.kind === kind && r.listingId === listingId && r.status === "open")) {
+          return { ok: false, message: "You already reported that listing. Staff will review it." };
+        }
+        eco.marketReports.push({
+          id: newEcosystemId("mrp"), reporterId: account.id, kind, listingId,
+          reason: args.reason ?? "other", detail: (args.detail ?? "").slice(0, 300),
+          status: "open", at: Date.now(), resolvedBy: null,
+        });
+        await saveEcosystem(db, eco);
+        await audit(db, account.id, "market_report", `${kind} listing ${listingId}: ${args.reason ?? "other"}`);
+        return { ok: true, message: "Listing reported to staff moderation. Thank you — reports never punish automatically; staff review the evidence first." };
+      });
+    },
+  }),
+
   admin: defineAction({
     description: "Staff-only command center and live-operations platform (Super Admin, Game Administrator, Moderator, Economy Manager, Event Manager, Support Agent) with least-privilege permissions enforced server-side: live dashboard (online players, sessions, registrations, server/database health, API response times, error monitoring), economy control with source/sink analytics, event management (seasonal campaigns, boss competitions, guild tournaments, daily/weekly challenges), player support triage, anti-cheat risk alerts with evidence, two-person approval for sensitive actions, config snapshots with safe rollback, business intelligence, daily/weekly operations reports, backups, roles and CSV/JSON exports. Destructive actions require explicit confirmation, balances never change without a ledger entry, and every action is audit-logged. Passwords, recovery codes and session tokens are never exposed.",
     request: z.object({
@@ -8239,7 +9271,10 @@ export const Actions = {
         "alert_ack", "approval_decide", "two_person_toggle",
         "config_snapshot_create", "config_snapshot_restore",
         "ops_report_generate", "ticket_meta_update",
-        "integrity_check"]),
+        "integrity_check",
+        "ecosystem_video_review", "ecosystem_campaign_review",
+        "ecosystem_sponsor_application_review", "ecosystem_sponsor_link",
+        "ecosystem_market_report_resolve", "ecosystem_listing_remove"]),
       eventId: z.string().max(60).optional(),
       messageId: z.number().int().optional(),
       minutes: z.number().int().min(1).max(10080).optional(),
@@ -8331,6 +9366,8 @@ export const Actions = {
       eventKind: z.enum(EVENT_KINDS).optional(),
       rewardBadge: z.string().max(60).optional(),
       rewardCosmetic: z.string().max(60).optional(),
+      ecosystemId: z.string().max(60).optional(),
+      listingKind: z.enum(["item", "cosmetic"]).optional(),
     }),
     response: z.object({
       ok: z.boolean(), message: z.string(), state: z.any().nullable(),
@@ -8384,10 +9421,16 @@ export const Actions = {
         config_snapshot_create: "config_rollback",
         config_snapshot_restore: "config_rollback",
         ops_report_generate: "ops_reports", ticket_meta_update: "tickets_manage",
+        ecosystem_video_review: "creator_manage",
+        ecosystem_campaign_review: "creator_manage",
+        ecosystem_sponsor_application_review: "sponsors_manage",
+        ecosystem_sponsor_link: "sponsors_manage",
+        ecosystem_market_report_resolve: "reports_manage",
+        ecosystem_listing_remove: "reports_manage",
       };
       const DESTRUCTIVE = new Set(["reset_character", "sponsor_delete", "custom_event_delete",
         "reverse_purchase", "reverse_market", "sponsor_payment_add",
-        "config_snapshot_restore"]);
+        "config_snapshot_restore", "ecosystem_listing_remove"]);
       let extra: Record<string, unknown> = {};
       const buildBackup = async (db: Db) => {
         const accountRows = await db.select().from(schema.accounts).orderBy(asc(schema.accounts.id));
@@ -8547,6 +9590,163 @@ export const Actions = {
             await audit(db, account.id, "admin_two_person_bypass",
               `${args.action} executed without second approval: only one staff account exists`);
           }
+        }
+
+        // ---- Ecosystem 2.0 staff moderation (all audit-logged) ----
+        if (args.action.startsWith("ecosystem_")) {
+          const eco = await loadEcosystem(db);
+          if (args.action === "ecosystem_video_review") {
+            const video = eco.creatorVideos.find((v) => v.id === args.ecosystemId);
+            if (!video || video.status !== "pending") {
+              return { ok: false, message: "That video is not awaiting review." };
+            }
+            if (args.decision !== "approved" && args.decision !== "rejected") {
+              return { ok: false, message: "Decision must be approved or rejected." };
+            }
+            video.status = args.decision;
+            video.reviewedBy = account.id;
+            video.reviewNote = (args.resolution ?? "").slice(0, 300);
+            await saveEcosystem(db, eco);
+            await audit(db, account.id, "admin_ecosystem_video_review",
+              `${video.title} -> ${video.status}`, video.accountId);
+            return { ok: true, message: video.status === "approved"
+              ? `Video approved and now on the creator profile: ${video.title}.`
+              : `Video rejected: ${video.title}. The creator sees your note.` };
+          }
+          if (args.action === "ecosystem_campaign_review") {
+            const campaign = eco.creatorCampaigns.find((c) => c.id === args.ecosystemId);
+            if (!campaign || campaign.status !== "pending") {
+              return { ok: false, message: "That campaign is not awaiting review." };
+            }
+            if (args.decision !== "approved" && args.decision !== "rejected") {
+              return { ok: false, message: "Decision must be approved or rejected." };
+            }
+            campaign.status = args.decision;
+            campaign.reviewedBy = account.id;
+            await saveEcosystem(db, eco);
+            await audit(db, account.id, "admin_ecosystem_campaign_review",
+              `${campaign.title} -> ${campaign.status}`, campaign.accountId);
+            return { ok: true, message: campaign.status === "approved"
+              ? `Campaign approved and on the public calendar: ${campaign.title}.`
+              : `Campaign rejected: ${campaign.title}.` };
+          }
+          if (args.action === "ecosystem_sponsor_application_review") {
+            const application = eco.sponsorApplications.find((a) => a.id === args.ecosystemId);
+            if (!application || application.status !== "pending") {
+              return { ok: false, message: "That sponsorship application is not awaiting review." };
+            }
+            if (args.decision !== "approved" && args.decision !== "rejected") {
+              return { ok: false, message: "Decision must be approved or rejected." };
+            }
+            application.status = args.decision;
+            application.reviewedBy = account.id;
+            if (args.decision === "approved") {
+              // Approval creates a PROSPECT sponsor record only. Display
+              // still requires an approved agreement flag, active status
+              // and campaign window set in Admin → Sponsors.
+              const inserted = await db.insert(schema.sponsorships).values({
+                brand: application.brand, contact: application.contact,
+                status: "prospect",
+                valueNote: application.budgetNote,
+                notes: encodeSponsorMeta({
+                  agreementApproved: false,
+                  campaignType: (["seasonal_event", "brand_placement", "community_competition", "cosmetic_collection", "general"]
+                    .includes(application.campaignType)
+                    ? application.campaignType : "general") as SponsorCampaignType,
+                  placement: application.placement,
+                  text: application.message.slice(0, 500),
+                }),
+              }).returning({ id: schema.sponsorships.id });
+              application.sponsorId = inserted[0]?.id ?? null;
+              if (application.sponsorId !== null) {
+                eco.sponsorLinks[String(application.sponsorId)] = application.accountId;
+              }
+            }
+            await saveEcosystem(db, eco);
+            await audit(db, account.id, "admin_ecosystem_sponsor_application",
+              `${application.brand} -> ${application.status}`, application.accountId);
+            return { ok: true, message: args.decision === "approved"
+              ? `Sponsorship application approved: ${application.brand} is now a prospect sponsor and the applicant can see their sponsor dashboard. Nothing displays until you approve the agreement, activate it and set the campaign window in Admin → Sponsors.`
+              : `Sponsorship application rejected: ${application.brand}.` };
+          }
+          if (args.action === "ecosystem_sponsor_link") {
+            const sponsorId = args.sponsorId ?? -1;
+            const sponsorRows = await db.select().from(schema.sponsorships)
+              .where(eq(schema.sponsorships.id, sponsorId)).limit(1);
+            if (!sponsorRows[0]) return { ok: false, message: "Sponsor not found." };
+            if (args.targetAccountId === 0) {
+              delete eco.sponsorLinks[String(sponsorId)];
+              await saveEcosystem(db, eco);
+              await audit(db, account.id, "admin_ecosystem_sponsor_unlink", sponsorRows[0].brand);
+              return { ok: true, message: `Sponsor dashboard access removed for ${sponsorRows[0].brand}.` };
+            }
+            const target = await targetAccount();
+            if (!target) return { ok: false, message: "Pick the account that may view this sponsor dashboard." };
+            eco.sponsorLinks[String(sponsorId)] = target.id;
+            await saveEcosystem(db, eco);
+            await audit(db, account.id, "admin_ecosystem_sponsor_link",
+              `${sponsorRows[0].brand} -> ${target.username}`, target.id);
+            return { ok: true, message: `${target.username} can now view the ${sponsorRows[0].brand} sponsor dashboard (own campaign reporting only).` };
+          }
+          if (args.action === "ecosystem_market_report_resolve") {
+            const report = eco.marketReports.find((r) => r.id === args.ecosystemId);
+            if (!report || report.status !== "open") {
+              return { ok: false, message: "That market report is not open." };
+            }
+            report.status = args.decision === "rejected" ? "dismissed" : "resolved";
+            report.resolvedBy = account.id;
+            await saveEcosystem(db, eco);
+            await audit(db, account.id, "admin_ecosystem_market_report",
+              `${report.kind} listing ${report.listingId} -> ${report.status}`, report.reporterId);
+            return { ok: true, message: `Market report ${report.status}. Removing a listing is a separate confirmed action.` };
+          }
+          // ecosystem_listing_remove (confirmed destructive)
+          if (args.listingKind === "cosmetic") {
+            const listing = eco.cosmeticListings.find((l) => l.id === args.ecosystemId
+              && l.status === "active");
+            if (!listing) return { ok: false, message: "That cosmetic listing is no longer active." };
+            const seller = await loadChar(db, listing.sellerId);
+            if (seller && !seller.st.cosmetics.includes(listing.cosmeticId)) {
+              seller.st.cosmetics.push(listing.cosmeticId);
+              await saveChar(db, seller);
+            }
+            listing.status = "removed";
+            for (const r of eco.marketReports) {
+              if (r.kind === "cosmetic" && r.listingId === listing.id && r.status === "open") {
+                r.status = "resolved"; r.resolvedBy = account.id;
+              }
+            }
+            await saveEcosystem(db, eco);
+            await audit(db, account.id, "admin_ecosystem_listing_remove",
+              `cosmetic ${listing.cosmeticId} from ${listing.sellerName} returned to seller`,
+              listing.sellerId);
+            await securityEvent(db, listing.sellerId, "listing_removed",
+              `Cosmetic listing ${listing.cosmeticId} removed by staff and returned`);
+            return { ok: true, message: `Cosmetic listing removed and returned to ${listing.sellerName}. Open reports on it are resolved.` };
+          }
+          const itemListingId = Number(args.ecosystemId) || -1;
+          const rows = await db.select().from(schema.listings)
+            .where(eq(schema.listings.id, itemListingId)).limit(1);
+          const itemListing = rows[0];
+          if (!itemListing) return { ok: false, message: "That item listing no longer exists." };
+          if (itemListing.accountId !== null) {
+            const seller = await loadChar(db, itemListing.accountId);
+            if (seller) {
+              give(seller.st, itemListing.itemId, itemListing.qty);
+              await saveChar(db, seller);
+            }
+          }
+          await db.delete(schema.listings).where(eq(schema.listings.id, itemListing.id));
+          for (const r of eco.marketReports) {
+            if (r.kind === "item" && r.listingId === String(itemListing.id) && r.status === "open") {
+              r.status = "resolved"; r.resolvedBy = account.id;
+            }
+          }
+          await saveEcosystem(db, eco);
+          await audit(db, account.id, "admin_ecosystem_listing_remove",
+            `item ${itemListing.qty}x ${itemListing.itemId} returned to seller`,
+            itemListing.accountId);
+          return { ok: true, message: "Item listing removed and returned to the seller. Open reports on it are resolved." };
         }
 
         // ---- Live Operations staff actions (all audit-logged) ----

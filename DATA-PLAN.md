@@ -1,3 +1,45 @@
+# Ecosystem 2.0 — multi-product expansion (Beta 0.16.0, 2026-12-12)
+
+- Audit-first reuse: unified accounts/sessions/roles (sponsor dashboards are
+  an account->sponsor link, no duplicate login), guard()/exclusive(),
+  gainGold() ledger, Growth referrals/profiles/creators/guild recruitment,
+  Commercial membership/catalog, sponsor display gating/impressions, item
+  marketplace escrow/fees. NO schema migration (verified-backup gate still
+  pending), no player-data rewrite/reset, no paid infrastructure/services.
+- New state in bounded/pruned settings JSON `ecosystem_state_v1`: profile
+  privacy/showcase (default members = prior Community behaviour; public is
+  opt-in, private is owner-only), guild announcement/rules/events+RSVPs,
+  creator videos/campaigns (staff-reviewed), sponsor applications/links,
+  cosmetic escrow listings, marketplace reports. Pending moderation never
+  pruned. Included in admin backup exports via settings — treat as private.
+- Cosmetic trading: SNOW GOLD only, server escrow, verified provenance
+  (completed store/bundle purchase or prior verified trade), earnable/
+  membership/season/supporter cosmetics and bundles untradeable, price
+  50..max(1000, store x3), max 5 active, 7-day expiry, configured fee burned
+  and disclosed. No real-money cash-out/asset transfer (separate legal +
+  security approval required; does not exist).
+- Membership monthly/annual not on sale (prices unset, payments disabled);
+  cosmetic/social only; staff grants never revenue. Sponsor application
+  approval = prospect + dashboard only; display still needs approved
+  agreement + active + in-window. Referrals never bypass beta invites.
+- Owner Business Center (Admin -> Ecosystem): active players, 14-day
+  registration trend, D1/D7/D30 retention (exact-day activity, no-cohort
+  labelled), creator/guild/marketplace/membership/sponsor metrics, verified
+  per-currency gross/refunds/fees/expenses/net; SNOW GOLD separate; $0
+  until verified payments/expenses recorded. Nothing invented.
+- Data export JSON (never credential hashes/tokens); account deletion also
+  removes ecosystem records. Invite-only, launch BLOCKED (verified
+  backup/restore + 10 real human testers), payments BLOCKED (owner
+  legal/tax/provider/prices/sign-off) — unchanged.
+- QA: ecosystem logic 35/35, TS clean server+client, build pass, audit pass
+  (0 console errors, 0px mobile overflow), portal probe-driven, unauth
+  ecosystem/admin refused, anonymous portal empty by privacy default.
+  Authenticated flows await owner playtest (ECOSYSTEM-QA-REPORT.md).
+  Reports: ECOSYSTEM-ARCHITECTURE.md, PLAYER-PORTAL-REPORT.md,
+  GUILD-ECOSYSTEM-REPORT.md, CREATOR-PLATFORM-REPORT.md,
+  MARKETPLACE-SECURITY-REPORT.md, BUSINESS-CENTER-REPORT.md,
+  ECOSYSTEM-QA-REPORT.md.
+
 # Global Beta 1.0 validation & release gate (Beta 0.14.0, 2026-12-12)
 
 - Release freeze: no new gameplay, NO schema migration, no player-data rewrite/reset.

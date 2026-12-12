@@ -165,6 +165,7 @@ export interface GameState {
   commercial?: CommercialState | null;
   growth?: GrowthState | null;
   launch?: LaunchState | null;
+  ecosystem?: EcosystemState | null;
 }
 
 // ---- Global Launch & Marketing ----
@@ -468,4 +469,104 @@ export interface ExpansionState {
     companion: { accountId: number | null; name: string; value: number; classId: string | null; isYou: boolean }[];
     mastery: { accountId: number | null; name: string; value: number; classId: string | null; isYou: boolean }[];
   };
+}
+
+// ---- Ecosystem 2.0 (Beta 0.16.0) ----
+export interface EcoProfile {
+  accountId: number; heroName: string; outfit: string; hair: string; pet: string | null;
+  totalLevel: number; classId: string | null; className: string | null; title: string | null;
+  guild: string | null; bio: string; links: Record<string, string>;
+  creator: boolean; member: boolean; online: boolean; isYou: boolean;
+  visibility: string; frame: string;
+  showcaseBadge: { id: string; name: string; icon: string } | null;
+  showcaseCosmetic: { id: string; name: string; icon: string } | null;
+  achievements: {
+    badges: { id: string; name: string; icon: string }[];
+    claimed: { id: string; name: string; icon: string }[];
+    cosmeticsOwned: number;
+  } | null;
+  stats: {
+    quests: number; bossWins: number; coopBossHits: number; dungeonClears: number;
+    arenaRating: number; arenaWins: number; zonesDiscovered: number;
+    companionLevel: number; masteryTier: number; skills: Record<string, number>;
+  } | null;
+}
+export interface EcoGuild {
+  id: number; name: string; description: string; leaderName: string | null;
+  members: number; totalXp: number; quests: number; bossWins: number; level: number;
+  hqLevel: number; hqContributedGold: number; hqTierName: string;
+  recruiting: boolean; pitch: string; announcement: string; rules: string;
+  achievements: { id: string; name: string; icon: string; progress: number; target: number; earned: boolean }[];
+  upcomingEvents: number; mine: boolean; requested: boolean; rank: number;
+}
+export interface EcoCreator {
+  accountId: number; heroName: string | null; platform: string; channelUrl: string;
+  referralCode: string | null;
+  videos: { id: string; title: string; url: string; platform: string; at: string }[];
+  campaigns: { id: string; title: string; desc: string; startsAt: string; endsAt: string; live: boolean }[];
+}
+export interface EcoCosmeticListing {
+  id: string; cosmeticId: string; name: string; icon: string; category: string;
+  storePrice: number | null; price: number; sellerName: string; mine: boolean;
+  fee: number; sellerReceives: number; expiresAt: string;
+}
+export interface EcoItemListing {
+  id: number; item: string; name: string; icon: string; qty: number; price: number;
+  seller: string; mine: boolean; expiresAt: string;
+}
+export interface EcosystemState {
+  portal: {
+    profiles: EcoProfile[]; guilds: EcoGuild[]; creators: EcoCreator[];
+    leaders: { accountId: number; name: string; totalLevel: number; totalXp: number;
+      quests: number; bossWins: number; guild: string | null; isYou: boolean }[];
+    calendar: CalendarItem[];
+    sponsors: { id: number; brand: string; campaignType: string; placement: string;
+      startsAt: string | null; endsAt: string | null }[];
+    market: { feePct: number; feeNote: string;
+      itemListings: EcoItemListing[]; cosmeticListings: EcoCosmeticListing[] };
+  };
+  me: {
+    privacy: { visibility: string; showStats: boolean; showAchievements: boolean;
+      showGuild: boolean; showLinks: boolean; showcaseBadge: string | null;
+      showcaseCosmetic: string | null; frame: string; updatedAt: number };
+    frames: string[]; freeFrames: string[];
+    guild: { guildId: number; name: string; myRole: string; canManage: boolean;
+      announcement: string; rules: string;
+      events: { id: string; title: string; desc: string; status: string;
+        startsAt: string; endsAt: string; rsvpCount: number; rsvped: boolean; mine: boolean }[];
+    } | null;
+    creator: {
+      status: string | null;
+      videos: { id: string; title: string; url: string; platform: string;
+        status: string; reviewNote: string; at: string }[];
+      campaigns: { id: string; title: string; desc: string; status: string;
+        startsAt: string; endsAt: string }[];
+      analytics: { referredHeroes: number; referredLevel20: number; referredLevel35: number;
+        referralGoldEarned: number; creatorBonusPaid: number;
+        videosApproved: number; campaignsApproved: number };
+      rewards: { id: number; kind: string; detail: string; gold: number; at: string }[];
+    };
+    sponsor: {
+      applications: { id: string; brand: string; campaignType: string; placement: string;
+        status: string; at: string }[];
+      dashboards: { sponsorId: number; brand: string; status: string; campaignType: string;
+        placement: string; agreementApproved: boolean; displayable: boolean;
+        startsAt: string | null; endsAt: string | null; impressions: number;
+        impressionDays: number;
+        payments: { amount: number; currency: string; at: string }[]; note: string }[];
+    };
+    market: {
+      feePct: number;
+      tradeable: { cosmeticId: string; name: string; icon: string; category: string;
+        storePrice: number; tradeable: boolean; problem: string | null;
+        minPrice: number; maxPrice: number; listed: boolean }[];
+      myCosmeticListings: { id: string; cosmeticId: string; name: string; icon: string;
+        price: number; status: string; buyerName: string | null; fee: number | null;
+        at: string; expiresAt: string }[];
+      transactions: { id: number; item: string; icon: string; qty: number; price: number;
+        fee: number; status: string; direction: string; counterparty: string | null; at: string }[];
+      myReports: { id: string; kind: string; listingId: string; reason: string;
+        status: string; at: string }[];
+    };
+  } | null;
 }

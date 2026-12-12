@@ -16,7 +16,7 @@ const isStaff = (role: string | undefined | null) => !!role && STAFF_ROLES.inclu
 
 export type Panel = "bag" | "quests" | "skills" | "craft" | "shop" | "events" | "map" | "chat" | "people" | "leaders" | "admin" | "more" | "workshop" | "arena"
   | "character" | "equipment" | "dungeon" | "boss" | "guild" | "friends" | "market" | "cosmetics" | "achievements" | "settings" | "plus"
-  | "growth" | "community" | "expansion" | "gamemaster" | null;
+  | "growth" | "community" | "expansion" | "gamemaster" | "ecosystem" | null;
 export interface AdminData {
   earned: number; spent: number; transactions: number; backup?: unknown; financial?: unknown;
   // Phase 7 command-center sections (permission-filtered on the server)
@@ -57,6 +57,7 @@ const PANEL_TITLES: Record<string, string> = {
   growth: "Invite & Rewards", community: "Community Hub",
   expansion: "Kingdom 2.0 — Classes, Dungeons & Endgame",
   gamemaster: "Game Master — Assistant, NPCs & Support",
+  ecosystem: "Ecosystem — Portal, Guilds, Creators, Market & Sponsors",
 };
 const PANEL_ICONS: Record<string, IconName> = {
   bag: "bag", quests: "scroll", skills: "chart", character: "user", equipment: "shield",
@@ -65,7 +66,7 @@ const PANEL_ICONS: Record<string, IconName> = {
   arena: "snowball", craft: "hammer", shop: "shop", events: "tree", map: "map",
   chat: "chat", people: "people", leaders: "trophy", admin: "wrench", more: "menu",
   growth: "gift", community: "globe", plus: "crown", expansion: "sparkle",
-  gamemaster: "sparkle",
+  gamemaster: "sparkle", ecosystem: "globe",
 };
 
 export function App() {
@@ -295,7 +296,7 @@ export function App() {
         b: "bag", i: "bag", c: "character", e: "equipment", k: "skills", q: "quests",
         m: "map", g: "guild", f: "friends", p: "people", t: "chat", l: "leaders",
         j: "achievements", u: "dungeon", y: "boss", v: "plus",
-        r: "growth", n: "community", x: "expansion", h: "gamemaster",
+        r: "growth", n: "community", x: "expansion", h: "gamemaster", o: "ecosystem",
       };
       if (shortcuts[k]) { e.preventDefault(); setPanel(panel === shortcuts[k] ? null : shortcuts[k]); return; }
       if (k === "1" || k === "2" || k === "3" || k === "4") {
@@ -1550,7 +1551,7 @@ function LandingPage({ state, referral, setReferral, source, onAuth }: {
         className="sticky top-0 z-20 border-b border-amber-300/20 bg-[#071a24]/92 px-3 py-2 backdrop-blur">
         <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-center gap-1.5">
           {([["#regions", "Regions"], ["#gameplay", "Gameplay"], ["#launch-events", "Launch events"],
-            ["#guides", "Guides"], ["#community", "Community"], ["#request-invite", "Play now"]] as const).map(([href, label]) => (
+            ["#guides", "Guides"], ["#portal", "Portal"], ["#community", "Community"], ["#request-invite", "Play now"]] as const).map(([href, label]) => (
             <a key={href} href={href}
               className={`rounded-full px-3.5 py-1.5 text-sm font-bold ${href === "#request-invite"
                 ? "ck-btn-primary text-white" : "bg-white/10 text-emerald-50 hover:bg-white/20"}`}>
@@ -1780,6 +1781,150 @@ function LandingPage({ state, referral, setReferral, source, onAuth }: {
                     {cat.quests.filter((x) => x.skill === s).length} quests · levels 1–50
                   </p>
                 </li>))}</ul>;
+          })()}
+        </section>
+
+        <section id="portal" aria-labelledby="landing-portal" className="scroll-mt-16">
+          <h2 id="landing-portal" className="ck-gold-text font-serif text-3xl font-black">Player portal</h2>
+          <p className="mt-1 max-w-3xl text-sm text-white/75">
+            Live from the kingdom — only heroes who chose a <b>public</b> profile appear here.
+            Members-only and private profiles are never shown to logged-out visitors.
+            Registration stays invite-only and payments are disabled; SNOW GOLD is in-game coin
+            with no cash-out.
+          </p>
+          {(() => {
+            const portal = state.ecosystem?.portal;
+            if (!portal) return <p className="mt-3 text-sm text-white/70">Portal is loading…</p>;
+            const fmt = (iso: string | null) => iso
+              ? new Date(iso).toLocaleDateString(undefined, { month: "short", day: "numeric" }) : "—";
+            return (
+              <div className="mt-4 grid gap-3 md:grid-cols-2">
+                <div className="ck-card rounded-3xl p-4">
+                  <h3 className="font-serif text-lg font-black text-amber-100">Public hero showcases</h3>
+                  {portal.profiles.length === 0
+                    ? <p className="mt-1 text-sm text-white/70">
+                        No hero has made their profile public yet. Players choose this themselves
+                        in Ecosystem → Privacy &amp; Data.
+                      </p>
+                    : <ul className="mt-2 flex flex-col gap-2 text-sm">
+                      {portal.profiles.slice(0, 8).map((p) => (
+                        <li key={p.accountId}>
+                          <b>{p.heroName}</b>{p.member ? " 👑" : ""}{p.creator ? " 🎥" : ""}
+                          <span className="block text-xs text-white/65">
+                            Total level {p.totalLevel}
+                            {p.className ? ` · ${p.className}` : ""}
+                            {p.title ? ` · ${p.title}` : ""}
+                            {p.guild ? ` · ${p.guild}` : ""}
+                            {p.achievements ? ` · ${p.achievements.cosmeticsOwned} cosmetics` : ""}
+                          </span>
+                          {p.bio && <span className="block text-xs text-white/75">{p.bio}</span>}
+                        </li>
+                      ))}
+                    </ul>}
+                  <h3 className="mt-4 font-serif text-lg font-black text-amber-100">Leaderboard</h3>
+                  {portal.leaders.length === 0
+                    ? <p className="mt-1 text-sm text-white/70">No public heroes on the board yet.</p>
+                    : <ol className="mt-1 flex flex-col gap-1 text-sm">
+                      {portal.leaders.slice(0, 5).map((l, i) => (
+                        <li key={l.accountId}>{i + 1}. {l.name}
+                          <span className="text-white/60"> · Lv {l.totalLevel} · {l.quests} quests · {l.bossWins} boss wins</span>
+                        </li>
+                      ))}
+                    </ol>}
+                </div>
+                <div className="ck-card rounded-3xl p-4">
+                  <h3 className="font-serif text-lg font-black text-amber-100">Guild directory</h3>
+                  {portal.guilds.length === 0
+                    ? <p className="mt-1 text-sm text-white/70">No guilds founded yet.</p>
+                    : <ul className="mt-2 flex flex-col gap-2 text-sm">
+                      {portal.guilds.slice(0, 6).map((g) => (
+                        <li key={g.id}>
+                          <b>#{g.rank} {g.name}</b>{g.recruiting ? " · recruiting" : ""}
+                          <span className="block text-xs text-white/65">
+                            Guild level {g.level} · {g.members} members · HQ {g.hqTierName} ·
+                            {" "}{g.quests} quests · {g.bossWins} boss wins
+                          </span>
+                          {g.pitch && <span className="block text-xs text-white/75">{g.pitch}</span>}
+                        </li>
+                      ))}
+                    </ul>}
+                  <h3 className="mt-4 font-serif text-lg font-black text-amber-100">Event calendar</h3>
+                  {portal.calendar.length === 0
+                    ? <p className="mt-1 text-sm text-white/70">Nothing scheduled right now.</p>
+                    : <ul className="mt-1 flex flex-col gap-1.5 text-sm">
+                      {portal.calendar.slice(0, 6).map((c) => (
+                        <li key={c.id}><b>{c.name}</b>{c.live ? " · live" : ""}
+                          <span className="block text-xs text-white/60">
+                            {fmt(c.startsAt)} → {fmt(c.endsAt)}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>}
+                </div>
+                <div className="ck-card rounded-3xl p-4">
+                  <h3 className="font-serif text-lg font-black text-amber-100">Approved creators</h3>
+                  {portal.creators.length === 0
+                    ? <p className="mt-1 text-sm text-white/70">No approved creators yet.</p>
+                    : <ul className="mt-2 flex flex-col gap-2 text-sm">
+                      {portal.creators.slice(0, 6).map((c) => (
+                        <li key={c.accountId}>
+                          <b>🎥 {c.heroName}</b>
+                          <span className="text-white/60"> · {c.platform}</span>
+                          {c.videos.slice(0, 3).map((v) => (
+                            <span key={v.id} className="block text-xs">
+                              ▶️ <a href={v.url} target="_blank" rel="noreferrer"
+                                className="font-bold text-sky-200 underline">{v.title}</a>
+                            </span>
+                          ))}
+                          {c.campaigns.map((x) => (
+                            <span key={x.id} className="block text-xs text-white/70">
+                              📣 {x.title}{x.live ? " · live" : ""} · {fmt(x.startsAt)} → {fmt(x.endsAt)}
+                            </span>
+                          ))}
+                        </li>
+                      ))}
+                    </ul>}
+                  <h3 className="mt-4 font-serif text-lg font-black text-amber-100">Sponsors</h3>
+                  {portal.sponsors.length === 0
+                    ? <p className="mt-1 text-sm text-white/70">
+                        No sponsor is displayed right now. Sponsors appear only with an approved
+                        agreement, active status and inside their campaign window — and never
+                        affect gameplay, rewards or rankings.
+                      </p>
+                    : <ul className="mt-1 flex flex-col gap-1.5 text-sm">
+                      {portal.sponsors.map((s) => (
+                        <li key={s.id}><b>{s.brand}</b>
+                          <span className="text-white/60"> · {s.campaignType.replace(/_/g, " ")}
+                            {s.placement ? ` · ${s.placement}` : ""}</span>
+                        </li>
+                      ))}
+                    </ul>}
+                </div>
+                <div className="ck-card rounded-3xl p-4">
+                  <h3 className="font-serif text-lg font-black text-amber-100">Player marketplace</h3>
+                  <p className="mt-1 text-xs text-white/65">{portal.market.feeNote}</p>
+                  {portal.market.cosmeticListings.length === 0
+                    && portal.market.itemListings.length === 0
+                    ? <p className="mt-2 text-sm text-white/70">No listings right now.</p>
+                    : <ul className="mt-2 flex flex-col gap-1.5 text-sm">
+                      {portal.market.cosmeticListings.slice(0, 5).map((l) => (
+                        <li key={l.id}>{l.icon} <b>{l.name}</b>
+                          <span className="text-white/60"> · {l.price.toLocaleString()} SNOW GOLD · {l.sellerName}</span>
+                        </li>
+                      ))}
+                      {portal.market.itemListings.slice(0, 5).map((l) => (
+                        <li key={l.id}>{l.icon} <b>{l.name} × {l.qty}</b>
+                          <span className="text-white/60"> · {l.price.toLocaleString()} SNOW GOLD · {l.seller}</span>
+                        </li>
+                      ))}
+                    </ul>}
+                  <p className="mt-2 text-xs text-white/60">
+                    Cosmetic trading is escrowed server-side with verified purchase provenance.
+                    Earned, membership and season cosmetics can never be traded.
+                  </p>
+                </div>
+              </div>
+            );
           })()}
         </section>
 
@@ -2136,6 +2281,7 @@ function Panels(props: PanelProps) {
     case "community": return <CommunityPanel {...props} />;
     case "expansion": return <ExpansionPanel {...props} />;
     case "gamemaster": return <GameMasterPanel {...props} />;
+    case "ecosystem": return <EcosystemPanel {...props} />;
     case "more": return <MorePanel {...props} />;
     default: return null;
   }
@@ -4514,6 +4660,8 @@ function AdminPanel({ state, run, admin, setAdmin, toast }: PanelProps) {
   const [gateData, setGateData] = useState<AnyRec | null>(null);
   const [attNotes, setAttNotes] = useState<Record<string, string>>({});
   const [attCount, setAttCount] = useState("");
+  const [ecoConfirm, setEcoConfirm] = useState<string | null>(null);
+  const [ecoLink, setEcoLink] = useState({ sponsorId: "", accountId: "" });
 
   const load = useCallback(async (extraArgs: AnyRec = {}) => {
     try {
@@ -4574,6 +4722,7 @@ function AdminPanel({ state, run, admin, setAdmin, toast }: PanelProps) {
     ["market", " Market & Cosmetics", can("cosmetics_manage") || can("economy_view")],
     ["sponsors", " Sponsors", can("sponsors_manage") || can("economy_view")],
     ["business", " Business", can("economy_view") || can("commercial_manage")],
+    ["ecosystem", " Ecosystem", can("economy_view") || can("growth_view") || can("creator_manage") || can("sponsors_manage") || can("reports_manage")],
     ["growth", " Growth", can("growth_view") || can("growth_manage") || can("referral_review") || can("creator_manage")],
     ["security", " Security", can("security_view")],
     ["backup", " Backup", can("backup")],
@@ -6012,6 +6161,336 @@ function AdminPanel({ state, run, admin, setAdmin, toast }: PanelProps) {
                 <p className="mt-1 text-xs text-white/60">No feedback entries yet. Ask testers to use Settings → Player feedback.</p>
               )}
             </div>
+          </div>
+        );
+      })()}
+
+      {tab === "ecosystem" && (() => {
+        const ecoAdmin = a.ecosystem ?? {};
+        const biz = ecoAdmin.business as AnyRec | null;
+        const mod = ecoAdmin.moderation ?? {};
+        const ret = (r: AnyRec | undefined) => !r || r.cohort === 0
+          ? "no cohort yet" : `${r.retained}/${r.cohort} (${r.pct ?? "—"}%)`;
+        return (
+          <div className="flex flex-col gap-3">
+            <p className="text-sm text-white/75">
+              Owner Business Center + Ecosystem moderation. Verified records only — no invented users
+              or revenue. Payments disabled, invite-only, SNOW GOLD separate from real money.
+              Sponsor agreements, fees and expenses are managed in Sponsors / Economy / Business tabs.
+            </p>
+            {biz ? (
+              <>
+                <div className="grid grid-cols-3 gap-2">
+                  <Stat label="Online now" value={biz.activePlayers.online} />
+                  <Stat label="Active 24h / 7d / 30d"
+                    value={`${biz.activePlayers.dau} / ${biz.activePlayers.wau} / ${biz.activePlayers.mau}`} />
+                  <Stat label="Accounts / heroes"
+                    value={`${biz.activePlayers.accounts} / ${biz.activePlayers.heroes}`} />
+                  <Stat label="Retention D1" value={ret(biz.retention.day1)} />
+                  <Stat label="Retention D7" value={ret(biz.retention.day7)} />
+                  <Stat label="Retention D30" value={ret(biz.retention.day30)} />
+                </div>
+                <p className="text-xs text-white/60">{biz.retention.note}</p>
+                <div className="ck-card rounded-2xl p-3 text-sm">
+                  <p className="font-serif font-bold text-amber-200">Registration trend (14 days, real accounts)</p>
+                  <p className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs text-white/75">
+                    {(biz.registrationTrend14d ?? []).map((d: AnyRec) => (
+                      <span key={d.date}>{d.date.slice(5)}: <b className="text-amber-200">{d.registrations}</b></span>
+                    ))}
+                  </p>
+                </div>
+                <div className="grid gap-3 md:grid-cols-2">
+                  <div className="ck-card rounded-2xl p-3 text-sm">
+                    <p className="font-serif font-bold text-amber-200">Creator performance</p>
+                    {(biz.creatorPerformance ?? []).length === 0
+                      ? <p className="mt-1 text-white/70">No creator applications yet.</p>
+                      : <ul className="mt-1 flex flex-col gap-1.5 text-xs text-white/80">
+                        {biz.creatorPerformance.map((c: AnyRec) => (
+                          <li key={c.accountId}>
+                            <b>{c.hero ?? c.account}</b> · {c.status} · {c.platform} ·
+                            {" "}{c.referredHeroes} referred · referral {c.referralGold.toLocaleString()} ·
+                            {" "}bonus {c.creatorBonusPaid.toLocaleString()} SNOW GOLD ·
+                            {" "}videos {c.videosApproved} approved/{c.videosPending} pending ·
+                            {" "}campaigns {c.campaignsApproved}
+                          </li>
+                        ))}
+                      </ul>}
+                  </div>
+                  <div className="ck-card rounded-2xl p-3 text-sm">
+                    <p className="font-serif font-bold text-amber-200">Guild activity</p>
+                    <p className="mt-1 text-white/80">
+                      {biz.guildActivity.guilds} guilds · {biz.guildActivity.guildMembers} members ·
+                      {" "}{biz.guildActivity.recruiting} recruiting ·
+                      {" "}{biz.guildActivity.upcomingEvents} upcoming events ·
+                      {" "}{biz.guildActivity.eventRsvps} RSVPs
+                    </p>
+                    <ul className="mt-1 text-xs text-white/70">
+                      {(biz.guildActivity.topGuilds ?? []).map((g: AnyRec) => (
+                        <li key={g.name}>{g.name} · {g.members} members</li>
+                      ))}
+                    </ul>
+                  </div>
+                  <div className="ck-card rounded-2xl p-3 text-sm">
+                    <p className="font-serif font-bold text-amber-200">Marketplace activity</p>
+                    <p className="mt-1 text-white/80">
+                      {biz.marketplace.itemListings} item listings ·
+                      {" "}{biz.marketplace.cosmeticListings} cosmetic listings ·
+                      {" "}{biz.marketplace.cosmeticSales} cosmetic sales ·
+                      {" "}{biz.marketplace.sales} total sales ·
+                      {" "}volume {biz.marketplace.volumeGold.toLocaleString()} SNOW GOLD ·
+                      {" "}fees burned {biz.marketplace.feesBurnedGold.toLocaleString()} ·
+                      {" "}fee {biz.marketplace.feePct}% · {biz.marketplace.openReports} open reports
+                    </p>
+                    <p className="mt-1 text-xs text-white/60">{biz.marketplace.note}</p>
+                  </div>
+                  <div className="ck-card rounded-2xl p-3 text-sm">
+                    <p className="font-serif font-bold text-amber-200">Membership &amp; sponsors</p>
+                    <p className="mt-1 text-white/80">
+                      Active members {biz.membership.activeMembers} ·
+                      {" "}by plan {Object.entries(biz.membership.byPlan ?? {})
+                        .map(([k, v]) => `${k}: ${v}`).join(", ") || "none"} ·
+                      {" "}subscriptions sold {biz.membership.subscriptionsSold}
+                    </p>
+                    <p className="text-xs text-white/60">{biz.membership.note}</p>
+                    <p className="mt-2 text-white/80">
+                      Sponsors {biz.sponsorRevenue.sponsors} ·
+                      {" "}displayable {biz.sponsorRevenue.displayable} ·
+                      {" "}impressions {biz.sponsorRevenue.impressions} ·
+                      {" "}applications pending {biz.sponsorRevenue.applicationsPending} ·
+                      {" "}verified income {(biz.sponsorRevenue.verifiedIncome ?? []).length === 0
+                        ? "$0" : biz.sponsorRevenue.verifiedIncome
+                          .map((v: AnyRec) => `${v.amount} ${v.currency}`).join(", ")}
+                    </p>
+                  </div>
+                </div>
+                <div className="ck-card rounded-2xl p-3 text-sm">
+                  <p className="font-serif font-bold text-amber-200">Verified finances (per currency)</p>
+                  {(biz.finances ?? []).length === 0
+                    ? <p className="mt-1 text-white/80">Gross $0 · refunds $0 · fees $0 · expenses $0 recorded · net $0.</p>
+                    : <ul className="mt-1 flex flex-col gap-1 text-white/85">
+                      {biz.finances.map((f: AnyRec) => (
+                        <li key={f.currency}>
+                          {f.currency}: gross {f.gross} · refunds {f.refunds} · fees {f.fees} ·
+                          {" "}expenses {f.expenses} · <b className="text-amber-200">net {f.net}</b>
+                        </li>
+                      ))}
+                    </ul>}
+                  <p className="mt-1 text-xs text-white/60">{biz.financesNote}</p>
+                  {(biz.expenses ?? []).length > 0 && (
+                    <ul className="mt-1 text-xs text-white/70">
+                      {biz.expenses.map((e: AnyRec) => (
+                        <li key={e.id}>{e.category} · {e.amount} {e.currency}{e.note ? ` · ${e.note}` : ""}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              </>
+            ) : (
+              <p className="ck-card rounded-2xl p-3 text-sm text-white/75">
+                Business metrics need the economy or growth view permission. Moderation queues below
+                follow your role permissions.
+              </p>
+            )}
+
+            <p className="font-serif font-bold text-amber-200">Moderation queues</p>
+            {can("creator_manage") && (
+              <div className="ck-card rounded-2xl p-3 text-sm">
+                <p className="font-bold">Creator videos awaiting review ({(mod.videos ?? []).length})</p>
+                {(mod.videos ?? []).length === 0
+                  ? <p className="mt-1 text-white/70">Queue clear.</p>
+                  : <ul className="mt-1 flex flex-col gap-2">
+                    {mod.videos.map((v: AnyRec) => (
+                      <li key={v.id} className="flex flex-wrap items-center justify-between gap-2">
+                        <span>
+                          <a href={v.url} target="_blank" rel="noreferrer"
+                            className="font-bold text-sky-200 underline">{v.title}</a>
+                          <span className="text-xs text-white/60"> · {v.hero ?? v.account} · {v.platform}</span>
+                        </span>
+                        <span className="flex gap-1.5">
+                          <button className={smallBtn} aria-label={`Approve video ${v.title}`}
+                            onClick={() => void act({ action: "ecosystem_video_review",
+                              ecosystemId: v.id, decision: "approved" })}>Approve</button>
+                          <button className={smallBtn} aria-label={`Reject video ${v.title}`}
+                            onClick={() => void act({ action: "ecosystem_video_review",
+                              ecosystemId: v.id, decision: "rejected" })}>Reject</button>
+                        </span>
+                      </li>
+                    ))}
+                  </ul>}
+                <p className="mt-3 font-bold">Creator campaigns awaiting review ({(mod.campaigns ?? []).length})</p>
+                {(mod.campaigns ?? []).length === 0
+                  ? <p className="mt-1 text-white/70">Queue clear.</p>
+                  : <ul className="mt-1 flex flex-col gap-2">
+                    {mod.campaigns.map((c: AnyRec) => (
+                      <li key={c.id} className="flex flex-wrap items-center justify-between gap-2">
+                        <span><b>{c.title}</b>
+                          <span className="block text-xs text-white/60">
+                            {c.hero ?? c.account} · {c.desc} · {c.startsAt} → {c.endsAt}
+                          </span>
+                        </span>
+                        <span className="flex gap-1.5">
+                          <button className={smallBtn} aria-label={`Approve campaign ${c.title}`}
+                            onClick={() => void act({ action: "ecosystem_campaign_review",
+                              ecosystemId: c.id, decision: "approved" })}>Approve</button>
+                          <button className={smallBtn} aria-label={`Reject campaign ${c.title}`}
+                            onClick={() => void act({ action: "ecosystem_campaign_review",
+                              ecosystemId: c.id, decision: "rejected" })}>Reject</button>
+                        </span>
+                      </li>
+                    ))}
+                  </ul>}
+              </div>
+            )}
+            {can("sponsors_manage") && (
+              <div className="ck-card rounded-2xl p-3 text-sm">
+                <p className="font-bold">Sponsorship applications ({(mod.sponsorApplications ?? []).length})</p>
+                <p className="mt-1 text-xs text-white/60">
+                  Approving creates a prospect sponsor + applicant dashboard only. Display still needs
+                  agreement approval, active status and campaign window in the Sponsors tab.
+                </p>
+                {(mod.sponsorApplications ?? []).length === 0
+                  ? <p className="mt-1 text-white/70">Queue clear.</p>
+                  : <ul className="mt-2 flex flex-col gap-2">
+                    {mod.sponsorApplications.map((s: AnyRec) => (
+                      <li key={s.id} className="rounded-xl bg-black/30 p-2.5">
+                        <p><b>{s.brand}</b> · {s.campaignType.replace(/_/g, " ")}
+                          {s.placement ? ` · ${s.placement}` : ""}</p>
+                        <p className="text-xs text-white/65">
+                          Applicant {s.account} · contact {s.contact}
+                          {s.website ? ` · ${s.website}` : ""}
+                          {s.budgetNote ? ` · budget: ${s.budgetNote}` : ""}
+                        </p>
+                        {s.message && <p className="text-xs text-white/75">{s.message}</p>}
+                        <span className="mt-1.5 flex gap-1.5">
+                          <button className={smallBtn} aria-label={`Approve sponsorship application from ${s.brand}`}
+                            onClick={() => void act({ action: "ecosystem_sponsor_application_review",
+                              ecosystemId: s.id, decision: "approved" })}>Approve as prospect</button>
+                          <button className={smallBtn} aria-label={`Reject sponsorship application from ${s.brand}`}
+                            onClick={() => void act({ action: "ecosystem_sponsor_application_review",
+                              ecosystemId: s.id, decision: "rejected" })}>Reject</button>
+                        </span>
+                      </li>
+                    ))}
+                  </ul>}
+                <p className="mt-3 font-bold">Sponsor dashboard access</p>
+                {(mod.sponsorLinks ?? []).length === 0
+                  ? <p className="mt-1 text-white/70">No sponsor dashboards linked.</p>
+                  : <ul className="mt-1 flex flex-col gap-1.5 text-xs text-white/80">
+                    {mod.sponsorLinks.map((l: AnyRec) => (
+                      <li key={l.sponsorId} className="flex flex-wrap items-center justify-between gap-2">
+                        <span>{l.brand} → {l.account} (account {l.accountId})</span>
+                        <button className={smallBtn}
+                          aria-label={`Remove sponsor dashboard access for ${l.brand}`}
+                          onClick={() => void act({ action: "ecosystem_sponsor_link",
+                            sponsorId: l.sponsorId, targetAccountId: 0 })}>
+                          Remove access
+                        </button>
+                      </li>
+                    ))}
+                  </ul>}
+                <div className="mt-2 flex flex-wrap items-end gap-1.5">
+                  <div>
+                    <label className={labelCls} htmlFor="eco-link-sponsor">Sponsor ID</label>
+                    <input id="eco-link-sponsor" inputMode="numeric" className={inputCls}
+                      value={ecoLink.sponsorId}
+                      onChange={(e) => setEcoLink((s) => ({ ...s, sponsorId: e.target.value }))} />
+                  </div>
+                  <div>
+                    <label className={labelCls} htmlFor="eco-link-account">Account ID</label>
+                    <input id="eco-link-account" inputMode="numeric" className={inputCls}
+                      value={ecoLink.accountId}
+                      onChange={(e) => setEcoLink((s) => ({ ...s, accountId: e.target.value }))} />
+                  </div>
+                  <button className={smallBtn} aria-label="Link sponsor dashboard account"
+                    onClick={() => {
+                      if (!Number(ecoLink.sponsorId) || !Number(ecoLink.accountId)) {
+                        toast("Enter a sponsor ID and an account ID.", false); return;
+                      }
+                      void act({ action: "ecosystem_sponsor_link",
+                        sponsorId: Number(ecoLink.sponsorId),
+                        targetAccountId: Number(ecoLink.accountId) });
+                    }}>
+                    Link dashboard
+                  </button>
+                </div>
+                <p className="mt-1 text-xs text-white/60">
+                  Sponsor IDs are in the Sponsors tab; account IDs in Players. The linked account sees
+                  only its own campaign reporting — same login, no duplicate account system.
+                </p>
+              </div>
+            )}
+            {can("reports_manage") && (
+              <div className="ck-card rounded-2xl p-3 text-sm">
+                <p className="font-bold">Marketplace reports ({(mod.marketReports ?? []).length} open)</p>
+                {(mod.marketReports ?? []).length === 0
+                  ? <p className="mt-1 text-white/70">Queue clear.</p>
+                  : <ul className="mt-1 flex flex-col gap-2">
+                    {mod.marketReports.map((r: AnyRec) => (
+                      <li key={r.id} className="flex flex-wrap items-center justify-between gap-2">
+                        <span>
+                          <b>{r.kind}</b> listing {r.listingId} · {r.reason.replace(/_/g, " ")} ·
+                          {" "}reported by {r.reporter}
+                          {r.detail ? <span className="block text-xs text-white/60">{r.detail}</span> : null}
+                        </span>
+                        <span className="flex flex-wrap gap-1.5">
+                          <button className={smallBtn} aria-label={`Resolve market report ${r.id}`}
+                            onClick={() => void act({ action: "ecosystem_market_report_resolve",
+                              ecosystemId: r.id, decision: "approved" })}>Resolve</button>
+                          <button className={smallBtn} aria-label={`Dismiss market report ${r.id}`}
+                            onClick={() => void act({ action: "ecosystem_market_report_resolve",
+                              ecosystemId: r.id, decision: "rejected" })}>Dismiss</button>
+                          {ecoConfirm === `report:${r.id}` ? (
+                            <button className="rounded-full bg-red-700 px-3 py-1.5 text-xs font-bold text-white"
+                              aria-label={`Confirm removal of reported ${r.kind} listing ${r.listingId}`}
+                              onClick={() => { setEcoConfirm(null);
+                                void act({ action: "ecosystem_listing_remove",
+                                  ecosystemId: r.listingId, listingKind: r.kind, confirm: "CONFIRM" }); }}>
+                              Confirm remove listing (returns to seller)
+                            </button>
+                          ) : (
+                            <button className={smallBtn}
+                              aria-label={`Remove reported ${r.kind} listing ${r.listingId}`}
+                              onClick={() => setEcoConfirm(`report:${r.id}`)}>
+                              Remove listing…
+                            </button>
+                          )}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>}
+                <p className="mt-3 font-bold">Active cosmetic listings ({(mod.cosmeticListings ?? []).length})</p>
+                {(mod.cosmeticListings ?? []).length === 0
+                  ? <p className="mt-1 text-white/70">None active.</p>
+                  : <ul className="mt-1 flex flex-col gap-1.5 text-xs text-white/80">
+                    {mod.cosmeticListings.map((l: AnyRec) => (
+                      <li key={l.id} className="flex flex-wrap items-center justify-between gap-2">
+                        <span>{l.cosmeticId} · {l.price.toLocaleString()} SNOW GOLD · {l.seller} ·
+                          {" "}expires {l.expiresAt}{l.reports ? ` · ${l.reports} open reports` : ""}</span>
+                        {ecoConfirm === `cosmetic:${l.id}` ? (
+                          <button className="rounded-full bg-red-700 px-3 py-1.5 text-xs font-bold text-white"
+                            aria-label={`Confirm removal of cosmetic listing ${l.cosmeticId}`}
+                            onClick={() => { setEcoConfirm(null);
+                              void act({ action: "ecosystem_listing_remove",
+                                ecosystemId: l.id, listingKind: "cosmetic", confirm: "CONFIRM" }); }}>
+                            Confirm remove (returns to seller)
+                          </button>
+                        ) : (
+                          <button className={smallBtn}
+                            aria-label={`Remove cosmetic listing ${l.cosmeticId}`}
+                            onClick={() => setEcoConfirm(`cosmetic:${l.id}`)}>
+                            Remove…
+                          </button>
+                        )}
+                      </li>
+                    ))}
+                  </ul>}
+              </div>
+            )}
+            {!can("creator_manage") && !can("sponsors_manage") && !can("reports_manage") && (
+              <p className="ck-card rounded-2xl p-3 text-sm text-white/75">
+                Your role has no ecosystem moderation queues.
+              </p>
+            )}
           </div>
         );
       })()}
@@ -8212,6 +8691,998 @@ function CommunityPanel({ state, ch, run, setPanel }: PanelProps) {
   );
 }
 
+// ---- Ecosystem 2.0 panel: portal, guilds, creators, market, plus, sponsors, privacy ----
+const ECO_FRAME_LABEL: Record<string, string> = {
+  evergreen: "🌲 Evergreen (free)", frost: "❄️ Frost (free)",
+  aurora: "🌌 Aurora (Kingdom Plus)", crimson: "🎀 Crimson (Kingdom Plus)",
+  gold: "👑 Gold (Kingdom Plus)",
+};
+const ecoDate = (iso: string | null) => iso
+  ? new Date(iso).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })
+  : "—";
+
+function EcosystemPanel(props: PanelProps) {
+  const { state, ch, run, setPanel, toast } = props;
+  const eco = state.ecosystem;
+  const [tab, setTab] = useState("portal");
+  const [search, setSearch] = useState("");
+  const [selected, setSelected] = useState<number | null>(null);
+  const [announcement, setAnnouncement] = useState<string | null>(null);
+  const [rules, setRules] = useState<string | null>(null);
+  const [eventTitle, setEventTitle] = useState("");
+  const [eventDesc, setEventDesc] = useState("");
+  const [eventStart, setEventStart] = useState("");
+  const [eventEnd, setEventEnd] = useState("");
+  const [videoTitle, setVideoTitle] = useState("");
+  const [videoUrl, setVideoUrl] = useState("");
+  const [campaignTitle, setCampaignTitle] = useState("");
+  const [campaignDesc, setCampaignDesc] = useState("");
+  const [campaignStart, setCampaignStart] = useState("");
+  const [campaignEnd, setCampaignEnd] = useState("");
+  const [brand, setBrand] = useState("");
+  const [contact, setContact] = useState("");
+  const [website, setWebsite] = useState("");
+  const [campaignType, setCampaignType] = useState("general");
+  const [placement, setPlacement] = useState("");
+  const [budgetNote, setBudgetNote] = useState("");
+  const [sponsorMessage, setSponsorMessage] = useState("");
+  const [listPrices, setListPrices] = useState<Record<string, number>>({});
+  const [reportTarget, setReportTarget] = useState<{ kind: "item" | "cosmetic"; id: string; name: string } | null>(null);
+  const [reportReason, setReportReason] = useState("scam");
+  const [reportDetail, setReportDetail] = useState("");
+  const [confirmCancel, setConfirmCancel] = useState(false);
+  if (!eco || !eco.me) return <p className="text-sm text-white/70">Ecosystem is loading…</p>;
+  const me = eco.me;
+  const portal = eco.portal;
+  const act = (args: Record<string, unknown>) => void run(api.ecosystem(args as never));
+  const inputCls = "ck-input w-full rounded-xl border border-white/20 bg-black/35 px-3 py-2 text-sm text-white";
+  const tabs: [string, string][] = [
+    ["portal", "Portal"], ["guilds", "Guilds"], ["creators", "Creators"],
+    ["market", "Market"], ["plus", "Kingdom Plus"], ["sponsors", "Sponsors"],
+    ["privacy", "Privacy & Data"],
+  ];
+  const profiles = portal.profiles.filter((p) =>
+    !search || p.heroName.toLowerCase().includes(search.toLowerCase())
+    || (p.guild ?? "").toLowerCase().includes(search.toLowerCase()));
+  const profile = portal.profiles.find((p) => p.accountId === selected) ?? null;
+  const exportData = async () => {
+    try {
+      const res = await api.ecosystem({ action: "export_data" }) as
+        { ok: boolean; message: string; exportData?: unknown };
+      if (!res.ok || !res.exportData) { toast(res.message, false); return; }
+      const blob = new Blob([JSON.stringify(res.exportData, null, 2)],
+        { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `christmas-kingdom-${ch.name}-data.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      toast("Your data export downloaded. It never contains passwords, recovery codes or session tokens.");
+    } catch {
+      toast("Export failed — check your connection and try again.", false);
+    }
+  };
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="ck-card rounded-2xl p-3.5 text-sm">
+        <p className="font-serif text-base font-bold text-amber-200">Ecosystem 2.0 · One account, every surface</p>
+        <p className="mt-1 text-white/75">
+          Player portal, guild headquarters, creators, cosmetic trading, Kingdom Plus and sponsors —
+          all on your existing account. Invite-only beta, payments disabled, SNOW GOLD is in-game coin
+          with no cash-out, and nothing here is pay-to-win or gambling.
+        </p>
+      </div>
+      <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="Ecosystem sections">
+        {tabs.map(([id, label]) => (
+          <button key={id} role="tab" aria-selected={tab === id} onClick={() => setTab(id)}
+            className={`ck-tab rounded-full px-3.5 py-2 text-sm font-bold ${tab === id ? "ck-tab-active" : "bg-white/10"}`}>
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {tab === "portal" && (
+        <div className="flex flex-col gap-3">
+          <input aria-label="Search player profiles" className={inputCls} value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search heroes or guilds…" />
+          <p className="text-xs text-white/60">
+            Profiles respect each hero's privacy setting. Yours is currently
+            {" "}<b className="text-amber-200">{me.privacy.visibility}</b> — change it in Privacy &amp; Data.
+            Logged-out visitors only ever see profiles marked public.
+          </p>
+          {profiles.length === 0 && (
+            <p className="ck-card rounded-2xl p-3 text-sm text-white/70">
+              No visible profiles match. Heroes who choose private never appear here.
+            </p>
+          )}
+          <div className="grid gap-2 sm:grid-cols-2">
+            {profiles.map((p) => (
+              <button key={p.accountId} onClick={() => setSelected(p.accountId)}
+                aria-label={`View ${p.heroName} character showcase`}
+                className="ck-card ck-card-hover rounded-2xl p-3 text-left">
+                <p className="font-serif font-bold text-amber-100">
+                  {p.online ? "🟢 " : ""}{p.heroName}{p.isYou ? " (you)" : ""}
+                  {p.member ? " 👑" : ""}{p.creator ? " 🎥" : ""}
+                </p>
+                <p className="text-xs text-white/70">
+                  Total level {p.totalLevel}{p.className ? ` · ${p.className}` : ""}
+                  {p.title ? ` · ${p.title}` : ""}{p.guild ? ` · ${p.guild}` : ""}
+                </p>
+                <p className="text-xs text-white/55">
+                  {ECO_FRAME_LABEL[p.frame] ?? p.frame}
+                  {p.showcaseBadge ? ` · ${p.showcaseBadge.icon} ${p.showcaseBadge.name}` : ""}
+                  {p.showcaseCosmetic ? ` · ${p.showcaseCosmetic.icon} ${p.showcaseCosmetic.name}` : ""}
+                </p>
+              </button>
+            ))}
+          </div>
+          {profile && (
+            <div className="ck-card rounded-2xl p-3.5 text-sm">
+              <p className="font-serif text-lg font-black text-amber-200">{profile.heroName}</p>
+              <p className="text-white/75">
+                Total level {profile.totalLevel}
+                {profile.className ? ` · ${profile.className}` : ""}
+                {profile.title ? ` · ${profile.title}` : ""}
+                {profile.guild ? ` · Guild: ${profile.guild}` : ""}
+                {profile.member ? " · Kingdom Member 👑" : ""}
+                {profile.creator ? " · Approved creator 🎥" : ""}
+              </p>
+              {profile.bio && <p className="mt-1 text-white/80">{profile.bio}</p>}
+              {Object.entries(profile.links).length > 0 && (
+                <p className="mt-1 flex flex-wrap gap-2 text-xs">
+                  {Object.entries(profile.links).map(([k, v]) => (
+                    <a key={k} href={v} target="_blank" rel="noreferrer"
+                      className="rounded-full bg-white/10 px-2.5 py-1 font-bold text-sky-200 underline">
+                      {k}
+                    </a>
+                  ))}
+                </p>
+              )}
+              {profile.stats ? (
+                <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3">
+                  {([
+                    ["Quests", profile.stats.quests], ["Boss wins", profile.stats.bossWins],
+                    ["Dungeon clears", profile.stats.dungeonClears],
+                    ["Arena rating", profile.stats.arenaRating],
+                    ["Arena wins", profile.stats.arenaWins],
+                    ["Areas discovered", profile.stats.zonesDiscovered],
+                    ["Companion level", profile.stats.companionLevel],
+                    ["Mastery tier", profile.stats.masteryTier],
+                  ] as [string, number][]).map(([label, value]) => (
+                    <div key={label} className="rounded-xl bg-black/30 px-3 py-2 text-center">
+                      <p className="font-serif font-black text-amber-300">{value}</p>
+                      <p className="text-[11px] text-white/60">{label}</p>
+                    </div>
+                  ))}
+                </div>
+              ) : <p className="mt-1 text-xs text-white/55">Statistics hidden by this hero.</p>}
+              {profile.stats && (
+                <p className="mt-2 text-xs text-white/70">
+                  Skills: {Object.entries(profile.stats.skills)
+                    .map(([k, v]) => `${k} ${v}`).join(" · ")}
+                </p>
+              )}
+              {profile.achievements ? (
+                <div className="mt-2 text-xs text-white/75">
+                  <p className="font-bold text-amber-200">
+                    Achievement collection · {profile.achievements.cosmeticsOwned} cosmetics owned
+                  </p>
+                  <p className="mt-1">
+                    {profile.achievements.badges.map((b) => `${b.icon} ${b.name}`).join(" · ") || "No event badges yet."}
+                  </p>
+                  <p className="mt-1">
+                    {profile.achievements.claimed.map((a) => `${a.icon} ${a.name}`).join(" · ") || "No claimed achievements yet."}
+                  </p>
+                </div>
+              ) : <p className="mt-1 text-xs text-white/55">Achievements hidden by this hero.</p>}
+            </div>
+          )}
+          <div className="ck-card rounded-2xl p-3.5 text-sm">
+            <p className="font-serif font-bold text-amber-200">🏆 Leaderboard (privacy-filtered)</p>
+            {portal.leaders.length === 0
+              ? <p className="mt-1 text-white/70">No visible heroes yet.</p>
+              : <ol className="mt-1 flex flex-col gap-1">
+                {portal.leaders.map((l, i) => (
+                  <li key={l.accountId} className="flex flex-wrap justify-between gap-2">
+                    <span>{i + 1}. {l.name}{l.isYou ? " (you)" : ""}{l.guild ? ` · ${l.guild}` : ""}</span>
+                    <span className="text-white/65">Lv {l.totalLevel} · {l.quests} quests · {l.bossWins} boss wins</span>
+                  </li>
+                ))}
+              </ol>}
+            <button className={`${smallBtn} mt-2`} onClick={() => setPanel("leaders")}>
+              Full leaderboards
+            </button>
+          </div>
+          <div className="ck-card rounded-2xl p-3.5 text-sm">
+            <p className="font-serif font-bold text-amber-200">📅 Public event calendar</p>
+            {portal.calendar.length === 0
+              ? <p className="mt-1 text-white/70">Nothing scheduled right now.</p>
+              : <ul className="mt-1 flex flex-col gap-1.5">
+                {portal.calendar.slice(0, 12).map((c) => (
+                  <li key={c.id}>
+                    <b>{c.name}</b>{c.live ? " · live now" : ""}
+                    <span className="block text-xs text-white/65">
+                      {c.detail} · {ecoDate(c.startsAt)} → {ecoDate(c.endsAt)}
+                    </span>
+                  </li>
+                ))}
+              </ul>}
+          </div>
+        </div>
+      )}
+
+      {tab === "guilds" && (
+        <div className="flex flex-col gap-3">
+          {me.guild ? (
+            <div className="ck-card rounded-2xl p-3.5 text-sm">
+              <p className="font-serif font-bold text-amber-200">
+                🏰 {me.guild.name} · you are {me.guild.myRole}
+              </p>
+              {me.guild.announcement && <p className="mt-1 text-white/85">📣 {me.guild.announcement}</p>}
+              {me.guild.rules && <p className="mt-1 whitespace-pre-wrap text-white/75">Rules: {me.guild.rules}</p>}
+              {me.guild.canManage && (
+                <div className="mt-2 flex flex-col gap-2">
+                  <input aria-label="Guild announcement" {...FIELDS.ecosystem.announcement}
+                    className={inputCls} value={announcement ?? me.guild.announcement}
+                    onChange={(e) => setAnnouncement(e.target.value)}
+                    placeholder="Guild announcement (leader/officer)" />
+                  <textarea aria-label="Guild rules" {...FIELDS.ecosystem.rules}
+                    className={inputCls} value={rules ?? me.guild.rules}
+                    onChange={(e) => setRules(e.target.value)}
+                    placeholder="Guild rules (leader/officer)" rows={3} />
+                  <button className="ck-btn-primary rounded-full px-4 py-2 font-bold text-white"
+                    aria-label="Save guild announcement and rules"
+                    onClick={() => act({ action: "guild_meta_set",
+                      announcement: announcement ?? me.guild?.announcement ?? "",
+                      rules: rules ?? me.guild?.rules ?? "" })}>
+                    Save announcement &amp; rules
+                  </button>
+                </div>
+              )}
+              <p className="mt-3 font-serif font-bold text-amber-200">Guild events</p>
+              {me.guild.events.length === 0
+                ? <p className="mt-1 text-white/70">No guild events scheduled.</p>
+                : <ul className="mt-1 flex flex-col gap-2">
+                  {me.guild.events.map((e) => (
+                    <li key={e.id} className="rounded-xl bg-black/30 p-2.5">
+                      <p className="font-bold">{e.title}{e.status === "cancelled" ? " (cancelled)" : ""}</p>
+                      <p className="text-xs text-white/65">
+                        {e.desc} · {ecoDate(e.startsAt)} → {ecoDate(e.endsAt)} · {e.rsvpCount} RSVP
+                      </p>
+                      {e.status === "scheduled" && (
+                        <span className="mt-1.5 flex flex-wrap gap-1.5">
+                          <button className={smallBtn} aria-label={`${e.rsvped ? "Withdraw RSVP from" : "RSVP to"} ${e.title}`}
+                            onClick={() => act({ action: "guild_event_rsvp", eventId: e.id })}>
+                            {e.rsvped ? "Withdraw RSVP" : "RSVP"}
+                          </button>
+                          {(e.mine || me.guild?.canManage) && (
+                            <button className={smallBtn} aria-label={`Cancel guild event ${e.title}`}
+                              onClick={() => act({ action: "guild_event_cancel", eventId: e.id })}>
+                              Cancel event
+                            </button>
+                          )}
+                        </span>
+                      )}
+                    </li>
+                  ))}
+                </ul>}
+              {me.guild.canManage && (
+                <div className="mt-3 flex flex-col gap-2">
+                  <p className="font-serif font-bold text-amber-200">Schedule a guild event</p>
+                  <input aria-label="Guild event title" {...FIELDS.ecosystem.title}
+                    className={inputCls} value={eventTitle}
+                    onChange={(e) => setEventTitle(e.target.value)} placeholder="Event title" />
+                  <input aria-label="Guild event description" {...FIELDS.ecosystem.description}
+                    className={inputCls} value={eventDesc}
+                    onChange={(e) => setEventDesc(e.target.value)} placeholder="What is happening?" />
+                  <label className="text-xs text-white/65">Starts
+                    <input aria-label="Guild event start" type="datetime-local" className={inputCls}
+                      value={eventStart} onChange={(e) => setEventStart(e.target.value)} />
+                  </label>
+                  <label className="text-xs text-white/65">Ends
+                    <input aria-label="Guild event end" type="datetime-local" className={inputCls}
+                      value={eventEnd} onChange={(e) => setEventEnd(e.target.value)} />
+                  </label>
+                  <button className="ck-btn-primary rounded-full px-4 py-2 font-bold text-white"
+                    aria-label="Create guild event"
+                    onClick={() => {
+                      if (!eventTitle.trim() || !eventStart || !eventEnd) {
+                        toast("Give the event a title, start and end time.", false); return;
+                      }
+                      act({ action: "guild_event_create", title: eventTitle,
+                        description: eventDesc,
+                        startsAt: new Date(eventStart).toISOString(),
+                        endsAt: new Date(eventEnd).toISOString() });
+                      setEventTitle(""); setEventDesc("");
+                    }}>
+                    Schedule event
+                  </button>
+                </div>
+              )}
+              <button className={`${smallBtn} mt-3`} onClick={() => setPanel("guild")}>
+                Guild headquarters, missions &amp; members
+              </button>
+            </div>
+          ) : (
+            <p className="ck-card rounded-2xl p-3 text-sm text-white/75">
+              You are not in a guild yet. Browse recruiting guilds below, or create one in the Guild panel.
+              <button className={`${smallBtn} ml-2`} onClick={() => setPanel("guild")}>Open Guild panel</button>
+            </p>
+          )}
+          <p className="font-serif font-bold text-amber-200">Guild directory &amp; rankings</p>
+          {portal.guilds.length === 0 && (
+            <p className="ck-card rounded-2xl p-3 text-sm text-white/70">No guilds founded yet.</p>
+          )}
+          {portal.guilds.map((g) => (
+            <div key={g.id} className="ck-card rounded-2xl p-3.5 text-sm">
+              <p className="font-serif font-bold text-amber-100">
+                #{g.rank} 🏰 {g.name} · Guild level {g.level}
+                {g.recruiting ? " · recruiting" : ""}{g.mine ? " · your guild" : ""}
+              </p>
+              <p className="text-xs text-white/70">
+                Leader {g.leaderName ?? "—"} · {g.members} members · {g.quests} quests ·
+                {" "}{g.bossWins} boss wins · HQ {g.hqTierName} (level {g.hqLevel},
+                {" "}{g.hqContributedGold.toLocaleString()} SNOW GOLD contributed) ·
+                {" "}{g.upcomingEvents} upcoming events
+              </p>
+              {g.description && <p className="mt-1 text-white/80">{g.description}</p>}
+              {g.pitch && <p className="mt-1 text-white/75">Recruitment: {g.pitch}</p>}
+              {g.announcement && <p className="mt-1 text-white/75">📣 {g.announcement}</p>}
+              {g.rules && <p className="mt-1 whitespace-pre-wrap text-xs text-white/65">Rules: {g.rules}</p>}
+              <p className="mt-1.5 flex flex-wrap gap-1.5 text-[11px]">
+                {g.achievements.map((a) => (
+                  <span key={a.id} className={`rounded-full px-2 py-0.5 font-bold ${a.earned ? "bg-amber-400/25 text-amber-100" : "bg-white/10 text-white/55"}`}>
+                    {a.icon} {a.name} {Math.min(a.progress, a.target)}/{a.target}
+                  </span>
+                ))}
+              </p>
+              {!g.mine && g.recruiting && (
+                <button className={`${smallBtn} mt-2`} disabled={g.requested}
+                  aria-label={g.requested ? `Join request pending for ${g.name}` : `Request to join ${g.name}`}
+                  onClick={() => void run(api.growthAction({ action: "guild_join_request", guildId: g.id }))}>
+                  {g.requested ? "Join request pending" : "Request to join"}
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {tab === "creators" && (
+        <div className="flex flex-col gap-3">
+          <div className="ck-card rounded-2xl p-3.5 text-sm">
+            <p className="font-serif font-bold text-amber-200">🎥 Your creator status: {me.creator.status ?? "not applied"}</p>
+            <p className="mt-1 text-white/75">
+              Referred heroes {me.creator.analytics.referredHeroes} ·
+              {" "}reached level 20: {me.creator.analytics.referredLevel20} ·
+              {" "}level 35: {me.creator.analytics.referredLevel35} ·
+              {" "}referral SNOW GOLD earned {me.creator.analytics.referralGoldEarned.toLocaleString()} ·
+              {" "}creator bonus paid {me.creator.analytics.creatorBonusPaid.toLocaleString()} SNOW GOLD
+            </p>
+            <p className="mt-1 text-xs text-white/60">
+              Creator rewards are SNOW GOLD only, recorded below for transparency. Referral codes never
+              bypass beta invites. Apply or manage your referral code in Invite &amp; Rewards.
+            </p>
+            <button className={`${smallBtn} mt-2`} onClick={() => setPanel("growth")}>
+              Invite &amp; Rewards
+            </button>
+            {me.creator.rewards.length > 0 && (
+              <ul className="mt-2 flex flex-col gap-1 text-xs text-white/75">
+                {me.creator.rewards.map((r) => (
+                  <li key={r.id}>{ecoDate(r.at)} · {r.kind.replace(/_/g, " ")} · +{r.gold.toLocaleString()} SNOW GOLD · {r.detail}</li>
+                ))}
+              </ul>
+            )}
+          </div>
+          {me.creator.status === "approved" ? (
+            <>
+              <div className="ck-card rounded-2xl p-3.5 text-sm">
+                <p className="font-serif font-bold text-amber-200">Submit a gameplay video</p>
+                <p className="mt-1 text-xs text-white/65">
+                  YouTube, Twitch or X links only. Staff review every video before it appears publicly;
+                  tracking parameters are stripped.
+                </p>
+                <div className="mt-2 flex flex-col gap-2">
+                  <input aria-label="Video title" {...FIELDS.ecosystem.title} className={inputCls}
+                    value={videoTitle} onChange={(e) => setVideoTitle(e.target.value)}
+                    placeholder="Video title" />
+                  <input aria-label="Video URL" {...FIELDS.ecosystem.videoUrl} className={inputCls}
+                    value={videoUrl} onChange={(e) => setVideoUrl(e.target.value)}
+                    placeholder="https://www.youtube.com/watch?v=…" />
+                  <button className="ck-btn-primary rounded-full px-4 py-2 font-bold text-white"
+                    aria-label="Submit gameplay video for review"
+                    onClick={() => {
+                      if (!videoTitle.trim() || !videoUrl.trim()) {
+                        toast("Give the video a title and a link.", false); return;
+                      }
+                      act({ action: "creator_video_submit", title: videoTitle, videoUrl });
+                      setVideoTitle(""); setVideoUrl("");
+                    }}>
+                    Submit for review
+                  </button>
+                </div>
+                {me.creator.videos.length > 0 && (
+                  <ul className="mt-2 flex flex-col gap-1.5 text-xs text-white/75">
+                    {me.creator.videos.map((v) => (
+                      <li key={v.id} className="flex flex-wrap items-center justify-between gap-2">
+                        <span>
+                          <a href={v.url} target="_blank" rel="noreferrer" className="font-bold text-sky-200 underline">{v.title}</a>
+                          {" "}· {v.platform} · {v.status}
+                          {v.reviewNote ? ` · staff note: ${v.reviewNote}` : ""}
+                        </span>
+                        <button className={smallBtn} aria-label={`Delete video ${v.title}`}
+                          onClick={() => act({ action: "creator_video_delete", videoId: v.id })}>
+                          Delete
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+              <div className="ck-card rounded-2xl p-3.5 text-sm">
+                <p className="font-serif font-bold text-amber-200">Propose a creator campaign</p>
+                <p className="mt-1 text-xs text-white/65">
+                  Approved campaigns appear on the public event calendar. Campaigns never change rewards,
+                  rankings or gameplay.
+                </p>
+                <div className="mt-2 flex flex-col gap-2">
+                  <input aria-label="Campaign title" {...FIELDS.ecosystem.title} className={inputCls}
+                    value={campaignTitle} onChange={(e) => setCampaignTitle(e.target.value)}
+                    placeholder="Campaign title" />
+                  <input aria-label="Campaign description" {...FIELDS.ecosystem.description}
+                    className={inputCls} value={campaignDesc}
+                    onChange={(e) => setCampaignDesc(e.target.value)}
+                    placeholder="What are you running?" />
+                  <label className="text-xs text-white/65">Starts
+                    <input aria-label="Campaign start" type="datetime-local" className={inputCls}
+                      value={campaignStart} onChange={(e) => setCampaignStart(e.target.value)} />
+                  </label>
+                  <label className="text-xs text-white/65">Ends
+                    <input aria-label="Campaign end" type="datetime-local" className={inputCls}
+                      value={campaignEnd} onChange={(e) => setCampaignEnd(e.target.value)} />
+                  </label>
+                  <button className="ck-btn-primary rounded-full px-4 py-2 font-bold text-white"
+                    aria-label="Propose creator campaign"
+                    onClick={() => {
+                      if (!campaignTitle.trim() || !campaignStart || !campaignEnd) {
+                        toast("Give the campaign a title, start and end time.", false); return;
+                      }
+                      act({ action: "creator_campaign_propose", title: campaignTitle,
+                        description: campaignDesc,
+                        startsAt: new Date(campaignStart).toISOString(),
+                        endsAt: new Date(campaignEnd).toISOString() });
+                      setCampaignTitle(""); setCampaignDesc("");
+                    }}>
+                    Propose campaign
+                  </button>
+                </div>
+                {me.creator.campaigns.length > 0 && (
+                  <ul className="mt-2 flex flex-col gap-1.5 text-xs text-white/75">
+                    {me.creator.campaigns.map((c) => (
+                      <li key={c.id} className="flex flex-wrap items-center justify-between gap-2">
+                        <span><b>{c.title}</b> · {c.status} · {ecoDate(c.startsAt)} → {ecoDate(c.endsAt)}</span>
+                        {(c.status === "pending" || c.status === "approved") && (
+                          <button className={smallBtn} aria-label={`Cancel campaign ${c.title}`}
+                            onClick={() => act({ action: "creator_campaign_cancel", campaignId: c.id })}>
+                            Cancel
+                          </button>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </>
+          ) : (
+            <p className="ck-card rounded-2xl p-3 text-sm text-white/75">
+              Approved creators can showcase gameplay videos and propose campaigns here.
+              {me.creator.status === "pending" ? " Your application is awaiting staff review." : ""}
+            </p>
+          )}
+          <p className="font-serif font-bold text-amber-200">Approved creators</p>
+          {portal.creators.length === 0 && (
+            <p className="ck-card rounded-2xl p-3 text-sm text-white/70">No approved creators yet.</p>
+          )}
+          {portal.creators.map((c) => (
+            <div key={c.accountId} className="ck-card rounded-2xl p-3.5 text-sm">
+              <p className="font-serif font-bold text-amber-100">🎥 {c.heroName}</p>
+              <p className="text-xs text-white/70">
+                {c.platform}
+                {c.channelUrl && <> · <a href={c.channelUrl} target="_blank" rel="noreferrer" className="text-sky-200 underline">channel</a></>}
+                {c.referralCode ? ` · referral code ${c.referralCode} (invite still required)` : ""}
+              </p>
+              {c.videos.length > 0 && (
+                <ul className="mt-1.5 flex flex-col gap-1 text-xs">
+                  {c.videos.map((v) => (
+                    <li key={v.id}>
+                      ▶️ <a href={v.url} target="_blank" rel="noreferrer" className="font-bold text-sky-200 underline">{v.title}</a>
+                      <span className="text-white/55"> · {v.platform}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {c.campaigns.length > 0 && (
+                <ul className="mt-1.5 flex flex-col gap-1 text-xs text-white/75">
+                  {c.campaigns.map((x) => (
+                    <li key={x.id}>📣 <b>{x.title}</b>{x.live ? " · live" : ""} · {x.desc} · {ecoDate(x.startsAt)} → {ecoDate(x.endsAt)}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {tab === "market" && (
+        <div className="flex flex-col gap-3">
+          <p className="ck-card rounded-2xl p-3 text-sm text-white/80">{portal.market.feeNote}</p>
+          {reportTarget && (
+            <div className="ck-card rounded-2xl p-3.5 text-sm">
+              <p className="font-serif font-bold text-amber-200">Report listing: {reportTarget.name}</p>
+              <div className="mt-2 flex flex-col gap-2">
+                <select aria-label="Report reason" className={inputCls} value={reportReason}
+                  onChange={(e) => setReportReason(e.target.value)}>
+                  <option value="scam">Scam</option>
+                  <option value="price_manipulation">Price manipulation</option>
+                  <option value="inappropriate">Inappropriate</option>
+                  <option value="duplicate">Duplicate</option>
+                  <option value="other">Other</option>
+                </select>
+                <input aria-label="Report detail" {...FIELDS.ecosystem.detail} className={inputCls}
+                  value={reportDetail} onChange={(e) => setReportDetail(e.target.value)}
+                  placeholder="What should staff check? (optional)" />
+                <span className="flex flex-wrap gap-1.5">
+                  <button className="ck-btn-primary rounded-full px-4 py-2 font-bold text-white"
+                    aria-label={`Submit report for ${reportTarget.name}`}
+                    onClick={() => {
+                      act({ action: "market_report", reportKind: reportTarget.kind,
+                        listingId: reportTarget.id, reason: reportReason, detail: reportDetail });
+                      setReportTarget(null); setReportDetail("");
+                    }}>
+                    Submit report
+                  </button>
+                  <button className={smallBtn} aria-label="Cancel report"
+                    onClick={() => setReportTarget(null)}>Cancel</button>
+                </span>
+                <p className="text-xs text-white/60">Reports go to staff moderation. Reporting never auto-punishes anyone.</p>
+              </div>
+            </div>
+          )}
+          <p className="font-serif font-bold text-amber-200">🎀 Cosmetic listings (escrowed, SNOW GOLD)</p>
+          {portal.market.cosmeticListings.length === 0 && (
+            <p className="ck-card rounded-2xl p-3 text-sm text-white/70">
+              No cosmetic listings right now. List a store-bought cosmetic below.
+            </p>
+          )}
+          {portal.market.cosmeticListings.map((l) => (
+            <div key={l.id} className="ck-card flex flex-wrap items-center gap-3 rounded-2xl p-3 text-sm">
+              <span className="text-2xl" aria-hidden>{l.icon}</span>
+              <div className="min-w-[160px] flex-1">
+                <p className="font-bold">{l.name}</p>
+                <p className="text-xs text-white/65">
+                  {l.category} · seller {l.sellerName}
+                  {l.storePrice !== null ? ` · store price ${l.storePrice.toLocaleString()}` : ""}
+                  {" "}· fee {l.fee.toLocaleString()} · seller receives {l.sellerReceives.toLocaleString()}
+                  {" "}· expires {ecoDate(l.expiresAt)}
+                </p>
+              </div>
+              <p className="font-serif font-black text-amber-300">{l.price.toLocaleString()} SNOW GOLD</p>
+              {l.mine ? (
+                <button className={smallBtn} aria-label={`Cancel your listing of ${l.name}`}
+                  onClick={() => act({ action: "cosmetic_cancel", listingId: l.id })}>
+                  Cancel listing
+                </button>
+              ) : (
+                <span className="flex gap-1.5">
+                  <button className="rounded-full bg-[#1e8a4c] px-4 py-2 font-bold disabled:opacity-40"
+                    disabled={ch.gold < l.price}
+                    aria-label={`Buy ${l.name} for ${l.price} SNOW GOLD`}
+                    onClick={() => act({ action: "cosmetic_buy", listingId: l.id })}>
+                    Buy
+                  </button>
+                  <button className={smallBtn} aria-label={`Report cosmetic listing ${l.name}`}
+                    onClick={() => setReportTarget({ kind: "cosmetic", id: l.id, name: l.name })}>
+                    Report
+                  </button>
+                </span>
+              )}
+            </div>
+          ))}
+          <div className="ck-card rounded-2xl p-3.5 text-sm">
+            <p className="font-serif font-bold text-amber-200">Your cosmetics &amp; trading eligibility</p>
+            <p className="mt-1 text-xs text-white/65">
+              Only SNOW GOLD store cosmetics with a verified purchase record can trade. Earned, membership,
+              season and supporter cosmetics never trade. Listing escrows the cosmetic server-side for
+              7 days; cancelling or expiry returns it.
+            </p>
+            {me.market.tradeable.length === 0
+              ? <p className="mt-2 text-white/70">You own no cosmetics yet.</p>
+              : <ul className="mt-2 flex flex-col gap-2">
+                {me.market.tradeable.map((t) => (
+                  <li key={t.cosmeticId} className="rounded-xl bg-black/30 p-2.5">
+                    <p className="font-bold">{t.icon} {t.name}
+                      <span className="text-xs font-normal text-white/60">
+                        {" "}· {t.category} · store {t.storePrice.toLocaleString()} SNOW GOLD
+                      </span>
+                    </p>
+                    {t.listed
+                      ? <p className="text-xs text-amber-200">Listed in escrow — cancel it above to get it back.</p>
+                      : t.tradeable ? (
+                        <span className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                          <input aria-label={`Listing price for ${t.name}`} type="number"
+                            {...FIELDS.ecosystem.price} className="ck-input w-32 rounded-xl border border-white/20 bg-black/35 px-3 py-2 text-sm text-white"
+                            value={listPrices[t.cosmeticId] ?? t.storePrice}
+                            onChange={(e) => setListPrices((prev) => ({
+                              ...prev, [t.cosmeticId]: Number(e.target.value) }))} />
+                          <span className="text-xs text-white/60">
+                            {t.minPrice.toLocaleString()}–{t.maxPrice.toLocaleString()} SNOW GOLD ·
+                            {" "}fee {portal.market.feePct}% burned
+                          </span>
+                          <button className={smallBtn} aria-label={`List ${t.name} for sale`}
+                            onClick={() => act({ action: "cosmetic_list", cosmeticId: t.cosmeticId,
+                              price: listPrices[t.cosmeticId] ?? t.storePrice })}>
+                            List for sale
+                          </button>
+                        </span>
+                      ) : <p className="text-xs text-white/60">{t.problem}</p>}
+                  </li>
+                ))}
+              </ul>}
+            {me.market.myCosmeticListings.length > 0 && (
+              <>
+                <p className="mt-3 font-serif font-bold text-amber-200">Your cosmetic listing history</p>
+                <ul className="mt-1 flex flex-col gap-1 text-xs text-white/75">
+                  {me.market.myCosmeticListings.map((l) => (
+                    <li key={l.id}>
+                      {l.icon} {l.name} · {l.price.toLocaleString()} SNOW GOLD · {l.status}
+                      {l.buyerName ? ` · bought by ${l.buyerName}` : ""}
+                      {l.fee !== null ? ` · fee ${l.fee.toLocaleString()}` : ""}
+                      {" "}· {ecoDate(l.at)}
+                    </li>
+                  ))}
+                </ul>
+              </>
+            )}
+          </div>
+          <p className="font-serif font-bold text-amber-200">🧺 Item listings</p>
+          <p className="text-xs text-white/60">
+            Buy and list items in Shop → Marketplace; report a listing here for staff moderation.
+            <button className={`${smallBtn} ml-2`} onClick={() => setPanel("market")}>Open Marketplace</button>
+          </p>
+          {portal.market.itemListings.length === 0 && (
+            <p className="ck-card rounded-2xl p-3 text-sm text-white/70">No item listings right now.</p>
+          )}
+          {portal.market.itemListings.map((l) => (
+            <div key={l.id} className="ck-card flex flex-wrap items-center gap-3 rounded-2xl p-3 text-sm">
+              <span className="text-2xl" aria-hidden>{l.icon}</span>
+              <div className="min-w-[160px] flex-1">
+                <p className="font-bold">{l.name} × {l.qty}</p>
+                <p className="text-xs text-white/65">
+                  seller {l.seller} · expires {ecoDate(l.expiresAt)}
+                </p>
+              </div>
+              <p className="font-serif font-black text-amber-300">{l.price.toLocaleString()} SNOW GOLD</p>
+              {!l.mine && (
+                <button className={smallBtn} aria-label={`Report item listing ${l.name}`}
+                  onClick={() => setReportTarget({ kind: "item", id: String(l.id), name: `${l.name} × ${l.qty}` })}>
+                  Report
+                </button>
+              )}
+            </div>
+          ))}
+          <div className="ck-card rounded-2xl p-3.5 text-sm">
+            <p className="font-serif font-bold text-amber-200">Your marketplace transaction history</p>
+            {me.market.transactions.length === 0
+              ? <p className="mt-1 text-white/70">No marketplace trades yet.</p>
+              : <ul className="mt-1 flex flex-col gap-1 text-xs text-white/75">
+                {me.market.transactions.map((t) => (
+                  <li key={t.id}>
+                    {ecoDate(t.at)} · {t.direction} {t.icon} {t.item} × {t.qty} ·
+                    {" "}{t.price.toLocaleString()} SNOW GOLD · fee {t.fee.toLocaleString()} ·
+                    {" "}{t.status}{t.counterparty ? ` · with ${t.counterparty}` : ""}
+                  </li>
+                ))}
+              </ul>}
+            {me.market.myReports.length > 0 && (
+              <>
+                <p className="mt-3 font-serif font-bold text-amber-200">Your reports</p>
+                <ul className="mt-1 flex flex-col gap-1 text-xs text-white/75">
+                  {me.market.myReports.map((r) => (
+                    <li key={r.id}>{ecoDate(r.at)} · {r.kind} listing · {r.reason.replace(/_/g, " ")} · {r.status}</li>
+                  ))}
+                </ul>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {tab === "plus" && (
+        <div className="flex flex-col gap-3">
+          <div className="ck-card rounded-2xl p-3.5 text-sm">
+            <p className="font-serif font-bold text-amber-200">👑 Kingdom Plus membership</p>
+            <p className="mt-1 text-white/75">
+              Status: <b>{state.commercial?.membership.status ?? "none"}</b>
+              {state.commercial?.membership.planId ? ` · plan ${state.commercial.membership.planId}` : ""}
+              {state.commercial?.membership.source ? ` · source ${state.commercial.membership.source.replace(/_/g, " ")}` : ""}
+              {state.commercial?.membership.expiresAt
+                ? ` · ${state.commercial.membership.status === "cancelled" ? "benefits until" : "active until"} ${ecoDate(state.commercial.membership.expiresAt)}`
+                : ""}
+            </p>
+            <p className="mt-1 text-xs text-white/65">
+              {state.catalog.commercial?.paymentsNote
+                ?? "Payments are disabled; membership is not on sale."}
+              {" "}Membership is cosmetic and social only — profile frames, appearance slots, collections
+              and community perks. Never power, never loot boxes.
+            </p>
+            {state.commercial?.membership.active && state.commercial.membership.status !== "cancelled" && (
+              confirmCancel ? (
+                <span className="mt-2 flex flex-wrap gap-1.5">
+                  <button className="ck-btn-primary rounded-full px-4 py-2 font-bold text-white"
+                    aria-label="Confirm membership cancellation"
+                    onClick={() => { setConfirmCancel(false);
+                      void run(api.commercialAction({ action: "cancel_membership" })); }}>
+                    Confirm cancellation
+                  </button>
+                  <button className={smallBtn} aria-label="Keep membership"
+                    onClick={() => setConfirmCancel(false)}>Keep membership</button>
+                </span>
+              ) : (
+                <button className={`${smallBtn} mt-2`} aria-label="Cancel membership"
+                  onClick={() => setConfirmCancel(true)}>
+                  Cancel membership
+                </button>
+              )
+            )}
+            <p className="mt-2 text-xs text-white/60">
+              Refund support: open a support ticket in Settings. While payments are disabled there are no
+              charges to refund; staff test grants are never sales.
+            </p>
+            <span className="mt-2 flex flex-wrap gap-1.5">
+              <button className={smallBtn} onClick={() => setPanel("plus")}>
+                Collections, appearance slots &amp; season pass
+              </button>
+              <button className={smallBtn} onClick={() => setPanel("settings")}>
+                Support &amp; account settings
+              </button>
+            </span>
+          </div>
+          {(state.catalog.commercial?.membershipPlans ?? []).map((plan) => (
+            <div key={plan.id} className="ck-card rounded-2xl p-3.5 text-sm">
+              <p className="font-serif font-bold text-amber-100">
+                {plan.name} · {plan.priceLabel}
+                {plan.periodDays ? ` · ${plan.periodDays} days` : ""}
+              </p>
+              <p className="mt-1 text-white/75">{plan.desc}</p>
+              <ul className="mt-1 list-inside list-disc text-xs text-white/70">
+                {plan.benefits.map((b) => <li key={b}>{b}</li>)}
+              </ul>
+              <p className="mt-1 text-xs text-amber-200">
+                Not on sale — price unset until the owner approves payments after legal/tax review.
+              </p>
+            </div>
+          ))}
+          {(state.catalog.commercial?.storeCollections ?? []).length > 0 && (
+            <div className="ck-card rounded-2xl p-3.5 text-sm">
+              <p className="font-serif font-bold text-amber-200">Cosmetic collections</p>
+              <ul className="mt-1 flex flex-col gap-1.5 text-white/75">
+                {(state.catalog.commercial?.storeCollections ?? []).map((c) => (
+                  <li key={c.id}>{c.icon} <b>{c.name}</b> — {c.desc}
+                    <span className="block text-xs text-white/55">{c.availability}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      )}
+
+      {tab === "sponsors" && (
+        <div className="flex flex-col gap-3">
+          <div className="ck-card rounded-2xl p-3.5 text-sm">
+            <p className="font-serif font-bold text-amber-200">🤝 Current sponsors</p>
+            {portal.sponsors.length === 0
+              ? <p className="mt-1 text-white/70">
+                  No sponsor is displayed right now. A sponsor appears only with an approved agreement,
+                  active status and inside its campaign window.
+                </p>
+              : <ul className="mt-1 flex flex-col gap-1.5">
+                {portal.sponsors.map((s) => (
+                  <li key={s.id}><b>{s.brand}</b> · {s.campaignType.replace(/_/g, " ")}
+                    {s.placement ? ` · ${s.placement}` : ""}
+                    <span className="block text-xs text-white/60">
+                      {ecoDate(s.startsAt)} → {ecoDate(s.endsAt)} · Sponsors never affect gameplay,
+                      rewards or rankings.
+                    </span>
+                  </li>
+                ))}
+              </ul>}
+          </div>
+          {me.sponsor.dashboards.map((d) => (
+            <div key={d.sponsorId} className="ck-card rounded-2xl p-3.5 text-sm">
+              <p className="font-serif font-bold text-amber-200">📊 Sponsor dashboard · {d.brand}</p>
+              <p className="mt-1 text-white/75">
+                Status {d.status} · {d.campaignType.replace(/_/g, " ")}
+                {d.placement ? ` · ${d.placement}` : ""} · agreement
+                {" "}{d.agreementApproved ? "approved" : "not approved yet"} ·
+                {" "}{d.displayable ? "currently displayed" : "not displayed"}
+              </p>
+              <p className="mt-1 text-white/75">
+                Campaign window {ecoDate(d.startsAt)} → {ecoDate(d.endsAt)} ·
+                {" "}{d.impressions.toLocaleString()} impressions across {d.impressionDays} player-days
+              </p>
+              {d.payments.length > 0 ? (
+                <ul className="mt-1 text-xs text-white/70">
+                  {d.payments.map((pp, i) => (
+                    <li key={i}>Verified payment {pp.amount.toLocaleString()} {pp.currency} · {ecoDate(pp.at)}</li>
+                  ))}
+                </ul>
+              ) : <p className="mt-1 text-xs text-white/60">No verified payments recorded for this sponsor.</p>}
+              <p className="mt-1 text-xs text-white/55">{d.note}</p>
+            </div>
+          ))}
+          <div className="ck-card rounded-2xl p-3.5 text-sm">
+            <p className="font-serif font-bold text-amber-200">Apply to sponsor Christmas Kingdom</p>
+            <p className="mt-1 text-xs text-white/65">
+              One application per account at a time. Staff review every application; approval creates a
+              prospect record and your sponsor dashboard — nothing is displayed or charged until an
+              agreement is approved by the owner.
+            </p>
+            <div className="mt-2 flex flex-col gap-2">
+              <input aria-label="Sponsor brand" {...FIELDS.ecosystem.brand} className={inputCls}
+                value={brand} onChange={(e) => setBrand(e.target.value)} placeholder="Brand name" />
+              <input aria-label="Sponsor contact" {...FIELDS.ecosystem.contact} className={inputCls}
+                value={contact} onChange={(e) => setContact(e.target.value)}
+                placeholder="Contact (email or handle)" />
+              <input aria-label="Sponsor website" {...FIELDS.ecosystem.website} className={inputCls}
+                value={website} onChange={(e) => setWebsite(e.target.value)}
+                placeholder="https://your-brand.example (optional)" />
+              <select aria-label="Sponsorship campaign type" className={inputCls} value={campaignType}
+                onChange={(e) => setCampaignType(e.target.value)}>
+                <option value="general">General sponsorship</option>
+                <option value="seasonal_event">Seasonal event</option>
+                <option value="brand_placement">Brand placement</option>
+                <option value="community_competition">Community competition</option>
+                <option value="cosmetic_collection">Cosmetic collection</option>
+              </select>
+              <input aria-label="Sponsor placement" {...FIELDS.ecosystem.placement} className={inputCls}
+                value={placement} onChange={(e) => setPlacement(e.target.value)}
+                placeholder="Desired placement (optional)" />
+              <input aria-label="Sponsor budget note" {...FIELDS.ecosystem.budgetNote} className={inputCls}
+                value={budgetNote} onChange={(e) => setBudgetNote(e.target.value)}
+                placeholder="Budget note (optional, no payment taken here)" />
+              <textarea aria-label="Sponsor message" {...FIELDS.ecosystem.message} className={inputCls}
+                value={sponsorMessage} onChange={(e) => setSponsorMessage(e.target.value)}
+                placeholder="Tell us about your campaign" rows={3} />
+              <button className="ck-btn-primary rounded-full px-4 py-2 font-bold text-white"
+                aria-label="Submit sponsorship application"
+                onClick={() => {
+                  if (!brand.trim() || !contact.trim()) {
+                    toast("Give your brand name and a contact.", false); return;
+                  }
+                  act({ action: "sponsor_apply", brand, contact, website,
+                    campaignType, placement, budgetNote, message: sponsorMessage });
+                  setBrand(""); setContact(""); setSponsorMessage("");
+                }}>
+                Submit application
+              </button>
+            </div>
+            {me.sponsor.applications.length > 0 && (
+              <ul className="mt-2 flex flex-col gap-1 text-xs text-white/75">
+                {me.sponsor.applications.map((a) => (
+                  <li key={a.id}>{ecoDate(a.at)} · {a.brand} · {a.campaignType.replace(/_/g, " ")} · {a.status}</li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </div>
+      )}
+
+      {tab === "privacy" && (
+        <div className="flex flex-col gap-3">
+          <div className="ck-card rounded-2xl p-3.5 text-sm">
+            <p className="font-serif font-bold text-amber-200">🔒 Profile privacy</p>
+            <p className="mt-1 text-xs text-white/65">
+              Public: anyone, including logged-out visitors. Members: logged-in heroes only (the original
+              Community behaviour). Private: only you.
+            </p>
+            <div className="mt-2 flex flex-wrap gap-1.5" role="group" aria-label="Profile visibility">
+              {(["public", "members", "private"] as const).map((v) => (
+                <button key={v} aria-pressed={me.privacy.visibility === v}
+                  aria-label={`Set profile visibility to ${v}`}
+                  onClick={() => act({ action: "set_privacy", visibility: v })}
+                  className={`ck-tab rounded-full px-3.5 py-2 text-sm font-bold capitalize ${me.privacy.visibility === v ? "ck-tab-active" : "bg-white/10"}`}>
+                  {v}
+                </button>
+              ))}
+            </div>
+            <div className="mt-3 flex flex-col gap-1.5">
+              {([
+                ["showStats", "Show player statistics"],
+                ["showAchievements", "Show achievement collection"],
+                ["showGuild", "Show guild"],
+                ["showLinks", "Show social links"],
+              ] as const).map(([key, label]) => (
+                <label key={key} className="flex items-center gap-2 text-white/85">
+                  <input type="checkbox" aria-label={label} checked={me.privacy[key]}
+                    onChange={(e) => act({ action: "set_privacy", [key]: e.target.checked })} />
+                  {label}
+                </label>
+              ))}
+            </div>
+            <div className="mt-3 grid gap-2 sm:grid-cols-2">
+              <label className="text-xs text-white/65">Showcase badge
+                <select aria-label="Showcase badge" className={inputCls}
+                  value={me.privacy.showcaseBadge ?? ""}
+                  onChange={(e) => act({ action: "set_privacy", showcaseBadge: e.target.value })}>
+                  <option value="">None</option>
+                  {ch.badges.map((id) => {
+                    const b = state.catalog.badges.find((x) => x.id === id);
+                    return <option key={id} value={id}>{b ? `${b.icon} ${b.name}` : id}</option>;
+                  })}
+                </select>
+              </label>
+              <label className="text-xs text-white/65">Showcase cosmetic
+                <select aria-label="Showcase cosmetic" className={inputCls}
+                  value={me.privacy.showcaseCosmetic ?? ""}
+                  onChange={(e) => act({ action: "set_privacy", showcaseCosmetic: e.target.value })}>
+                  <option value="">None</option>
+                  {ch.cosmetics.map((id) => {
+                    const c = state.catalog.cosmetics.find((x) => x.id === id);
+                    return <option key={id} value={id}>{c ? `${c.icon} ${c.name}` : id}</option>;
+                  })}
+                </select>
+              </label>
+              <label className="text-xs text-white/65">Profile frame
+                <select aria-label="Profile frame" className={inputCls} value={me.privacy.frame}
+                  onChange={(e) => act({ action: "set_privacy", frame: e.target.value })}>
+                  {me.frames.map((f) => (
+                    <option key={f} value={f}>{ECO_FRAME_LABEL[f] ?? f}</option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <p className="mt-2 text-xs text-white/60">
+              Aurora, Crimson and Gold frames are a Kingdom Plus cosmetic perk — the server checks
+              membership. Bio and social links are edited in the Community Hub.
+            </p>
+            <button className={`${smallBtn} mt-2`} onClick={() => setPanel("community")}>
+              Community Hub profile editor
+            </button>
+          </div>
+          <div className="ck-card rounded-2xl p-3.5 text-sm">
+            <p className="font-serif font-bold text-amber-200">🛡️ Account security &amp; your data</p>
+            <p className="mt-1 text-white/75">
+              One unified account for the game, portal, creator and sponsor surfaces — no duplicate logins.
+              Change your password, regenerate your recovery code, sign out everywhere, or delete your
+              account in Settings.
+            </p>
+            <span className="mt-2 flex flex-wrap gap-1.5">
+              <button className={smallBtn} onClick={() => setPanel("settings")}>
+                Account security settings
+              </button>
+              <button className="ck-btn-primary rounded-full px-4 py-2 font-bold text-white"
+                aria-label="Download my data export"
+                onClick={() => void exportData()}>
+                Download my data (JSON)
+              </button>
+            </span>
+            <p className="mt-2 text-xs text-white/60">
+              The export contains your account, hero, profile, privacy, referrals, creator records,
+              sponsor applications, listings, ledger, claims, purchases, marketplace trades and support
+              tickets. It never contains password hashes, recovery codes or session tokens. Account
+              deletion (Settings) removes your ecosystem records too; completed trade history stays for
+              the other party's records.
+            </p>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 const MENU_GROUPS: [string, [Panel, IconName, string, string][]][] = [
   ["Hero", [
     ["character", "user", "Character", "C"], ["equipment", "shield", "Equipment", "E"],
@@ -8232,6 +9703,7 @@ const MENU_GROUPS: [string, [Panel, IconName, string, string][]][] = [
     ["shop", "shop", "Shop & Bank", ""], ["market", "scale", "Marketplace", ""],
     ["cosmetics", "bow", "Cosmetics", ""], ["plus", "crown", "Kingdom Plus", "V"],
     ["growth", "gift", "Invite & Rewards", "R"], ["community", "globe", "Community Hub", "N"],
+    ["ecosystem", "globe", "Ecosystem", "O"],
     ["settings", "gear", "Settings", ""],
   ]],
 ];
