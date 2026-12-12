@@ -1,3 +1,21 @@
+# Global Beta 1.0 validation & release gate (Beta 0.14.0, 2026-12-12)
+
+- Release freeze: no new gameplay, NO schema migration, no player-data rewrite/reset.
+  Player feedback + staff attestations live in bounded settings JSON
+  `release_gate_state_v1` (newest 500 feedback entries; credentials redacted before
+  storage; delete-own; removed on account deletion; included in admin backup exports
+  via wholesale settings export — treat backups as private).
+- Gate (READY/CONDITIONAL/BLOCKED) computed live from real rows + attestations in
+  `server/src/releasegate.ts`; no stored READY flag; unknown evidence never passes;
+  automated/simulated users never count as human testers.
+- Decision: Global Beta 1.0 BLOCKED (no verified backup/restore test, <10 human
+  testers), controlled invite beta CONDITIONAL, payments disabled, revenue $0.
+- QA: TS clean, logic 15/15, simulated-computation benchmark 10/25/50/100 labelled
+  as not server load, unauthenticated gate/feedback refused, webhook rejected,
+  build+audit pass. Reports: GLOBAL-BETA-REPORT.md, REAL-PLAYER-TEST-REPORT.md,
+  LOAD-TEST-REPORT.md, ECONOMY-VALIDATION.md, SECURITY-RELEASE-REPORT.md,
+  OPERATING-COST-REPORT.md, FINAL-RELEASE-DECISION.md.
+
 # Christmas Kingdom 2.0 expansion (Beta 0.12.0, 2026-12-12)
 
 - No schema migration and no player-data rewrite: the verified-backup gate is still pending, so 2.0 state lives in character JSON (`expansion`: class, specialization, talents, appearance, companion/mount progress, title, dungeon run/cooldowns/mastery) and bounded, pruned settings JSON (`expansion_state_v1`: trades, party-finder listings, party/guild dungeon runs, guild HQ, weekly competition, friend activity).

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, setSessionToken } from "./api";
+import { api, getSessionToken, setSessionToken } from "./api";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import { WorldCanvas, type GraphicsQuality } from "./WorldCanvas";
@@ -121,6 +121,10 @@ export function App() {
       setEnteredFor(null);
       try { sessionStorage.removeItem("ck-entered-for"); } catch { /* ignore */ }
     }
+    // A saved session the server no longer accepts (expired/revoked) is
+    // dead weight: clear it so opening the game goes straight to the
+    // landing/login screen instead of resending a stale token forever.
+    if (state && !state.account && getSessionToken()) setSessionToken(null);
   }, [state, enteredFor]);
   const enterKingdom = useCallback((username: string) => {
     setEnteredFor(username);
@@ -329,15 +333,29 @@ export function App() {
         <span className="ck-loading-star text-amber-300" aria-hidden><Icon name="star" size={52} /></span>
         <p className="ck-gold-text font-serif text-2xl font-black">Christmas Kingdom</p>
         <p className="text-sm font-semibold tracking-[0.3em] text-emerald-100/80">ETERNAL WINTER</p>
-        <p className="text-sm text-white/70">Raising the aurora…</p>
+        <p className="text-sm text-white/70">Raising the aurora… first load can take a few seconds on slower connections.</p>
       </div>
     );
   }
   if (query.error || !state) {
     return (
       <div className="flex h-dvh flex-col items-center justify-center gap-3 bg-[#071a24] p-6 text-center text-white">
-        <p>Could not load the kingdom.</p>
-        <button className="ck-btn-primary rounded-full px-5 py-2 font-semibold" onClick={() => void query.refetch()}>Retry</button>
+        <p className="ck-gold-text font-serif text-2xl font-black">Christmas Kingdom</p>
+        <p className="max-w-sm text-sm text-white/80">
+          Could not load the kingdom{query.error instanceof Error ? `: ${query.error.message}` : ""}.
+          Your hero is saved on the server — retrying loses nothing.
+        </p>
+        <button className="ck-btn-primary rounded-full px-6 py-2.5 font-semibold" onClick={() => void query.refetch()}>Retry</button>
+        <button
+          className="rounded-full border border-amber-300/50 px-5 py-2 text-sm font-semibold text-amber-100"
+          onClick={() => {
+            setSessionToken(null);
+            try { sessionStorage.removeItem("ck-entered-for"); } catch { /* ignore */ }
+            void query.refetch();
+          }}
+        >
+          Clear saved session &amp; retry
+        </button>
       </div>
     );
   }
@@ -4493,6 +4511,9 @@ function AdminPanel({ state, run, admin, setAdmin, toast }: PanelProps) {
   const [contentSearch, setContentSearch] = useState("");
   const [linkForm, setLinkForm] = useState<Record<string, string>>({});
   const [launchDates, setLaunchDates] = useState<Record<string, { startsAt: string; endsAt: string }>>({});
+  const [gateData, setGateData] = useState<AnyRec | null>(null);
+  const [attNotes, setAttNotes] = useState<Record<string, string>>({});
+  const [attCount, setAttCount] = useState("");
 
   const load = useCallback(async (extraArgs: AnyRec = {}) => {
     try {
@@ -4507,6 +4528,19 @@ function AdminPanel({ state, run, admin, setAdmin, toast }: PanelProps) {
     const data = (r as AnyRec | null)?.admin as AdminData | undefined;
     if (data) setAdmin(data);
     return r as AnyRec | null;
+  };
+  const loadGate = useCallback(async () => {
+    try {
+      const r = await api.releaseGate({ action: "view" });
+      setGateData((r.gate ?? null) as AnyRec | null);
+      if (!r.ok && r.message) toast(r.message, false);
+    } catch { toast("Could not load the release gate.", false); }
+  }, [toast]);
+  const gateAct = async (args: AnyRec) => {
+    const r = await run(api.releaseGate(args as never) as never);
+    const data = (r as AnyRec | null)?.gate as AnyRec | undefined;
+    if (data) setGateData(data);
+    return r;
   };
   const download = (filename: string, content: string, mime: string) => {
     const blob = new Blob([content], { type: mime });
@@ -4546,6 +4580,7 @@ function AdminPanel({ state, run, admin, setAdmin, toast }: PanelProps) {
     ["roles", " Roles", true],
     ["exports", " Exports", can("export")],
     ["beta", " Beta & Support", can("beta_manage") || can("tickets_manage") || can("overview")],
+    ["release", " Release Gate", can("release_gate_view")],
   ];
   const cmd = a.command ?? {};
   const detail = a.playerDetail as AnyRec | undefined;
@@ -4579,7 +4614,7 @@ function AdminPanel({ state, run, admin, setAdmin, toast }: PanelProps) {
       <div className="flex flex-wrap gap-1.5" role="group" aria-label="Command center sections">
         {tabs.filter(([, , visible]) => visible).map(([id, label]) => (
           <button key={id} aria-label={`Open ${label} section`} aria-pressed={tab === id}
-            onClick={() => setTab(id)}
+            onClick={() => { setTab(id); if (id === "release") void loadGate(); }}
             className={`rounded-full px-3 py-1.5 text-xs font-bold ${tab === id ? "bg-amber-400 text-black" : "bg-white/15"}`}>
             {label}{id === "community" && cmd.openReports > 0 ? ` (${cmd.openReports})` : ""}{id === "beta" && (a.beta?.openTickets ?? 0) > 0 ? ` (${a.beta.openTickets})` : ""}{id === "liveops" && (a.liveops?.dashboard?.openAlerts ?? 0) > 0 ? ` (${a.liveops.dashboard.openAlerts})` : ""}
           </button>
@@ -5819,6 +5854,168 @@ function AdminPanel({ state, run, admin, setAdmin, toast }: PanelProps) {
         </div>
       )}
 
+      {tab === "release" && (() => {
+        const g = gateData ?? {};
+        const gate = g.gate ?? {};
+        const statusColor = gate.status === "READY" ? "bg-emerald-600"
+          : gate.status === "CONDITIONAL" ? "bg-amber-500 text-black" : "bg-rose-600";
+        const critColor = (st: string) => st === "pass" ? "bg-emerald-600"
+          : st === "fail" ? "bg-rose-600" : "bg-amber-500 text-black";
+        const fb = g.feedback ?? {};
+        const sum = fb.summary ?? {};
+        const eco = g.economy ?? {};
+        const sec = g.security ?? {};
+        const costs = g.costs ?? {};
+        return (
+          <div className="flex flex-col gap-3">
+            <div className="rounded-2xl bg-gradient-to-br from-[#7c1d12] to-[#0d2f3a] p-3">
+              <p className="font-serif text-lg font-black">Global Beta 1.0 — Release Gate</p>
+              <p className="text-xs text-white/80">
+                Computed from real records every time this tab loads. Unknown evidence never
+                counts as a pass, automated accounts never count as human testers, and there
+                is no stored READY flag to flip. {g.version ?? ""}
+              </p>
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <span className={`rounded-full px-3 py-1 text-sm font-black ${statusColor}`}>
+                  Global Beta 1.0: {gate.status ?? "…"}
+                </span>
+                <span className="rounded-full bg-white/15 px-3 py-1 text-sm font-black">
+                  Controlled invite beta: {gate.controlledInviteStatus ?? "…"}
+                </span>
+                <button aria-label="Refresh release gate" className={smallBtn}
+                  onClick={() => void loadGate()}>↻ Recompute gate</button>
+              </div>
+              {gate.summary && <p className="mt-2 text-sm font-bold text-amber-100">{gate.summary}</p>}
+            </div>
+
+            <div className="ck-card rounded-2xl p-3">
+              <p className="font-bold">Release criteria</p>
+              {(gate.criteria ?? []).map((cr: AnyRec) => (
+                <div key={cr.id} className="mt-2 rounded-xl bg-black/25 px-3 py-2 text-xs">
+                  <p className="flex flex-wrap items-center gap-1.5">
+                    <span className={`rounded-full px-2 py-0.5 font-black uppercase ${critColor(cr.status)}`}>{cr.status}</span>
+                    <span className="rounded-full bg-white/15 px-2 py-0.5 font-bold uppercase">{cr.severity}</span>
+                    <b className="text-sm">{cr.label}</b>
+                  </p>
+                  <p className="mt-1 text-white/80">{cr.evidence}</p>
+                  {cr.status !== "pass" && <p className="mt-0.5 text-amber-200">Next: {cr.workaround}</p>}
+                </div>
+              ))}
+              {!gate.criteria && <p className="text-xs text-white/60">Loading gate evidence…</p>}
+            </div>
+
+            <div className="ck-card rounded-2xl p-3">
+              <p className="font-bold">Evidence attestations</p>
+              <p className="text-xs text-white/65">
+                Record only work that really happened, with who/when/where results live.
+                {g.canManage ? "" : " Recording needs Game Administrator or Super Admin."}
+              </p>
+              {(g.attestations ?? []).map((at: AnyRec) => (
+                <div key={at.id} className="mt-2 rounded-xl bg-black/25 px-3 py-2 text-xs">
+                  <p className="font-bold text-sm">{at.done ? "✅" : "⬜"} {at.label}
+                    {at.count !== null && at.count !== undefined ? ` — ${at.count}` : ""}</p>
+                  {at.done
+                    ? <p className="text-white/75">{at.note} <span className="text-white/50">— {at.byName}, {at.at ? new Date(at.at).toLocaleString() : ""}</span></p>
+                    : <p className="text-white/55">Not attested yet.</p>}
+                  {g.canManage && (
+                    <div className="mt-1.5 flex flex-col gap-1.5">
+                      {at.id === "human_testers" && (
+                        <div>
+                          <label className={labelCls} htmlFor="att-human-count">Real human testers (automated accounts never count)</label>
+                          <input id="att-human-count" {...FIELDS.releaseGate.count} inputMode="numeric"
+                            className={inputCls} value={attCount}
+                            onChange={(e) => setAttCount(e.target.value)} placeholder="e.g. 10" />
+                        </div>
+                      )}
+                      <label className={labelCls} htmlFor={`att-note-${at.id}`}>Evidence note for {at.label}</label>
+                      <input id={`att-note-${at.id}`} {...FIELDS.releaseGate.note} className={inputCls}
+                        value={attNotes[at.id] ?? ""}
+                        onChange={(e) => setAttNotes((s) => ({ ...s, [at.id]: e.target.value }))}
+                        placeholder="Who tested, when, where results are recorded" />
+                      <div className="flex gap-1.5">
+                        <button aria-label={`Attest ${at.label}`} className={smallBtn}
+                          onClick={() => void gateAct({
+                            action: "attest", attestationId: at.id, done: true,
+                            note: (attNotes[at.id] ?? "").trim(),
+                            ...(at.id === "human_testers" ? { count: Number(attCount || 0) } : {}),
+                          })}>Record attestation</button>
+                        {at.done && (
+                          <button aria-label={`Clear attestation ${at.label}`} className={smallBtn}
+                            onClick={() => void gateAct({ action: "attest", attestationId: at.id, done: false, note: "" })}>
+                            Clear
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-3 gap-2">
+              <Stat label="Feedback entries" value={sum.total ?? "…"} sub={`${sum.uniquePlayers ?? 0} unique players · ${sum.newCount ?? 0} new`} />
+              <Stat label="Avg satisfaction" value={sum.avgSatisfaction ?? "No data"} sub={`visuals ${sum.avgVisual ?? "—"} · performance ${sum.avgPerformance ?? "—"}`} />
+              <Stat label="Low satisfaction (≤2)" value={sum.lowSatisfaction ?? "…"} />
+              <Stat label="SNOW GOLD circulation" value={(eco.circulation ?? 0).toLocaleString()} sub={`net 7d ${(eco.net7 ?? 0).toLocaleString()} · inflation 7d ${eco.inflation7dPct ?? 0}%`} />
+              <Stat label="Duplicate claim keys" value={eco.duplicateClaimKeys ?? "…"} sub={`${eco.claims ?? 0} claims · ${eco.ledgerRows ?? 0} ledger rows`} />
+              <Stat label="Market / purchases" value={`${eco.marketCompleted ?? 0} / ${eco.purchasesCompleted ?? 0}`} sub={`reversed ${eco.marketReversed ?? 0} / ${eco.purchasesReversed ?? 0} · fees burned ${(eco.marketFeesBurned ?? 0).toLocaleString()}`} />
+            </div>
+
+            <div className="ck-card rounded-2xl p-3 text-xs leading-relaxed text-white/80">
+              <p className="text-sm font-bold text-white">Economy, security & costs (real records)</p>
+              <p>Economy: earned total {(eco.earnedTotal ?? 0).toLocaleString()} · spent {(eco.spentTotal ?? 0).toLocaleString()} ·
+                market volume {(eco.marketVolume ?? 0).toLocaleString()} · cosmetic purchases {(eco.purchaseGold ?? 0).toLocaleString()} SNOW GOLD.
+                Integrity: {g.integrity?.healthy ? "all checks pass" : "FAILED — see criteria above"}.</p>
+              <p>Security: registration {sec.betaMode ?? "…"} · payments {sec.paymentsEnabled ? "ENABLED" : "disabled"} ·
+                {sec.superAdmins ?? 0} Super Admin(s), {sec.staffAccounts ?? 0} staff · {sec.activeSessions ?? 0} active / {sec.expiredSessions ?? 0} expired sessions ·
+                backups {sec.verifiedBackups ?? 0} verified of {sec.backups ?? 0}
+                {sec.latestBackupAt ? ` (latest ${new Date(sec.latestBackupAt).toLocaleString()})` : ""}.</p>
+              <p>Security events (7d): {Object.entries(sec.events7d ?? {}).length === 0 ? "none recorded"
+                : Object.entries(sec.events7d ?? {}).map(([k, v]) => `${k} ${String(v)}`).join(" · ")}</p>
+              <p>Costs: verified revenue {(costs.revenue ?? []).length === 0 ? "$0"
+                : (costs.revenue as AnyRec[]).map((r) => `${r.amount.toFixed(2)} ${r.currency}`).join(", ")} ·
+                recorded expenses {(costs.expenses ?? []).length === 0 ? "none recorded"
+                  : (costs.expenses as AnyRec[]).map((r) => `${r.amount.toFixed(2)} ${r.currency}`).join(", ")} ·
+                payment fees $0 (no provider). {costs.note ?? ""}</p>
+              <p>API timings (this server process, resets on restart): {(g.api?.perAction ?? []).slice(0, 6)
+                .map((x: AnyRec) => `${x.action} p95 ${x.p95Ms ?? "—"}ms n=${x.count}`).join(" · ") || "no samples yet"}</p>
+            </div>
+
+            <div className="ck-card rounded-2xl p-3">
+              <p className="font-bold">Player feedback triage</p>
+              <p className="text-xs text-white/65">
+                By type: {Object.entries(sum.byCategory ?? {}).map(([k, v]) => `${k} ${String(v)}`).join(" · ") || "none yet"} ·
+                by device: {Object.entries(sum.byDevice ?? {}).map(([k, v]) => `${k} ${String(v)}`).join(" · ") || "none yet"}
+                {g.canFeedback ? "" : " Entry text needs Moderator/Support/Game Admin."}
+              </p>
+              {(fb.entries ?? []).map((e: AnyRec) => (
+                <div key={e.id} className="mt-2 rounded-xl bg-black/25 px-3 py-2 text-xs">
+                  <p className="font-bold text-sm">{e.heroName} · {e.category} · satisfaction {e.satisfaction}/5
+                    {e.visualRating ? ` · visuals ${e.visualRating}/5` : ""}
+                    {e.performanceRating ? ` · performance ${e.performanceRating}/5` : ""}</p>
+                  {e.message && <p className="text-white/80">{e.message}</p>}
+                  <p className="text-white/50">{new Date(e.at).toLocaleString()} · {e.device} · {e.status}
+                    {e.staffNote ? ` · staff: ${e.staffNote}` : ""}</p>
+                  {g.canFeedback && (
+                    <div className="mt-1 flex flex-wrap gap-1.5">
+                      {(["reviewed", "actioned", "closed"] as const).map((st) => (
+                        <button key={st} aria-label={`Mark feedback ${e.id} ${st}`} className={smallBtn}
+                          onClick={() => void gateAct({ action: "feedback_update", feedbackId: e.id, feedbackStatus: st })}>
+                          Mark {st}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ))}
+              {(fb.entries ?? []).length === 0 && (
+                <p className="mt-1 text-xs text-white/60">No feedback entries yet. Ask testers to use Settings → Player feedback.</p>
+              )}
+            </div>
+          </div>
+        );
+      })()}
+
       {tab === "beta" && (
         <div className="flex flex-col gap-3">
           <div className="ck-card rounded-2xl p-3">
@@ -6625,6 +6822,113 @@ function AdminPanel({ state, run, admin, setAdmin, toast }: PanelProps) {
               payments; with no payment provider connected, other real-money revenue is $0.
             </p>
           </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function FeedbackSection({ state, run }: PanelProps) {
+  const [category, setCategory] = useState("gameplay");
+  const [satisfaction, setSatisfaction] = useState(0);
+  const [visual, setVisual] = useState(0);
+  const [performance, setPerformance] = useState(0);
+  const [device, setDevice] = useState("unknown");
+  const [message, setMessage] = useState("");
+  const [error, setError] = useState("");
+  const mine = state.phase8?.myFeedback ?? [];
+  const inputCls = "mt-1 w-full rounded-2xl border border-white/15 bg-black/30 px-4 py-2.5 placeholder:text-white/40";
+  const ratingRow = (label: string, value: number, set: (n: number) => void) => (
+    <div className="mt-3">
+      <p className="text-sm font-semibold">{label}</p>
+      <div className="mt-1 flex gap-1.5" role="group" aria-label={label}>
+        {[1, 2, 3, 4, 5].map((n) => (
+          <button key={n} type="button" aria-label={`${label} ${n} of 5`} aria-pressed={value === n}
+            onClick={() => { set(n); setError(""); }}
+            className={`ck-tab flex-1 rounded-full py-2 text-sm font-black ${value === n ? "ck-tab-active" : "bg-white/10"}`}>
+            {n}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+  return (
+    <div className="ck-card rounded-2xl p-3">
+      <h3 className="flex items-center gap-2 font-serif font-bold">
+        <Icon name="sparkle" size={17} className="text-amber-300" /> Player feedback — Global Beta
+      </h3>
+      <p className="mt-1 text-sm text-white/75">
+        Your ratings shape the Global Beta release decision. Feedback is private to the
+        beta team (your hero name is shown for follow-up); never include your password
+        or recovery code. You can delete your own entries below.
+      </p>
+      <label className="mt-3 block text-sm font-semibold" htmlFor="feedback-category">Feedback type</label>
+      <select id="feedback-category" value={category} onChange={(e) => setCategory(e.target.value)} className={inputCls}>
+        <option value="gameplay">Gameplay satisfaction</option>
+        <option value="visuals">Visual quality</option>
+        <option value="performance">Performance</option>
+        <option value="bug">Bug report</option>
+        <option value="feature">Requested feature</option>
+        <option value="purchase">Purchase experience</option>
+      </select>
+      {category === "purchase" && (
+        <p className="mt-1 text-sm text-amber-200">
+          Payments are not enabled and nothing is on sale for real money — tell us about
+          the SNOW GOLD cosmetic store experience instead.
+        </p>
+      )}
+      {ratingRow("Overall satisfaction (required)", satisfaction, setSatisfaction)}
+      {ratingRow("Visual quality", visual, setVisual)}
+      {ratingRow("Performance on this device", performance, setPerformance)}
+      <label className="mt-3 block text-sm font-semibold" htmlFor="feedback-device">Device</label>
+      <select id="feedback-device" value={device} onChange={(e) => setDevice(e.target.value)} className={inputCls}>
+        <option value="mobile">Mobile phone</option>
+        <option value="tablet">Tablet</option>
+        <option value="desktop">Desktop / laptop</option>
+        <option value="unknown">Prefer not to say</option>
+      </select>
+      <label className="mt-3 block text-sm font-semibold" htmlFor="feedback-message">Message</label>
+      <textarea id="feedback-message" {...FIELDS.playerFeedback.message} value={message} rows={3}
+        onChange={(e) => setMessage(e.target.value)}
+        placeholder="What worked, what broke, what should we build or fix next?"
+        className={inputCls} />
+      {error && <p className="mt-1 text-sm font-semibold text-red-300">{error}</p>}
+      <button className="ck-btn-primary mt-3 w-full rounded-full py-2.5 font-black"
+        onClick={() => {
+          if (satisfaction < 1) { setError("Pick an overall satisfaction rating (1-5) first."); return; }
+          void run(api.playerFeedback({
+            action: "submit",
+            category: category as "gameplay" | "visuals" | "performance" | "bug" | "feature" | "purchase",
+            satisfaction,
+            ...(visual > 0 ? { visualRating: visual } : {}),
+            ...(performance > 0 ? { performanceRating: performance } : {}),
+            message: message.trim(),
+            device: device as "mobile" | "desktop" | "tablet" | "unknown",
+          })).then((r) => {
+            if (r?.ok) { setMessage(""); setSatisfaction(0); setVisual(0); setPerformance(0); }
+          });
+        }}>
+        Send feedback
+      </button>
+      {mine.length > 0 && (
+        <div className="mt-3 flex flex-col gap-1.5">
+          <p className="text-sm font-bold">Your feedback</p>
+          {mine.map((f) => (
+            <div key={f.id} className="rounded-xl bg-black/25 px-3 py-2 text-sm">
+              <p className="font-semibold">
+                {f.category} · satisfaction {f.satisfaction}/5
+                {f.visualRating ? ` · visuals ${f.visualRating}/5` : ""}
+                {f.performanceRating ? ` · performance ${f.performanceRating}/5` : ""}{" "}
+                <span className="text-xs font-bold text-amber-200">{f.status}</span>
+              </p>
+              {f.message && <p className="text-white/70">{f.message}</p>}
+              <p className="mt-0.5 text-xs text-white/50">{new Date(f.createdAt).toLocaleString()} · {f.device}</p>
+              <button aria-label={`Delete feedback ${f.id}`} className={smallBtn + " mt-1"}
+                onClick={() => void run(api.playerFeedback({ action: "delete", feedbackId: f.id }))}>
+                Delete this feedback
+              </button>
+            </div>
+          ))}
         </div>
       )}
     </div>
@@ -9059,6 +9363,7 @@ function SettingsPanel(props: PanelProps) {
       </div>
 
       <ProfileSection {...props} />
+      <FeedbackSection {...props} />
       <SupportSection {...props} />
       <StatusCard state={props.state} />
       <LegalSections />

@@ -57,9 +57,24 @@
     <title>Christmas Kingdom: Eternal Winter — Invite-Only Beta MMORPG</title>
     <script src="./src/main.tsx" type="module"></script>
   </head>
-  <body>
+  <body style="margin:0;background:#071a24">
     <div
       data-generated-space-root=""
-    ></div>
+    >
+      <!-- Instant splash: painted by the browser before the game bundle
+           downloads/parses, so opening the game never shows a blank page
+           on slower connections. React replaces this on first render. -->
+      <div style="display:flex;min-height:100dvh;flex-direction:column;align-items:center;justify-content:center;gap:12px;background:#071a24;color:#f4fbf7;font-family:Georgia,'Times New Roman',serif;text-align:center;padding:24px;box-sizing:border-box">
+        <div style="font-size:44px;line-height:1" aria-hidden="true">⭐</div>
+        <div style="font-size:30px;font-weight:900;color:#f2b63c">Christmas Kingdom</div>
+        <div style="font-family:system-ui,sans-serif;font-size:13px;font-weight:600;letter-spacing:0.3em;color:rgba(209,250,229,0.85)">ETERNAL WINTER</div>
+        <div style="font-family:system-ui,sans-serif;font-size:14px;color:rgba(255,255,255,0.72)">Raising the aurora… first load can take a few seconds.</div>
+      </div>
+    </div>
+    <noscript>
+      <p style="color:#f4fbf7;background:#071a24;font-family:system-ui,sans-serif;padding:24px;text-align:center">
+        Christmas Kingdom needs JavaScript enabled to play. Please enable it and reopen the game.
+      </p>
+    </noscript>
   </body>
 </html>

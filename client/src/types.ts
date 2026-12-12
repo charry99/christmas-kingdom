@@ -383,6 +383,11 @@ export interface Phase8State {
   releaseNotes: { version: string; date: string; notes: string[] }[];
   payments: string;
   myTickets: SupportTicket[];
+  myFeedback: {
+    id: string; category: string; satisfaction: number;
+    visualRating: number | null; performanceRating: number | null;
+    message: string; device: string; status: string; createdAt: string;
+  }[];
 }
 
 // ---- Kingdom 2.0 expansion ----

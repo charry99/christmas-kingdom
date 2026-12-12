@@ -67,6 +67,12 @@ import {
   parseGmState, pruneGmState, redactSecrets, summarizeSupport,
   type GmAnswer, type GmState, type NpcTopic,
 } from "./gamemaster";
+import {
+  ATTESTATION_IDS, ATTESTATION_LABELS, FEEDBACK_CATEGORIES, FEEDBACK_CATEGORY_LABELS,
+  FEEDBACK_DEVICES, FEEDBACK_STATUSES, evaluateGate, parseReleaseGateState,
+  pruneReleaseGateState, summarizeFeedback,
+  type ReleaseGateState,
+} from "./releasegate";
 
 const result = z.object({
   ok: z.boolean(),
@@ -379,6 +385,12 @@ const PERMISSIONS: Record<string, StaffRole[]> = {
   // assistant itself is read-only for every player.
   gamemaster_view: ALL_STAFF,
   gamemaster_events: ["game_admin", "event_manager"],
+  // Global Beta release gate: all staff may read the gate/feedback summary;
+  // recording attestations needs Game Administrator (Super Admin implicit);
+  // feedback triage follows support/moderation roles.
+  release_gate_view: ALL_STAFF,
+  release_gate_manage: ["game_admin"],
+  feedback_manage: ["game_admin", "moderator", "support_agent"],
 };
 function can(role: StaffRole | null, permission: string): boolean {
   if (!role) return false;
@@ -421,8 +433,15 @@ async function worldConfig(db: Db): Promise<WorldConfig> {
 // required), "open" (public beta), "closed" (no new accounts). The Super
 // Admin switches modes in the command center; public registration never
 // opens by itself.
-export const BETA_VERSION = "Beta 0.13.0 · AI Game Master";
+export const BETA_VERSION = "Beta 0.14.0 · Global Beta validation";
 export const RELEASE_NOTES = [
+  { version: "Global Beta validation · Beta 0.14.0", date: "2026-12-12", notes: [
+    "Release freeze: no new gameplay systems. This update adds validation, player feedback and an honest release gate.",
+    "Player feedback (Settings → Player feedback): rate gameplay satisfaction, visual quality and performance, report bugs, request features, or tell us about a purchase experience. You can delete your own feedback; staff see aggregates and triage entries, never your password or recovery code.",
+    "Staff Release Gate (Admin → Release Gate): READY / CONDITIONAL / BLOCKED computed from real records — integrity, verified backup + restore test, attested human testers, payments, registration mode, mobile/load/recovery evidence, feedback sample, support queues and operating costs. Unknown evidence never counts as a pass.",
+    "Global Beta 1.0 is BLOCKED until at least 10 real human testers complete the test plan and a verified backup passes its restore test. Controlled invite-only testing continues; automated accounts never count as human testers.",
+    "Registration stays invite-only; payments stay disabled; real-money revenue $0. Existing accounts, heroes and SNOW GOLD are untouched.",
+  ] },
   { version: "AI Game Master · Beta 0.13.0", date: "2026-12-12", notes: [
     "Game Master assistant (Kingdom Menu → Game Master, key H): quest guidance, build recommendations, crafting instructions, dungeon preparation, boss strategy, item finder and new-player help — answered from the real game catalogs and your hero's own progress.",
     "Smart NPCs: talk to any kingdom character about quests, tips and their role; dialogue adapts to your level, class and progress. Quest requirements and rewards are unchanged.",
@@ -727,6 +746,171 @@ function gmLog(state: GmState, accountId: number, kind: string, intent: string, 
     at: Date.now(), accountId, kind, intent,
     summary: redactSecrets(summary).slice(0, 240),
   });
+}
+// ---- Global Beta release gate helpers (Beta 0.14.0, no migration) ----
+// Feedback + staff attestations live in one bounded settings JSON key.
+// The gate itself is computed from real rows every time it is read; no
+// stored "READY" flag exists to go stale or be flipped without evidence.
+const RELEASE_GATE_SETTING_KEY = "release_gate_state_v1";
+async function loadReleaseGate(db: Db): Promise<ReleaseGateState> {
+  return parseReleaseGateState(await getSetting(db, RELEASE_GATE_SETTING_KEY));
+}
+async function saveReleaseGate(db: Db, state: ReleaseGateState) {
+  await setSetting(db, RELEASE_GATE_SETTING_KEY,
+    JSON.stringify(pruneReleaseGateState(state)));
+}
+async function releaseGatePayload(db: Db, role: StaffRole) {
+  const now = Date.now();
+  const state = await loadReleaseGate(db);
+  const integrity = await integrityReport(db);
+  const accountRows = await db.select().from(schema.accounts);
+  const charRows = await db.select().from(schema.characters);
+  const backupRows = await db.select().from(schema.backupRecords)
+    .orderBy(desc(schema.backupRecords.id));
+  const ticketRows = await db.select().from(schema.supportTickets);
+  const reportRows = await db.select().from(schema.playerReports);
+  const ledgerRows = await db.select().from(schema.ledger);
+  const claimRows = await db.select().from(schema.rewardClaims);
+  const marketRows = await db.select().from(schema.marketTransactions);
+  const purchaseRows = await db.select().from(schema.purchases);
+  const sessionRows = await db.select().from(schema.sessions);
+  const securityRows = await db.select().from(schema.securityEvents)
+    .orderBy(desc(schema.securityEvents.id)).limit(500);
+  const sponsorRows = await db.select().from(schema.sponsorships);
+  const paymentRows = (await db.select().from(schema.sponsorPayments))
+    .filter((pp) => sponsorRows.some((sp) => sp.id === pp.sponsorId));
+  const expenses = await loadExpenses(db);
+  const balances = charRows.map((c) =>
+    normalizeCharacter(JSON.parse(c.state) as CharState).gold);
+  const circulation = balances.reduce((s, v) => s + v, 0);
+  const since7 = now - 7 * 24 * 3600_000;
+  const earned7 = ledgerRows.filter((l) => l.amount > 0 && l.createdAt.getTime() >= since7)
+    .reduce((s, l) => s + l.amount, 0);
+  const spent7 = ledgerRows.filter((l) => l.amount < 0 && l.createdAt.getTime() >= since7)
+    .reduce((s, l) => s - l.amount, 0);
+  const claimKeys = new Map<string, number>();
+  for (const cl of claimRows) {
+    const k = `${cl.accountId}:${cl.claimKey}`;
+    claimKeys.set(k, (claimKeys.get(k) ?? 0) + 1);
+  }
+  const feedbackSummary = summarizeFeedback(state.feedback);
+  const att = state.attestations;
+  const gate = evaluateGate({
+    integrityHealthy: integrity.healthy,
+    integrityDetail: integrity.checks.filter((ch) => !ch.ok)
+      .map((ch) => `${ch.check}: ${ch.detail}`).join("; ")
+      || `All ${integrity.checks.length} integrity checks pass (ledger reconciles, claims unique, no orphans/negative balances).`,
+    betaMode: await betaMode(db),
+    paymentsEnabled: PAYMENTS_ENABLED,
+    verifiedBackup: backupRows.some((b) => b.verified === 1),
+    restoreTested: backupRows.some((b) => b.verified === 1 && b.restoreTestedAt !== null
+      && /pass|ok|success/i.test(b.restoreResult)),
+    humanTesters: att.human_testers?.done ? att.human_testers.count : null,
+    mobilePlaytest: att.mobile_playtest?.done === true,
+    loadTest: att.load_test?.done === true,
+    recoveryDrill: att.recovery_drill?.done === true,
+    operatingCostsReviewed: att.operating_costs_reviewed?.done === true,
+    expenseRows: expenses.length,
+    feedbackUniquePlayers: feedbackSummary.uniquePlayers,
+    openTickets: ticketRows.filter((t) => t.status === "open" || t.status === "in_progress").length,
+    openReports: reportRows.filter((r) => r.status === "open").length,
+    superAdmins: accountRows.filter((a) => staffRole(a) === "super_admin").length,
+    staffAccounts: accountRows.filter((a) => staffRole(a) !== null).length,
+    accounts: accountRows.length,
+    heroes: charRows.length,
+  });
+  const revenueByCurrency: Record<string, number> = {};
+  for (const pp of paymentRows) {
+    revenueByCurrency[pp.currency] = (revenueByCurrency[pp.currency] ?? 0) + pp.amountMinor;
+  }
+  const expensesByCurrency: Record<string, number> = {};
+  const expensesByCategory: Record<string, number> = {};
+  for (const e of expenses) {
+    expensesByCurrency[e.currency] = (expensesByCurrency[e.currency] ?? 0) + e.amountMinor;
+    expensesByCategory[e.category] = (expensesByCategory[e.category] ?? 0) + e.amountMinor;
+  }
+  const security7d: Record<string, number> = {};
+  for (const e of securityRows) {
+    if (now - e.createdAt.getTime() < 7 * 24 * 3600_000) {
+      security7d[e.kind] = (security7d[e.kind] ?? 0) + 1;
+    }
+  }
+  const canManage = can(role, "release_gate_manage");
+  const canFeedback = can(role, "feedback_manage");
+  return {
+    version: BETA_VERSION,
+    gate,
+    attestations: ATTESTATION_IDS.map((id) => {
+      const a = att[id];
+      return {
+        id, label: ATTESTATION_LABELS[id],
+        done: a?.done === true,
+        count: a?.count ?? null,
+        note: a?.note ?? "",
+        byName: a?.byName ?? "",
+        at: a?.at ? new Date(a.at).toISOString() : null,
+      };
+    }),
+    canManage, canFeedback,
+    feedback: {
+      summary: feedbackSummary,
+      categoryLabels: FEEDBACK_CATEGORY_LABELS,
+      // Staff triage list (newest first). No credentials, no contact data;
+      // hero name only so staff can follow up in-game.
+      entries: canFeedback
+        ? [...state.feedback].sort((a, b) => b.at - a.at).slice(0, 100)
+          .map((e) => ({ ...e, at: new Date(e.at).toISOString(),
+            updatedAt: new Date(e.updatedAt).toISOString() }))
+        : [],
+    },
+    economy: {
+      circulation, heroes: charRows.length,
+      earnedTotal: ledgerRows.filter((l) => l.amount > 0).reduce((s, l) => s + l.amount, 0),
+      spentTotal: ledgerRows.filter((l) => l.amount < 0).reduce((s, l) => s - l.amount, 0),
+      earned7, spent7, net7: earned7 - spent7,
+      inflation7dPct: circulation > 0
+        ? Math.round(((earned7 - spent7) / circulation) * 1000) / 10 : 0,
+      ledgerRows: ledgerRows.length,
+      duplicateClaimKeys: [...claimKeys.values()].filter((n) => n > 1).length,
+      claims: claimRows.length,
+      marketCompleted: marketRows.filter((t) => t.status === "completed").length,
+      marketReversed: marketRows.filter((t) => t.status === "reversed").length,
+      marketVolume: marketRows.filter((t) => t.status === "completed")
+        .reduce((s, t) => s + t.price, 0),
+      marketFeesBurned: marketRows.filter((t) => t.status === "completed")
+        .reduce((s, t) => s + t.fee, 0),
+      purchasesCompleted: purchaseRows.filter((pp) => pp.status === "completed").length,
+      purchasesReversed: purchaseRows.filter((pp) => pp.status === "reversed").length,
+      purchaseGold: purchaseRows.filter((pp) => pp.status === "completed")
+        .reduce((s, pp) => s + pp.priceGold, 0),
+    },
+    security: {
+      betaMode: await betaMode(db),
+      paymentsEnabled: PAYMENTS_ENABLED,
+      staffAccounts: accountRows.filter((a) => staffRole(a) !== null).length,
+      superAdmins: accountRows.filter((a) => staffRole(a) === "super_admin").length,
+      activeSessions: sessionRows.filter((s) => s.expiresAt.getTime() > now).length,
+      expiredSessions: sessionRows.filter((s) => s.expiresAt.getTime() <= now).length,
+      events7d: security7d,
+      backups: backupRows.length,
+      verifiedBackups: backupRows.filter((b) => b.verified === 1).length,
+      latestBackupAt: backupRows[0]?.createdAt.toISOString() ?? null,
+    },
+    costs: {
+      revenue: Object.entries(revenueByCurrency)
+        .map(([currency, minor]) => ({ currency, amount: minor / 100 })),
+      expenses: Object.entries(expensesByCurrency)
+        .map(([currency, minor]) => ({ currency, amount: minor / 100 })),
+      expensesByCategory,
+      expenseRows: expenses.length,
+      paymentFees: 0,
+      note: paymentRows.length === 0 && expenses.length === 0
+        ? "Verified revenue $0 and no expenses recorded yet. Recorded $0 expenses do not prove hosting/domain/support are free — record real bills in Admin → Business."
+        : "Revenue is verified sponsorship payments only; payment fees are $0 while no provider is connected. Net profit is revenue minus recorded expenses per currency (Admin → Business).",
+    },
+    integrity,
+    api: apiMetrics(),
+  };
 }
 // Common-answer cache (process-local, bounded, 5-minute TTL). The key is a
 // context fingerprint, so a cached answer is only reused when the hero
@@ -1552,7 +1736,7 @@ async function fullState(ctx: Ctx, account: Account | null) {
         me: null,
       },
       phase7: { maintenance: wcfg.maintenance, maintenanceMessage: wcfg.maintenanceMessage, customEvents: [] },
-      phase8: { ...(await betaStatus(db)), myTickets: [] },
+      phase8: { ...(await betaStatus(db)), myTickets: [], myFeedback: [] },
       legacyAvailable: legacy.length > 0 && acctCount === 0,
       accountCount: acctCount,
     };
@@ -1760,6 +1944,13 @@ async function fullState(ctx: Ctx, account: Account | null) {
   };
   const mySessions = await db.select().from(schema.sessions)
     .where(eq(schema.sessions.accountId, account.id));
+  const myFeedback = (await loadReleaseGate(db)).feedback
+    .filter((e) => e.accountId === account.id)
+    .sort((a, b) => b.at - a.at).slice(0, 20)
+    .map((e) => ({ id: e.id, category: e.category, satisfaction: e.satisfaction,
+      visualRating: e.visualRating, performanceRating: e.performanceRating,
+      message: e.message, device: e.device, status: e.status,
+      createdAt: new Date(e.at).toISOString() }));
   const myTickets = (await db.select().from(schema.supportTickets)
     .where(eq(schema.supportTickets.accountId, account.id))
     .orderBy(desc(schema.supportTickets.id)).limit(20))
@@ -2029,7 +2220,7 @@ async function fullState(ctx: Ctx, account: Account | null) {
         });
       })(),
     },
-    phase8: { ...(await betaStatus(db)), myTickets },
+    phase8: { ...(await betaStatus(db)), myTickets, myFeedback },
     expansion: char ? await expansionPublicState(db, account, char.st, parsed) : null,
     growth,
     launch: publicLaunch(await loadLaunch(db), claimedKeys),
@@ -4060,6 +4251,11 @@ export const Actions = {
           eq(schema.guildInvites.fromId, account.id), eq(schema.guildInvites.toId, account.id)));
         await db.delete(schema.arenaQueue).where(eq(schema.arenaQueue.accountId, account.id));
         await db.delete(schema.supportTickets).where(eq(schema.supportTickets.accountId, account.id));
+        const rgState = await loadReleaseGate(db);
+        if (rgState.feedback.some((e) => e.accountId === account.id)) {
+          rgState.feedback = rgState.feedback.filter((e) => e.accountId !== account.id);
+          await saveReleaseGate(db, rgState);
+        }
         await db.delete(schema.processedRequests).where(eq(schema.processedRequests.accountId, account.id));
         const myPartyRow = await partyOf(db, account.id);
         await db.delete(schema.partyMembers).where(eq(schema.partyMembers.accountId, account.id));
@@ -6526,6 +6722,67 @@ export const Actions = {
     },
   }),
 
+  playerFeedback: defineAction({
+    description: "Player feedback for the Global Beta: rate gameplay satisfaction, visual quality and performance (1-5), and send a bug report, feature request or purchase-experience note. Feedback is private to staff triage (aggregates plus your hero name for follow-up), credentials are redacted before storage, you can delete your own entries, and deleting your account removes them. Never include your password or recovery code.",
+    request: z.object({
+      ...auth,
+      action: z.enum(["submit", "delete"]),
+      category: z.enum(FEEDBACK_CATEGORIES).optional(),
+      satisfaction: z.number().int().min(1).max(5).optional(),
+      visualRating: z.number().int().min(1).max(5).optional(),
+      performanceRating: z.number().int().min(1).max(5).optional(),
+      message: z.string().trim().max(1000).optional(),
+      device: z.enum(FEEDBACK_DEVICES).optional(),
+      feedbackId: z.string().max(60).optional(),
+    }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "playerFeedback", async (db, account) => {
+        const state = await loadReleaseGate(db);
+        if (args.action === "delete") {
+          const before = state.feedback.length;
+          state.feedback = state.feedback.filter(
+            (e) => !(e.id === args.feedbackId && e.accountId === account.id));
+          if (state.feedback.length === before) {
+            return { ok: false, message: "Feedback entry not found." };
+          }
+          await saveReleaseGate(db, state);
+          return { ok: true, message: "Your feedback entry was deleted." };
+        }
+        if (!args.category || !args.satisfaction) {
+          return { ok: false, message: "Pick a feedback type and a satisfaction rating (1-5)." };
+        }
+        const dayAgo = Date.now() - 24 * 3600_000;
+        const mineToday = state.feedback.filter(
+          (e) => e.accountId === account.id && e.at >= dayAgo).length;
+        if (mineToday >= 3) {
+          return { ok: false, message: "You have sent 3 feedback entries in the last day — thank you! Staff read every one; please add more tomorrow." };
+        }
+        const hero = await loadChar(db, account.id);
+        const now = Date.now();
+        state.feedback.push({
+          id: `fb_${randomHex(8)}`,
+          accountId: account.id,
+          heroName: hero?.st.name ?? account.username,
+          category: args.category,
+          satisfaction: args.satisfaction,
+          visualRating: args.visualRating ?? null,
+          performanceRating: args.performanceRating ?? null,
+          message: redactSecrets(args.message ?? "").slice(0, 1000),
+          device: args.device ?? "unknown",
+          status: "new",
+          staffNote: "",
+          at: now,
+          updatedAt: now,
+        });
+        await saveReleaseGate(db, state);
+        await audit(db, account.id, "player_feedback",
+          `${args.category} satisfaction ${args.satisfaction}/5`);
+        return { ok: true, message: "Thank you! Your feedback was recorded for the beta team. It directly shapes the Global Beta release decision." };
+      });
+    },
+  }),
+
   growthPublic: defineAction({
     description: "Public growth endpoints for logged-out visitors: check a referral code (shows the inviting hero's public name), request a beta invite, or record one anonymous landing visit for launch analytics (hashed session key, no trackers). Registration itself stays invite-only — requesting an invite never grants instant access.",
     request: z.object({
@@ -7754,6 +8011,97 @@ export const Actions = {
         return { ok: true, message: answer.title, noState: true };
       });
       return { ...out, gm: extra.gm ?? null };
+    },
+  }),
+
+  releaseGate: defineAction({
+    description: "Staff-only Global Beta 1.0 release gate: READY / CONDITIONAL / BLOCKED computed from real records (integrity, verified backup + restore test, attested human testers, payments, registration mode, mobile/load/recovery evidence, feedback sample, support queues, operating costs), plus economy validation, security summary, cost summary, API timings and player-feedback aggregates/triage. Recording an attestation requires Game Administrator and an evidence note; automated accounts never count as human testers and unknown evidence never counts as a pass.",
+    request: z.object({
+      ...auth,
+      action: z.enum(["view", "attest", "feedback_update"]),
+      attestationId: z.enum(ATTESTATION_IDS).optional(),
+      done: z.boolean().optional(),
+      count: z.number().int().min(0).max(100000).optional(),
+      note: z.string().trim().max(500).optional(),
+      feedbackId: z.string().max(60).optional(),
+      feedbackStatus: z.enum(FEEDBACK_STATUSES).optional(),
+      staffNote: z.string().trim().max(500).optional(),
+    }),
+    response: z.object({
+      ok: z.boolean(), message: z.string(), state: z.any().nullable(),
+      sessionToken: z.string().nullable().optional(),
+      recoveryCode: z.string().nullable().optional(),
+      gate: z.any().nullable(),
+    }),
+    async handler(ctx, args) {
+      let extra: Record<string, unknown> = {};
+      const out = await guard(ctx, args, "releaseGate", async (db, account) => {
+        const role = staffRole(account);
+        if (!role || !can(role, "release_gate_view")) {
+          await audit(db, account.id, "admin_denied",
+            `${account.username} (${role ?? "player"}) tried releaseGate without release_gate_view`);
+          await securityEvent(db, account.id, "admin_denied",
+            `${account.username} (${role ?? "player"}) tried releaseGate`);
+          return { ok: false, adminDenied: true, noState: true,
+            message: "The release gate is staff-only. This attempt was logged." };
+        }
+        if (args.action === "attest") {
+          if (!can(role, "release_gate_manage")) {
+            return { ok: false, noState: true,
+              message: "Recording a release attestation needs Game Administrator or Super Admin." };
+          }
+          if (!args.attestationId) {
+            return { ok: false, noState: true, message: "Choose which attestation to record." };
+          }
+          const done = args.done === true;
+          const note = redactSecrets(args.note ?? "").trim();
+          if (done && note.length < 10) {
+            return { ok: false, noState: true,
+              message: "An attestation needs an evidence note (10+ characters): who tested, when, and where the results are recorded." };
+          }
+          if (done && args.attestationId === "human_testers"
+            && (args.count === undefined || args.count < 0)) {
+            return { ok: false, noState: true,
+              message: "Enter the true number of real human testers. Automated accounts never count." };
+          }
+          const state = await loadReleaseGate(db);
+          state.attestations[args.attestationId] = {
+            done,
+            count: args.attestationId === "human_testers" ? (args.count ?? null) : null,
+            note, by: account.id, byName: account.username, at: Date.now(),
+          };
+          await saveReleaseGate(db, state);
+          await audit(db, account.id, "release_attestation",
+            `${args.attestationId} done=${done} count=${args.count ?? "-"}: ${note.slice(0, 160)}`);
+          extra.gate = await releaseGatePayload(db, role);
+          return { ok: true, noState: true,
+            message: done
+              ? `Attestation recorded: ${ATTESTATION_LABELS[args.attestationId]}. The gate has been recomputed from evidence.`
+              : `Attestation cleared: ${ATTESTATION_LABELS[args.attestationId]}.` };
+        }
+        if (args.action === "feedback_update") {
+          if (!can(role, "feedback_manage")) {
+            return { ok: false, noState: true,
+              message: "Feedback triage needs Moderator, Support Agent, Game Administrator or Super Admin." };
+          }
+          const state = await loadReleaseGate(db);
+          const entry = state.feedback.find((e) => e.id === args.feedbackId);
+          if (!entry) return { ok: false, noState: true, message: "Feedback entry not found." };
+          if (args.feedbackStatus) entry.status = args.feedbackStatus;
+          if (args.staffNote !== undefined) {
+            entry.staffNote = redactSecrets(args.staffNote).slice(0, 500);
+          }
+          entry.updatedAt = Date.now();
+          await saveReleaseGate(db, state);
+          await audit(db, account.id, "feedback_triage",
+            `${entry.id} -> ${entry.status}`);
+          extra.gate = await releaseGatePayload(db, role);
+          return { ok: true, noState: true, message: `Feedback marked ${entry.status}.` };
+        }
+        extra.gate = await releaseGatePayload(db, role);
+        return { ok: true, noState: true, message: "" };
+      });
+      return { ...out, gate: extra.gate ?? null };
     },
   }),
 
