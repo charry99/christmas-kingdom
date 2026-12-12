@@ -271,3 +271,18 @@ on-device in localStorage (`ck-graphics-quality`), never on the server.
 Admin backup could not be created by the builder (staff session required;
 owner holds the Super Admin credentials) — owner to create/verify and record
 the checksum. Full detail: PREMIUM-PHASE1-REPORT.md.
+
+# Data Plan — AI Game Master System (2026-12-12, Beta 0.13.0)
+Deterministic in-server engine (`server/src/gamemaster.ts`, pure logic):
+no paid AI APIs, no external model service, no network calls, no new
+external data sources. Answers derive from existing catalogs (game.ts,
+expansion.ts), merged quest/NPC catalogs, and the asking hero's own state.
+New persisted state: settings JSON `gamemaster_state_v1` (event proposals
+≤30, redacted recommendation log ≤200, usage counters) — no schema
+migration while the verified admin backup is pending. Consequential writes
+only via explicit human action: player-sent support tickets (existing
+support_tickets + live-ops meta) and staff-approved event proposals
+(existing custom_events, capped once-only claims). Dashboard aggregates
+verified rows for staff only. Docs: AI-GAME-MASTER-ARCHITECTURE.md,
+AI-NPC-SYSTEM-REPORT.md, AI-EVENT-ENGINE-REPORT.md, AI-SECURITY-REPORT.md,
+AI-GAME-MASTER-QA.md.

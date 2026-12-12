@@ -16,7 +16,7 @@ const isStaff = (role: string | undefined | null) => !!role && STAFF_ROLES.inclu
 
 export type Panel = "bag" | "quests" | "skills" | "craft" | "shop" | "events" | "map" | "chat" | "people" | "leaders" | "admin" | "more" | "workshop" | "arena"
   | "character" | "equipment" | "dungeon" | "boss" | "guild" | "friends" | "market" | "cosmetics" | "achievements" | "settings" | "plus"
-  | "growth" | "community" | "expansion" | null;
+  | "growth" | "community" | "expansion" | "gamemaster" | null;
 export interface AdminData {
   earned: number; spent: number; transactions: number; backup?: unknown; financial?: unknown;
   // Phase 7 command-center sections (permission-filtered on the server)
@@ -38,7 +38,7 @@ export interface AdminData {
   audit: { id: number; action: string; detail: string; at: string }[];
   players: { accountId: number; username: string; role: string; disabled: boolean; hero: string | null; gold: number | null; totalLevel: number | null; quests: number | null; createdAt: string; lastLoginAt: string | null }[];
 }
-export interface RunResult { ok: boolean; message: string; state: unknown; sessionToken?: string | null; recoveryCode?: string | null; mp?: unknown }
+export interface RunResult { ok: boolean; message: string; state: unknown; sessionToken?: string | null; recoveryCode?: string | null; mp?: unknown; gm?: unknown }
 export type RunFn = (p: Promise<RunResult>) => Promise<RunResult | null>;
 
 interface Toast { id: number; text: string; ok: boolean }
@@ -56,6 +56,7 @@ const PANEL_TITLES: Record<string, string> = {
   plus: "Kingdom Plus · Guide, Membership & Season Pass",
   growth: "Invite & Rewards", community: "Community Hub",
   expansion: "Kingdom 2.0 — Classes, Dungeons & Endgame",
+  gamemaster: "Game Master — Assistant, NPCs & Support",
 };
 const PANEL_ICONS: Record<string, IconName> = {
   bag: "bag", quests: "scroll", skills: "chart", character: "user", equipment: "shield",
@@ -64,6 +65,7 @@ const PANEL_ICONS: Record<string, IconName> = {
   arena: "snowball", craft: "hammer", shop: "shop", events: "tree", map: "map",
   chat: "chat", people: "people", leaders: "trophy", admin: "wrench", more: "menu",
   growth: "gift", community: "globe", plus: "crown", expansion: "sparkle",
+  gamemaster: "sparkle",
 };
 
 export function App() {
@@ -260,6 +262,7 @@ export function App() {
     } else if (npc) {
       goTo(npc.x, Math.min(13, npc.y + 1), () => {
         toast(`${npc.name}: ${npc.line}`);
+        try { localStorage.setItem("ck-gm-npc", npc.id); } catch { /* session only */ }
         if (["merchant", "banker", "smith"].includes(npc.id)) setPanel("shop");
         else if (["santa", "questmaster"].includes(npc.id)) setPanel("quests");
         else if (npc.id === "elf") setPanel("craft");
@@ -270,6 +273,7 @@ export function App() {
         else if (npc.id === "innkeeper") setPanel("bag");
         else if (npc.id === "dungeon_keeper") setPanel("dungeon");
         else if (["queen", "ranger", "foreman", "miner"].includes(npc.id)) setPanel("boss");
+        else setPanel("gamemaster");
       });
     } else {
       goTo(x, y);
@@ -287,7 +291,7 @@ export function App() {
         b: "bag", i: "bag", c: "character", e: "equipment", k: "skills", q: "quests",
         m: "map", g: "guild", f: "friends", p: "people", t: "chat", l: "leaders",
         j: "achievements", u: "dungeon", y: "boss", v: "plus",
-        r: "growth", n: "community", x: "expansion",
+        r: "growth", n: "community", x: "expansion", h: "gamemaster",
       };
       if (shortcuts[k]) { e.preventDefault(); setPanel(panel === shortcuts[k] ? null : shortcuts[k]); return; }
       if (k === "1" || k === "2" || k === "3" || k === "4") {
@@ -2113,6 +2117,7 @@ function Panels(props: PanelProps) {
     case "growth": return <GrowthPanel {...props} />;
     case "community": return <CommunityPanel {...props} />;
     case "expansion": return <ExpansionPanel {...props} />;
+    case "gamemaster": return <GameMasterPanel {...props} />;
     case "more": return <MorePanel {...props} />;
     default: return null;
   }
@@ -7790,6 +7795,7 @@ const MENU_GROUPS: [string, [Panel, IconName, string, string][]][] = [
     ["character", "user", "Character", "C"], ["equipment", "shield", "Equipment", "E"],
     ["bag", "bag", "Backpack", "B"], ["skills", "chart", "Skills", "K"],
     ["quests", "scroll", "Quest Journal", "Q"], ["achievements", "medal", "Achievements", "J"],
+    ["gamemaster", "sparkle", "Game Master", "H"],
   ]],
   ["World", [
     ["map", "map", "World Map", "M"], ["expansion", "sparkle", "Kingdom 2.0", "X"],
@@ -8393,6 +8399,536 @@ function ExpansionPanel(props: PanelProps) {
             <button className="mt-2 rounded-full bg-white/15 px-4 py-2 font-bold" onClick={() => setPanel("craft")}>Open Crafting</button>
           </div>
         </div>
+      )}
+    </div>
+  );
+}
+
+// ---- AI Game Master panel (Beta 0.13.0): assistant, smart NPCs, support,
+// and the staff dashboard. The engine is deterministic and read-only; this
+// panel only sends questions and renders grounded answers.
+type GmRec = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+const GM_SUGGESTION_CHIPS = [
+  "What quest should I do next?",
+  "Recommend a build for my hero",
+  "How do I craft a Wrapped Gift?",
+  "Am I ready for the Royal Dungeon?",
+  "How do I beat the Ice Dragon?",
+  "Where do I find starwood?",
+  "I just started — what do I do first?",
+  "How do I earn SNOW GOLD?",
+];
+const GM_TOPICS: [string, string][] = [
+  ["greeting", "Greet"], ["quest", "Quest hint"], ["tip", "Ask for a tip"],
+  ["role", "Who are you?"], ["farewell", "Farewell"],
+];
+
+function GmAnswerCard({ answer, onAsk, onPanel, onEscalate, busy }: {
+  answer: GmRec;
+  onAsk: (q: string) => void;
+  onPanel: (p: Panel) => void;
+  onEscalate?: () => void;
+  busy: boolean;
+}) {
+  return (
+    <div className="ck-card rounded-3xl p-4">
+      <h3 className="flex items-center gap-2 font-serif text-base font-black text-amber-200">
+        <Icon name="sparkle" size={18} /> {answer.title}
+      </h3>
+      {(answer.body ?? []).map((line: string, i: number) => (
+        <p key={i} className="mt-1.5 text-sm leading-relaxed text-white/85">{line}</p>
+      ))}
+      {(answer.bullets ?? []).length > 0 && (
+        <ul className="mt-2 flex flex-col gap-1.5">
+          {(answer.bullets as string[]).map((b, i) => (
+            <li key={i} className="flex gap-2 text-sm leading-relaxed text-white/80">
+              <span className="mt-0.5 shrink-0 text-amber-300" aria-hidden>✦</span>
+              <span>{b}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      {(answer.sources ?? []).length > 0 && (
+        <p className="mt-2.5 text-[11px] text-white/45">
+          Based on: {(answer.sources as string[]).join(" · ")}
+        </p>
+      )}
+      <div className="mt-3 flex flex-wrap gap-1.5">
+        {answer.panel && (
+          <button className="ck-btn-primary rounded-full px-4 py-2 text-sm font-black"
+            aria-label={`Open ${PANEL_TITLES[answer.panel] ?? answer.panel} panel`}
+            onClick={() => onPanel(answer.panel as Panel)}>
+            Open {PANEL_TITLES[answer.panel] ?? answer.panel}
+          </button>
+        )}
+        {answer.escalate && onEscalate && (
+          <button className="rounded-full bg-red-700 px-4 py-2 text-sm font-black disabled:opacity-40"
+            disabled={busy} aria-label="Send this to a human administrator"
+            onClick={onEscalate}>
+            Send to staff
+          </button>
+        )}
+        {(answer.suggestions ?? []).map((s: string) => (
+          <button key={s} className={smallBtn} disabled={busy}
+            aria-label={`Ask: ${s}`} onClick={() => onAsk(s)}>{s}</button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function GameMasterPanel(props: PanelProps) {
+  const { state, ch, run, toast, setPanel } = props;
+  const cat = state.catalog;
+  const staff = isStaff(state.account?.role);
+  const [tab, setTab] = useState("assistant");
+  const [enabled, setEnabledState] = useState(() => {
+    try { return localStorage.getItem("ck-gm-enabled") !== "off"; } catch { return true; }
+  });
+  const setEnabled = (b: boolean) => {
+    setEnabledState(b);
+    try { localStorage.setItem("ck-gm-enabled", b ? "on" : "off"); } catch { /* session only */ }
+  };
+  const [question, setQuestion] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [history, setHistory] = useState<{ q: string; answer: GmRec }[]>([]);
+  const npcsHere = cat.npcs.filter((n) => n.world === ch.world);
+  const [npcId, setNpcId] = useState(() => {
+    try {
+      const saved = localStorage.getItem("ck-gm-npc");
+      if (saved && cat.npcs.some((n) => n.id === saved)) return saved;
+    } catch { /* fall through */ }
+    return npcsHere[0]?.id ?? cat.npcs[0]?.id ?? "";
+  });
+  const [dialogue, setDialogue] = useState<GmRec | null>(null);
+  const [supportQ, setSupportQ] = useState("");
+  const [supportAnswer, setSupportAnswer] = useState<GmRec | null>(null);
+  const [supportSummary, setSupportSummary] = useState<GmRec | null>(null);
+  const [dash, setDash] = useState<GmRec | null>(null);
+  const [dashBusy, setDashBusy] = useState(false);
+
+  const ask = async (raw: string) => {
+    const q = raw.trim();
+    if (busy) return;
+    if (!q) { toast("Type a question for the Game Master first.", false); return; }
+    setBusy(true);
+    try {
+      const r = await api.gameMaster({ action: "ask", question: q });
+      const gm = (r as GmRec).gm as GmRec | null;
+      if (r.ok && gm?.answer) {
+        setHistory((h) => [{ q, answer: gm.answer }, ...h].slice(0, 6));
+        setQuestion("");
+      } else toast(r.message, r.ok);
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "The Game Master could not answer.", false);
+    } finally { setBusy(false); }
+  };
+  const talk = async (topic: string) => {
+    if (!npcId || busy) return;
+    setBusy(true);
+    try {
+      const r = await api.gameMaster({ action: "npc", npcId, topic: topic as never });
+      const gm = (r as GmRec).gm as GmRec | null;
+      if (r.ok && gm?.dialogue) setDialogue(gm.dialogue);
+      else toast(r.message, r.ok);
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "That character could not reply.", false);
+    } finally { setBusy(false); }
+  };
+  const askSupport = async () => {
+    const q = supportQ.trim();
+    if (busy) return;
+    if (!q) { toast("Describe the problem first, then ask the support assistant.", false); return; }
+    setBusy(true);
+    try {
+      const r = await api.gameMaster({ action: "support_ask", question: q });
+      const gm = (r as GmRec).gm as GmRec | null;
+      if (r.ok && gm?.answer) {
+        setSupportAnswer(gm.answer);
+        setSupportSummary(gm.summary ?? null);
+      } else toast(r.message, r.ok);
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "Support assistant unavailable.", false);
+    } finally { setBusy(false); }
+  };
+  const escalate = async (text: string) => {
+    if (busy) return;
+    if (!text.trim()) { toast("Describe the problem first, then send it to staff.", false); return; }
+    setBusy(true);
+    try {
+      const r = await run(api.gameMaster({ action: "support_escalate", question: text.trim() }));
+      if (r?.ok) { setSupportQ(""); setSupportAnswer(null); setSupportSummary(null); }
+    } finally { setBusy(false); }
+  };
+  const loadDash = useCallback(async () => {
+    setDashBusy(true);
+    try {
+      const r = await api.gameMaster({ action: "dashboard" });
+      const gm = (r as GmRec).gm as GmRec | null;
+      if (r.ok && gm?.dashboard) setDash(gm);
+      else toast(r.message, r.ok);
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "Could not load the Game Master dashboard.", false);
+    } finally { setDashBusy(false); }
+  }, [toast]);
+  useEffect(() => {
+    if (tab === "dashboard" && staff && !dash && !dashBusy) void loadDash();
+  }, [tab, staff, dash, dashBusy, loadDash]);
+  const dashAct = async (args: GmRec) => {
+    if (dashBusy) return;
+    setDashBusy(true);
+    try {
+      const r = await run(api.gameMaster(args as never));
+      const gm = (r as GmRec | null)?.gm as GmRec | undefined;
+      if (gm?.dashboard) setDash(gm);
+    } finally { setDashBusy(false); }
+  };
+
+  const tabs: [string, string][] = [
+    ["assistant", "Assistant"], ["npcs", "Smart NPCs"], ["support", "Support"],
+    ...(staff ? [["dashboard", "GM Dashboard"] as [string, string]] : []),
+  ];
+  const npc = cat.npcs.find((n) => n.id === npcId);
+  const d = (dash?.dashboard ?? {}) as GmRec;
+  const totals = (d.totals ?? {}) as GmRec;
+  const trend = (d.activityTrend ?? []) as GmRec[];
+  const trendMax = Math.max(1, ...trend.map((t) => Number(t.activeAccounts) || 0));
+
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="ck-card rounded-3xl p-4">
+        <p className="text-sm leading-relaxed text-white/85">
+          Your in-game Game Master: quest guidance, builds, crafting, dungeon and boss
+          strategy, and support — answered from the kingdom&apos;s real catalogs and{" "}
+          {ch.name}&apos;s own progress. It is a deterministic in-game engine: no paid AI
+          APIs, no external service sees your data, and it can never change your balance,
+          grant rewards or complete quests for you.
+        </p>
+        <button aria-pressed={enabled} aria-label={`Game Master assistant ${enabled ? "on" : "off"}`}
+          onClick={() => setEnabled(!enabled)}
+          className="mt-2.5 rounded-full bg-white/10 px-4 py-2 text-sm font-bold">
+          Assistant {enabled ? "on — tap to turn off" : "off — tap to turn on"}
+        </button>
+      </div>
+      <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="Game Master sections">
+        {tabs.map(([id, label]) => (
+          <button key={id} role="tab" aria-selected={tab === id}
+            aria-label={`Game Master ${label}`}
+            onClick={() => setTab(id)}
+            className={`ck-tab rounded-full px-4 py-2 text-sm font-bold ${tab === id ? "ck-tab-active" : "bg-white/10"}`}>
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {!enabled && tab !== "dashboard" && (
+        <div className="ck-card rounded-3xl p-4 text-sm text-white/80">
+          The assistant is off — gameplay is unaffected. Turn it on above whenever you want guidance.
+        </div>
+      )}
+
+      {enabled && tab === "assistant" && (
+        <>
+          <form className="flex gap-2" onSubmit={(e) => { e.preventDefault(); void ask(question); }}>
+            <label className="sr-only" htmlFor="gm-question">Ask the Game Master</label>
+            <input id="gm-question" {...FIELDS.gameMaster.question}
+              className="ck-input min-w-0 flex-1 rounded-full border border-white/15 bg-black/30 px-4 py-2.5 placeholder:text-white/40"
+              placeholder="Ask about quests, builds, crafting, bosses…"
+              value={question} onChange={(e) => setQuestion(e.target.value)} />
+            <button type="submit" disabled={busy || !question.trim()}
+              aria-label="Ask the Game Master"
+              className="ck-btn-primary shrink-0 rounded-full px-5 py-2.5 font-black disabled:opacity-40">
+              {busy ? "…" : "Ask"}
+            </button>
+          </form>
+          <div className="flex flex-wrap gap-1.5">
+            {GM_SUGGESTION_CHIPS.map((s) => (
+              <button key={s} className={smallBtn} disabled={busy}
+                aria-label={`Ask: ${s}`} onClick={() => void ask(s)}>{s}</button>
+            ))}
+          </div>
+          {history.map((h, i) => (
+            <div key={`${h.q}-${i}`} className="flex flex-col gap-1.5">
+              <p className="self-end rounded-2xl bg-amber-400/20 px-3.5 py-2 text-sm font-semibold text-amber-100">{h.q}</p>
+              <GmAnswerCard answer={h.answer} busy={busy}
+                onAsk={(q) => void ask(q)} onPanel={setPanel}
+                onEscalate={() => void escalate(h.q)} />
+            </div>
+          ))}
+          {history.length === 0 && (
+            <p className="text-center text-sm text-white/55">
+              Tap a question above, or type your own — try naming a quest, item, recipe, dungeon or boss.
+            </p>
+          )}
+        </>
+      )}
+
+      {enabled && tab === "npcs" && (
+        <>
+          <div className="ck-card rounded-3xl p-4">
+            <label className="text-sm font-bold" htmlFor="gm-npc">Talk to a kingdom character</label>
+            <select id="gm-npc" aria-label="Choose a character to talk to"
+              className="ck-input mt-1.5 w-full rounded-2xl border border-white/15 bg-black/40 px-3 py-2.5"
+              value={npcId}
+              onChange={(e) => { setNpcId(e.target.value); setDialogue(null); }}>
+              {npcsHere.length > 0 && (
+                <optgroup label={`Here in ${cat.worlds.find((w) => w.id === ch.world)?.name ?? ch.world}`}>
+                  {npcsHere.map((n) => (
+                    <option key={n.id} value={n.id}>{n.icon} {n.name} — {n.role}</option>
+                  ))}
+                </optgroup>
+              )}
+              <optgroup label="Elsewhere in the kingdom">
+                {cat.npcs.filter((n) => n.world !== ch.world).map((n) => (
+                  <option key={n.id} value={n.id}>
+                    {n.icon} {n.name} — {n.role} ({cat.worlds.find((w) => w.id === n.world)?.name ?? n.world})
+                  </option>
+                ))}
+              </optgroup>
+            </select>
+            {npc && <p className="mt-2 text-sm italic text-white/70">“{npc.line}”</p>}
+            <div className="mt-3 flex flex-wrap gap-1.5">
+              {GM_TOPICS.map(([topic, label]) => (
+                <button key={topic} className={smallBtn} disabled={busy || !npcId}
+                  aria-label={`${label} — talk to ${npc?.name ?? "character"}`}
+                  onClick={() => void talk(topic)}>{label}</button>
+              ))}
+            </div>
+            <p className="mt-2.5 text-[11px] text-white/45">
+              Dialogue adapts to your level, class and progress. It never changes quest
+              requirements or rewards — those stay server-verified in the journal.
+            </p>
+          </div>
+          {dialogue && (
+            <div className="ck-card rounded-3xl p-4">
+              <h3 className="font-serif text-base font-black text-amber-200">
+                {dialogue.npcName} <span className="text-sm font-semibold text-white/60">· {dialogue.role}</span>
+              </h3>
+              {(dialogue.lines as string[]).map((line, i) => (
+                <p key={i} className="mt-1.5 text-sm leading-relaxed text-white/85">{line}</p>
+              ))}
+              {dialogue.panel && (
+                <button className="ck-btn-primary mt-3 rounded-full px-4 py-2 text-sm font-black"
+                  aria-label={`Open ${PANEL_TITLES[dialogue.panel] ?? dialogue.panel} panel`}
+                  onClick={() => setPanel(dialogue.panel as Panel)}>
+                  Open {PANEL_TITLES[dialogue.panel] ?? dialogue.panel}
+                </button>
+              )}
+            </div>
+          )}
+        </>
+      )}
+
+      {enabled && tab === "support" && (
+        <>
+          <div className="ck-card rounded-3xl p-4">
+            <label className="text-sm font-bold" htmlFor="gm-support">Describe your problem</label>
+            <textarea id="gm-support" {...FIELDS.gameMaster.question} rows={4}
+              className="ck-input mt-1.5 w-full rounded-2xl border border-white/15 bg-black/30 px-3.5 py-2.5 placeholder:text-white/40"
+              placeholder="e.g. My quest progress looks wrong, or: I cannot log in…"
+              value={supportQ} onChange={(e) => setSupportQ(e.target.value)} />
+            <p className="mt-1.5 text-[11px] leading-relaxed text-white/50">
+              Never type your password, recovery code or session token — staff will never
+              ask for them, and anything credential-shaped is stripped before a ticket is filed.
+              Account, payment and security issues always go to a human administrator.
+            </p>
+            <div className="mt-2.5 flex flex-wrap gap-1.5">
+              <button className="ck-btn-primary rounded-full px-4 py-2 text-sm font-black disabled:opacity-40"
+                disabled={busy || !supportQ.trim()} aria-label="Ask the support assistant"
+                onClick={() => void askSupport()}>Ask support assistant</button>
+              <button className="rounded-full bg-red-700 px-4 py-2 text-sm font-black disabled:opacity-40"
+                disabled={busy || !supportQ.trim()} aria-label="Send to staff with an assistant summary"
+                onClick={() => void escalate(supportQ)}>Send to staff with summary</button>
+            </div>
+          </div>
+          {supportAnswer && (
+            <GmAnswerCard answer={supportAnswer} busy={busy}
+              onAsk={(q) => { setSupportQ(q); }} onPanel={setPanel}
+              onEscalate={() => void escalate(supportQ)} />
+          )}
+          {supportSummary && (
+            <div className="ck-card rounded-3xl p-4">
+              <h3 className="font-serif text-sm font-black text-amber-200">Ticket summary preview</h3>
+              <p className="mt-1 text-sm text-white/80">
+                {supportSummary.title} · {String(supportSummary.category).replace(/_/g, " ")} · priority {supportSummary.priority}
+              </p>
+              <pre className="mt-1.5 whitespace-pre-wrap text-xs leading-relaxed text-white/65">{supportSummary.summary}</pre>
+            </div>
+          )}
+        </>
+      )}
+
+      {tab === "dashboard" && staff && (
+        <>
+          <div className="flex items-center gap-2">
+            <p className="flex-1 text-sm text-white/70">
+              Verified records only — no fabricated statistics.
+              {d.generatedAt ? ` Generated ${new Date(d.generatedAt).toLocaleString()}.` : ""}
+            </p>
+            <button className={smallBtn} disabled={dashBusy}
+              aria-label="Refresh Game Master dashboard"
+              onClick={() => void loadDash()}>{dashBusy ? "Loading…" : "Refresh"}</button>
+          </div>
+          {!dash && <p className="text-center text-sm text-white/55">Loading dashboard…</p>}
+          {dash && (
+            <>
+              <div className="grid grid-cols-3 gap-2">
+                <Stat label="Accounts" value={totals.accounts ?? 0} />
+                <Stat label="Heroes" value={totals.heroes ?? 0} />
+                <Stat label="Online now" value={totals.onlineNow ?? 0} />
+                <Stat label="Quests done" value={totals.questsDone ?? 0} />
+                <Stat label="Open tickets" value={totals.openTickets ?? 0} />
+                <Stat label="SNOW GOLD in circulation" value={Number(totals.circulation ?? 0).toLocaleString()} />
+              </div>
+              <div className="ck-card rounded-3xl p-4">
+                <h3 className="font-serif font-black text-amber-200">AI recommendations</h3>
+                {((d.recommendations ?? []) as GmRec[]).map((r, i) => (
+                  <p key={i} className="mt-1.5 text-sm leading-relaxed text-white/85">
+                    <strong>{r.severity === "act" ? "🔴" : r.severity === "watch" ? "🟠" : "✦"} {r.title}.</strong> {r.detail}
+                  </p>
+                ))}
+                <p className="mt-2 text-[11px] text-white/45">
+                  Assistant usage: {dash.stats?.asks ?? 0} questions ({dash.stats?.cacheHits ?? 0} cache hits),{" "}
+                  {dash.stats?.npcTalks ?? 0} NPC talks, {dash.stats?.escalations ?? 0} escalations. Every recommendation is logged below.
+                </p>
+              </div>
+              <div className="ck-card rounded-3xl p-4">
+                <h3 className="font-serif font-black text-amber-200">Player activity trend (7 days)</h3>
+                <div className="mt-2 flex flex-col gap-1.5">
+                  {trend.map((t) => (
+                    <div key={t.day} className="flex items-center gap-2 text-xs text-white/75">
+                      <span className="w-20 shrink-0">{t.day}</span>
+                      <span className="h-3 rounded-full bg-amber-400/70"
+                        style={{ width: `${Math.max(3, (Number(t.activeAccounts) / trendMax) * 45)}%` }} aria-hidden />
+                      <span>{t.activeAccounts} active · +{Number(t.goldEarned).toLocaleString()} / −{Number(t.goldSpent).toLocaleString()} gold · {t.claims} claims</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+              <div className="ck-card rounded-3xl p-4">
+                <h3 className="font-serif font-black text-amber-200">Quest completion problems</h3>
+                {((d.questProblems ?? []) as GmRec[]).length === 0
+                  ? <p className="mt-1 text-sm text-white/70">No quest has been started yet.</p>
+                  : ((d.questProblems ?? []) as GmRec[]).map((q) => (
+                    <p key={q.id} className="mt-1 text-sm text-white/80">
+                      {q.name} <span className="text-white/50">({q.category})</span> — {q.active} active, {q.done} done
+                      {q.stuckRatio >= 70 && q.active >= 2 ? <strong className="text-orange-300"> · possibly blocking</strong> : null}
+                    </p>
+                  ))}
+              </div>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="ck-card rounded-3xl p-4">
+                  <h3 className="font-serif font-black text-amber-200">Popular areas</h3>
+                  {((d.popularAreas ?? []) as GmRec[]).slice(0, 6).map((w) => (
+                    <p key={w.world} className="mt-1 text-sm text-white/80">
+                      {w.name} — {w.online} online, {w.heroes} hero(es) here, discovered by {w.discoveredBy}
+                    </p>
+                  ))}
+                </div>
+                <div className="ck-card rounded-3xl p-4">
+                  <h3 className="font-serif font-black text-amber-200">Boss failure rates</h3>
+                  {((d.bossFailure ?? []) as GmRec[]).length === 0
+                    ? <p className="mt-1 text-sm text-white/70">No co-op boss encounters recorded yet.</p>
+                    : ((d.bossFailure ?? []) as GmRec[]).map((b) => (
+                      <p key={b.bossId} className="mt-1 text-sm text-white/80">
+                        {b.name} — {b.defeated} defeated, {b.expired} expired, {b.active} active
+                        {b.failurePct !== null ? ` · ${b.failurePct}% failure` : ""}
+                      </p>
+                    ))}
+                </div>
+                <div className="ck-card rounded-3xl p-4">
+                  <h3 className="font-serif font-black text-amber-200">Economy anomalies</h3>
+                  <p className="mt-1 text-sm text-white/80">
+                    Circulation {Number(d.economy?.circulation ?? 0).toLocaleString()} · earned 7d {Number(d.economy?.earned7d ?? 0).toLocaleString()} · spent 7d {Number(d.economy?.spent7d ?? 0).toLocaleString()}
+                  </p>
+                  {((d.economy?.anomalies ?? []) as GmRec[]).length === 0
+                    ? <p className="mt-1 text-sm text-emerald-200">No anomalies in the current records.</p>
+                    : ((d.economy?.anomalies ?? []) as GmRec[]).map((a, i) => (
+                      <p key={i} className="mt-1 text-sm text-orange-200">{a.signal}: {a.detail}</p>
+                    ))}
+                </div>
+                <div className="ck-card rounded-3xl p-4">
+                  <h3 className="font-serif font-black text-amber-200">Support & event trends</h3>
+                  {((d.supportTrends ?? []) as GmRec[]).length === 0
+                    ? <p className="mt-1 text-sm text-white/70">No support tickets yet.</p>
+                    : ((d.supportTrends ?? []) as GmRec[]).map((t) => (
+                      <p key={t.category} className="mt-1 text-sm text-white/80">
+                        {String(t.category).replace(/_/g, " ")} — {t.open} open / {t.total} total ({t.last7d} in 7d)
+                      </p>
+                    ))}
+                  {((d.eventParticipation ?? []) as GmRec[]).map((e) => (
+                    <p key={e.kind} className="mt-1 text-sm text-white/80">
+                      Event {e.kind}: {e.claims} claim(s), {e.participants} participant(s), {Number(e.goldPaid).toLocaleString()} gold paid
+                    </p>
+                  ))}
+                  {((d.customParticipation ?? []) as GmRec[]).map((e) => (
+                    <p key={e.id} className="mt-1 text-sm text-white/80">
+                      {e.name}{e.active ? " (live)" : ""}: {e.claims} claim(s), {e.participants} participant(s)
+                    </p>
+                  ))}
+                </div>
+              </div>
+              <div className="ck-card rounded-3xl p-4">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="flex-1 font-serif font-black text-amber-200">Dynamic event proposals</h3>
+                  <button className="ck-btn-primary rounded-full px-4 py-2 text-sm font-black disabled:opacity-40"
+                    disabled={dashBusy} aria-label="Generate an event proposal from approved templates"
+                    onClick={() => void dashAct({ action: "generate_proposal" })}>
+                    Generate proposal
+                  </button>
+                </div>
+                <p className="mt-1 text-xs leading-relaxed text-white/60">
+                  Generated only from approved templates, with difficulty adapted to real
+                  participation. Nothing goes live without administrator approval; rewards
+                  are capped and claimed once through the normal ledger. The assistant
+                  never modifies player balances.
+                </p>
+                {((dash.proposals ?? []) as GmRec[]).length === 0 && (
+                  <p className="mt-2 text-sm text-white/70">No proposals yet — generate the first one.</p>
+                )}
+                {((dash.proposals ?? []) as GmRec[]).map((pr) => (
+                  <div key={pr.id} className="mt-2.5 rounded-2xl bg-black/25 p-3">
+                    <p className="font-bold text-white">
+                      {pr.icon} {pr.name}{" "}
+                      <span className={pr.status === "approved" ? "text-emerald-300" : pr.status === "rejected" ? "text-red-300" : "text-amber-200"}>
+                        · {pr.status}
+                      </span>
+                    </p>
+                    <p className="mt-0.5 text-sm text-white/80">
+                      {pr.target}× {pr.counter} → {pr.gold} SNOW GOLD · {pr.days} days · {String(pr.kind).replace(/_/g, " ")}
+                    </p>
+                    <p className="mt-0.5 text-xs leading-relaxed text-white/60">{pr.rationale} Basis: {pr.participationBasis}</p>
+                    {pr.status === "proposed" && (
+                      <div className="mt-2 flex flex-wrap gap-1.5">
+                        <ConfirmBtn label="Approve & launch event" ariaLabel={`Approve event proposal ${pr.name}`}
+                          className="rounded-full bg-[#1e8a4c] px-4 py-2 text-sm font-black"
+                          onConfirm={() => void dashAct({ action: "approve_proposal", proposalId: pr.id })} />
+                        <button className={smallBtn} disabled={dashBusy}
+                          aria-label={`Reject event proposal ${pr.name}`}
+                          onClick={() => void dashAct({ action: "reject_proposal", proposalId: pr.id })}>
+                          Reject
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+                <p className="mt-2.5 text-[11px] text-white/45">
+                  Approved templates: {((dash.templates ?? []) as GmRec[]).map((t) => `${t.icon} ${t.name}`).join(" · ")}
+                </p>
+              </div>
+              <div className="ck-card rounded-3xl p-4">
+                <h3 className="font-serif font-black text-amber-200">Recommendation log</h3>
+                {((dash.log ?? []) as GmRec[]).length === 0
+                  ? <p className="mt-1 text-sm text-white/70">Nothing logged yet.</p>
+                  : ((dash.log ?? []) as GmRec[]).slice(0, 12).map((e, i) => (
+                    <p key={i} className="mt-1 text-xs leading-relaxed text-white/65">
+                      {new Date(e.at).toLocaleString()} · {e.kind} · {e.summary}
+                    </p>
+                  ))}
+              </div>
+            </>
+          )}
+        </>
       )}
     </div>
   );

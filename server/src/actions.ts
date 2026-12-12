@@ -61,6 +61,12 @@ import {
   talentPointsFor, talentProblem, titleEarned, weeklyDungeonChallenge,
   type DungeonRun, type ExpansionSharedState, type TradeOffer,
 } from "./expansion";
+import {
+  EVENT_TEMPLATES, GM_SUGGESTIONS, NPC_TOPICS, answerQuestion,
+  buildGmDashboard, contextFingerprint, generateEventProposal, npcDialogue,
+  parseGmState, pruneGmState, redactSecrets, summarizeSupport,
+  type GmAnswer, type GmState, type NpcTopic,
+} from "./gamemaster";
 
 const result = z.object({
   ok: z.boolean(),
@@ -368,6 +374,11 @@ const PERMISSIONS: Record<string, StaffRole[]> = {
   approvals_decide: ["game_admin"],
   ops_reports: ["game_admin", "economy_manager", "event_manager"],
   config_rollback: ["game_admin"],
+  // AI Game Master least-privilege: dashboard read for all staff; generating
+  // or deciding event proposals needs the event-management roles. The
+  // assistant itself is read-only for every player.
+  gamemaster_view: ALL_STAFF,
+  gamemaster_events: ["game_admin", "event_manager"],
 };
 function can(role: StaffRole | null, permission: string): boolean {
   if (!role) return false;
@@ -410,8 +421,16 @@ async function worldConfig(db: Db): Promise<WorldConfig> {
 // required), "open" (public beta), "closed" (no new accounts). The Super
 // Admin switches modes in the command center; public registration never
 // opens by itself.
-export const BETA_VERSION = "Beta 0.12.0 · Kingdom 2.0";
+export const BETA_VERSION = "Beta 0.13.0 · AI Game Master";
 export const RELEASE_NOTES = [
+  { version: "AI Game Master · Beta 0.13.0", date: "2026-12-12", notes: [
+    "Game Master assistant (Kingdom Menu → Game Master, key H): quest guidance, build recommendations, crafting instructions, dungeon preparation, boss strategy, item finder and new-player help — answered from the real game catalogs and your hero's own progress.",
+    "Smart NPCs: talk to any kingdom character about quests, tips and their role; dialogue adapts to your level, class and progress. Quest requirements and rewards are unchanged.",
+    "Player support assistant explains mechanics and prepares ticket summaries; account, payment and security issues always escalate to a human administrator. Never share your password or recovery code — staff will never ask.",
+    "Staff Game Master dashboard: activity trends, quest completion problems, popular areas, boss failure rates, economy anomalies, support trends, event participation and recommendations — all from verified records.",
+    "Dynamic event proposals are generated from approved templates using real participation data; nothing goes live without administrator approval, rewards stay capped and once-only, and the assistant can never modify player balances.",
+    "Free and private by design: a deterministic in-game engine, no paid AI APIs, no external model service, read-only game context, rate-limited, and fully optional. Registration stays invite-only; payments stay disabled; real-money revenue $0.",
+  ] },
   { version: "Kingdom 2.0 · Beta 0.12.0", date: "2026-12-12", notes: [
     "Eight new worlds: Frostfall Capital, Enchanted Christmas Forest, Aurora Highlands, Crystal Caverns, Ancient Snow Temple, Winterfall Citadel, Frozen Dragon Sanctuary and Celestial Ice Palace — 24 new areas, enemies, quests, resources and secrets (total level 24–72).",
     "Six classes with specializations, class abilities, combo combat, enemy attack patterns, boss phases and 9-node talent trees — all earned by playing, never sold.",
@@ -690,6 +709,93 @@ async function loadLiveOps(db: Db): Promise<LiveOpsState> {
 async function saveLiveOps(db: Db, state: LiveOpsState) {
   await setSetting(db, LIVEOPS_SETTING_KEY,
     JSON.stringify(pruneLiveOpsState(state, Date.now())));
+}
+// ---- AI Game Master helpers (Beta 0.13.0, no migration: settings JSON) ----
+// Proposals, the recommendation log and usage counters live under one
+// settings key. The engine (gamemaster.ts) is pure and read-only; this
+// layer owns persistence, permission checks and the human-approval gate.
+// All mutations run inside exclusive(), so load-modify-save cannot race.
+const GM_SETTING_KEY = "gamemaster_state_v1";
+async function loadGm(db: Db): Promise<GmState> {
+  return parseGmState(await getSetting(db, GM_SETTING_KEY));
+}
+async function saveGm(db: Db, state: GmState) {
+  await setSetting(db, GM_SETTING_KEY, JSON.stringify(pruneGmState(state)));
+}
+function gmLog(state: GmState, accountId: number, kind: string, intent: string, summary: string) {
+  state.log.push({
+    at: Date.now(), accountId, kind, intent,
+    summary: redactSecrets(summary).slice(0, 240),
+  });
+}
+// Common-answer cache (process-local, bounded, 5-minute TTL). The key is a
+// context fingerprint, so a cached answer is only reused when the hero
+// context it was computed from is unchanged. Deterministic fallback: a
+// cache miss simply recomputes the same answer from the catalogs.
+const gmCache = new Map<string, { answer: GmAnswer; at: number }>();
+function gmCachedAnswer(key: string): GmAnswer | null {
+  const hit = gmCache.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.at > 5 * 60_000) { gmCache.delete(key); return null; }
+  return hit.answer;
+}
+function gmStoreAnswer(key: string, answer: GmAnswer) {
+  if (gmCache.size >= 200) {
+    const oldest = gmCache.keys().next().value;
+    if (oldest !== undefined) gmCache.delete(oldest);
+  }
+  gmCache.set(key, { answer, at: Date.now() });
+}
+/** Staff dashboard payload: verified rows only, no credentials, no chat text. */
+async function gmDashboardPayload(db: Db, state: GmState) {
+  const accountRows = await db.select().from(schema.accounts);
+  const charRows = await db.select().from(schema.characters);
+  const presenceRows = await db.select().from(schema.presence);
+  const ledgerRows = await db.select().from(schema.ledger);
+  const claimRows = await db.select().from(schema.rewardClaims);
+  const ticketRows = await db.select().from(schema.supportTickets);
+  const bossRows = await db.select().from(schema.bossEncounters);
+  const customRows = await db.select().from(schema.customEvents);
+  const dashboard = buildGmDashboard({
+    now: Date.now(),
+    accounts: accountRows.map((a) => ({
+      id: a.id, createdAt: a.createdAt.getTime(),
+      lastLoginAt: a.lastLoginAt?.getTime() ?? null,
+    })),
+    heroes: charRows.map((row) => ({
+      accountId: row.accountId,
+      st: normalizeCharacter(JSON.parse(row.state) as CharState),
+    })),
+    presence: presenceRows.map((pr) => ({
+      accountId: pr.accountId, world: pr.world, updatedAt: pr.updatedAt.getTime(),
+    })),
+    ledger: ledgerRows.map((l) => ({
+      accountId: l.accountId, amount: l.amount, note: l.note, at: l.createdAt.getTime(),
+    })),
+    claims: claimRows.map((c) => ({
+      accountId: c.accountId, claimKey: c.claimKey, kind: c.kind,
+      gold: c.gold, at: c.createdAt.getTime(),
+    })),
+    tickets: ticketRows.map((t) => ({
+      category: t.category, status: t.status, at: t.createdAt.getTime(),
+    })),
+    bossEncounters: bossRows.map((b) => ({
+      bossId: b.bossId, status: b.status, startedAt: b.startedAt.getTime(),
+    })),
+    customEvents: customRows.map((e) => ({ id: e.id, name: e.name, active: e.active === 1 })),
+    quests: (await mergedQuests(db)).filter((q) => q.active),
+  });
+  return {
+    dashboard,
+    proposals: [...state.proposals].reverse(),
+    templates: EVENT_TEMPLATES.map((t) => ({
+      id: t.id, name: t.name, icon: t.icon, counter: t.counter,
+      baseTarget: t.baseTarget, baseGold: t.baseGold, days: t.days,
+    })),
+    log: [...state.log].reverse().slice(0, 30)
+      .map((e) => ({ ...e, at: new Date(e.at).toISOString() })),
+    stats: state.stats,
+  };
 }
 // In-memory API metrics for the Live Ops dashboard: per-action response-time
 // samples (bounded) and the latest unhandled errors. Process-local by
@@ -7447,6 +7553,207 @@ export const Actions = {
             return { ok: false, message: "Unknown Kingdom 2.0 action." };
         }
       });
+    },
+  }),
+
+  gameMaster: defineAction({
+    description: "AI Game Master (Beta 0.13.0): a deterministic in-game assistant — no paid AI APIs and no external model service. Players ask for quest guidance, build recommendations, crafting instructions, dungeon preparation, boss strategy, item locations and new-player help, answered read-only from the real game catalogs and their own hero progress; talk to smart NPCs whose dialogue adapts to progress (quest rules unchanged); and get support answers with ticket summaries, where account, payment and security issues always escalate to a human administrator. Staff get the Game Master dashboard (activity trends, quest problems, popular areas, boss failure rates, economy anomalies, support trends, event participation, recommendations) and review dynamic event proposals generated from approved templates using real participation data — nothing goes live without administrator approval, rewards stay capped and once-only, and the assistant can never modify player balances or see credentials.",
+    request: z.object({
+      ...auth,
+      action: z.enum(["ask", "npc", "support_ask", "support_escalate",
+        "dashboard", "generate_proposal", "approve_proposal", "reject_proposal"]),
+      question: z.string().trim().max(500).optional(),
+      npcId: z.string().max(60).optional(),
+      topic: z.enum(NPC_TOPICS).optional(),
+      proposalId: z.string().max(80).optional(),
+    }),
+    response: z.object({
+      ok: z.boolean(), message: z.string(), state: z.any().nullable(),
+      sessionToken: z.string().nullable().optional(),
+      recoveryCode: z.string().nullable().optional(),
+      gm: z.any().nullable(),
+    }),
+    async handler(ctx, args) {
+      let extra: Record<string, unknown> = {};
+      const out = await guard(ctx, args, "gameMaster", async (db, account) => {
+        const role = staffRole(account);
+        // ---- staff-only sub-actions (server-side permission checks) ----
+        if (args.action === "dashboard" || args.action === "generate_proposal"
+          || args.action === "approve_proposal" || args.action === "reject_proposal") {
+          const permission = args.action === "dashboard" ? "gamemaster_view" : "gamemaster_events";
+          if (!can(role, permission)) {
+            await audit(db, account.id, "admin_denied",
+              `${account.username} (${role ?? "player"}) tried gameMaster.${args.action} without ${permission}`);
+            return { ok: false, message: "The Game Master dashboard is for staff. The assistant itself is open to every hero in the Kingdom Menu.", adminDenied: true };
+          }
+          const gm = await loadGm(db);
+          if (args.action === "dashboard") {
+            extra.gm = { kind: "dashboard", ...(await gmDashboardPayload(db, gm)) };
+            return { ok: true, message: "Game Master dashboard loaded from verified records.", noState: true };
+          }
+          if (args.action === "generate_proposal") {
+            const claimRows = await db.select().from(schema.rewardClaims);
+            const accountRows = await db.select().from(schema.accounts);
+            const customRows = await db.select().from(schema.customEvents);
+            const since = Date.now() - 14 * 24 * 3600_000;
+            const eventClaims = claimRows.filter((c) =>
+              c.createdAt.getTime() >= since
+              && (c.kind.startsWith("event") || c.claimKey.startsWith("custom_event:")));
+            const proposal = generateEventProposal({
+              seed: gm.proposals.length + Math.floor(Date.now() / (24 * 3600_000)),
+              registeredAccounts: accountRows.length,
+              recentEventParticipants: new Set(eventClaims.map((c) => c.accountId)).size,
+              recentEventClaims: eventClaims.length,
+              activeCustomEventCounters: customRows
+                .filter((e) => e.active === 1 && e.endsAt.getTime() > Date.now())
+                .map((e) => e.counter),
+              now: Date.now(),
+            });
+            gm.proposals.push(proposal);
+            gmLog(gm, account.id, "event_proposal", proposal.templateId,
+              `Proposed ${proposal.name}: target ${proposal.target} ${proposal.counter}, reward ${proposal.gold} SNOW GOLD. ${proposal.rationale}`);
+            await saveGm(db, gm);
+            await audit(db, account.id, "gamemaster_proposal_generate",
+              `${proposal.name} target ${proposal.target} reward ${proposal.gold}`);
+            extra.gm = { kind: "dashboard", ...(await gmDashboardPayload(db, gm)) };
+            return { ok: true, message: `Proposal ready for review: ${proposal.icon} ${proposal.name} — ${proposal.target}× ${proposal.counter} for ${proposal.gold} SNOW GOLD. Nothing is live until an administrator approves it.`, noState: true };
+          }
+          const proposal = gm.proposals.find((pr) => pr.id === args.proposalId);
+          if (!proposal) return { ok: false, message: "Proposal not found." };
+          if (proposal.status !== "proposed") {
+            return { ok: false, message: `This proposal was already ${proposal.status}.` };
+          }
+          if (args.action === "reject_proposal") {
+            proposal.status = "rejected";
+            proposal.decidedBy = account.id;
+            proposal.decidedAt = Date.now();
+            gmLog(gm, account.id, "event_reject", proposal.templateId,
+              `Rejected ${proposal.name} (target ${proposal.target}, reward ${proposal.gold}).`);
+            await saveGm(db, gm);
+            await audit(db, account.id, "gamemaster_proposal_reject", proposal.name);
+            extra.gm = { kind: "dashboard", ...(await gmDashboardPayload(db, gm)) };
+            return { ok: true, message: `Proposal rejected: ${proposal.name}. No event was created and no balances changed.`, noState: true };
+          }
+          // Approve: create the event through the existing custom-event
+          // system (capped reward, once-only claim, ledger on payout).
+          // The assistant never pays anyone directly.
+          const starts = new Date();
+          const ends = new Date(Date.now() + proposal.days * 24 * 3600_000);
+          const eventId = `ce_gm_${Date.now().toString(36)}`;
+          await db.insert(schema.customEvents).values({
+            id: eventId, name: proposal.name, icon: proposal.icon,
+            description: proposal.description, rules: proposal.rules,
+            counter: proposal.counter, target: proposal.target,
+            gold: Math.min(1000, proposal.gold),
+            itemId: proposal.itemId && ITEMS[proposal.itemId] ? proposal.itemId : null,
+            startsAt: starts, endsAt: ends, active: 1, createdBy: account.id,
+          });
+          const liveops = await loadLiveOps(db);
+          liveops.eventMeta[eventId] = {
+            kind: (EVENT_KINDS as readonly string[]).includes(proposal.kind)
+              ? proposal.kind as EventKind : "seasonal_campaign",
+            rewardBadge: null, rewardCosmetic: null,
+          };
+          await saveLiveOps(db, liveops);
+          proposal.status = "approved";
+          proposal.decidedBy = account.id;
+          proposal.decidedAt = Date.now();
+          proposal.customEventId = eventId;
+          gmLog(gm, account.id, "event_approve", proposal.templateId,
+            `Approved ${proposal.name} as custom event ${eventId}: target ${proposal.target}, reward ${proposal.gold} SNOW GOLD, ${proposal.days} days.`);
+          await saveGm(db, gm);
+          await audit(db, account.id, "gamemaster_proposal_approve",
+            `${proposal.name} (${eventId}) target ${proposal.target} reward ${proposal.gold}`);
+          extra.gm = { kind: "dashboard", ...(await gmDashboardPayload(db, gm)) };
+          return { ok: true, message: `Event live: ${proposal.icon} ${proposal.name} for ${proposal.days} days. Players claim ${proposal.gold} SNOW GOLD once from the Events panel after reaching ${proposal.target}× ${proposal.counter} — paid through the normal ledger, never by the assistant.` };
+        }
+        // ---- player sub-actions (read-only, rate-limited) ----
+        if (rateLimited(`gamemaster:${account.id}`, 30, 60_000)) {
+          return { ok: false, message: "The Game Master is catching its breath — ask again in a moment (30 questions per minute)." };
+        }
+        const char = await loadChar(db, account.id);
+        if (!char) return { ok: false, message: "Create your hero first, then the Game Master can advise you." };
+        const hero = char.st;
+        const gm = await loadGm(db);
+        if (args.action === "npc") {
+          const npcs = await mergedNpcs(db);
+          const npc = npcs.find((n) => n.id === args.npcId);
+          if (!npc) return { ok: false, message: "That character is not in the kingdom right now." };
+          const dialogue = npcDialogue(hero, npc, (args.topic ?? "greeting") as NpcTopic,
+            (await mergedQuests(db)).filter((q) => q.active));
+          gm.stats.npcTalks += 1;
+          gmLog(gm, account.id, "npc_dialogue", dialogue.topic,
+            `${npc.name} (${npc.role}) spoke with ${hero.name} about ${dialogue.topic}.`);
+          await saveGm(db, gm);
+          extra.gm = { kind: "npc", dialogue, suggestions: GM_SUGGESTIONS };
+          return { ok: true, message: `${npc.icon} ${npc.name}: ${dialogue.lines[0] ?? npc.line}`, noState: true };
+        }
+        const question = (args.question ?? "").trim();
+        if (!question) {
+          extra.gm = { kind: "answer", suggestions: GM_SUGGESTIONS, answer: null };
+          return { ok: true, message: "Ask the Game Master anything about quests, builds, crafting, dungeons, bosses or items.", noState: true };
+        }
+        if (args.action === "support_escalate") {
+          const summary = summarizeSupport(hero, question);
+          const open = await db.select().from(schema.supportTickets).where(and(
+            eq(schema.supportTickets.accountId, account.id),
+            or(eq(schema.supportTickets.status, "open"),
+              eq(schema.supportTickets.status, "in_progress"))));
+          if (open.length >= 5) {
+            return { ok: false, message: "You already have 5 open tickets. Staff will reply to those first — close any you no longer need in Settings → Support." };
+          }
+          const category = summary.category === "security" ? "account"
+            : summary.category === "bug" ? "technical"
+            : (SUPPORT_CATEGORIES as readonly string[]).includes(summary.category)
+              ? summary.category : "other";
+          const inserted = await db.insert(schema.supportTickets).values({
+            accountId: account.id, kind: "support",
+            category: category as typeof SUPPORT_CATEGORIES[number],
+            title: summary.title.slice(0, 120), detail: summary.summary.slice(0, 2000),
+          }).returning();
+          const ticketId = inserted[0]?.id;
+          if (ticketId !== undefined) {
+            const liveops = await loadLiveOps(db);
+            liveops.ticketMeta[String(ticketId)] = {
+              priority: summary.priority, assigneeId: null,
+              internalNotes: [{
+                by: account.id, byName: "Game Master assistant", at: Date.now(),
+                text: `Auto-summary filed by the assistant (${summary.category}, priority ${summary.priority}). Credentials were redacted before filing.`,
+              }],
+            };
+            await saveLiveOps(db, liveops);
+          }
+          gm.stats.escalations += 1;
+          gmLog(gm, account.id, "support_escalation", summary.category,
+            `Escalated to staff as ticket #${ticketId ?? "?"}: ${summary.title}`);
+          await saveGm(db, gm);
+          await audit(db, account.id, "gamemaster_support_escalate",
+            `ticket #${ticketId ?? "?"} ${summary.category}: ${summary.title}`);
+          extra.gm = { kind: "escalated", ticketId: ticketId ?? null, summary };
+          return { ok: true, message: `🎫 Sent to a human administrator as ticket #${ticketId ?? ""} (${category.replace(/_/g, " ")}, priority ${summary.priority}). Staff replies appear in Settings → Support. Never share your password or recovery code — staff will never ask.` };
+        }
+        // ask / support_ask: cache by context fingerprint, else compute.
+        const quests = (await mergedQuests(db)).filter((q) => q.active);
+        const cacheKey = `${account.id}:${args.action}:${contextFingerprint(hero, question)}`;
+        let answer = gmCachedAnswer(cacheKey);
+        const cacheHit = answer !== null;
+        if (!answer) {
+          answer = answerQuestion(hero, question, quests);
+          gmStoreAnswer(cacheKey, answer);
+        }
+        gm.stats.asks += 1;
+        if (cacheHit) gm.stats.cacheHits += 1; else gm.stats.cacheMisses += 1;
+        if (answer.escalate) gm.stats.escalations += 1;
+        gmLog(gm, account.id, args.action === "support_ask" ? "support_answer" : "assistant_answer",
+          answer.intent, `${answer.title} — ${redactSecrets(question).slice(0, 120)}`);
+        await saveGm(db, gm);
+        extra.gm = {
+          kind: "answer", answer, cacheHit,
+          summary: answer.escalate ? summarizeSupport(hero, question) : null,
+        };
+        return { ok: true, message: answer.title, noState: true };
+      });
+      return { ...out, gm: extra.gm ?? null };
     },
   }),
 
