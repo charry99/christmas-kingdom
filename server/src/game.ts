@@ -610,6 +610,26 @@ export interface CharState {
   // per account today, so entitlements live here until the gated migration
   // moves them to account-level tables.
   commercial: CommercialState;
+  // Growth Engine state (character JSON; no schema migration): weekly
+  // challenge baselines, returning-player eligibility, daily-streak freeze.
+  growth: HeroGrowthState;
+}
+
+export interface HeroGrowthState {
+  /** ISO week the baselines below were snapshotted ("" = not started). */
+  weeklyWeek: string;
+  /** Counter values at week start; weekly progress = counter - baseline. */
+  weeklyBaselines: Record<string, number>;
+  /** Weekly challenge ids claimed this week (also gated by reward_claims). */
+  weeklyClaimed: string[];
+  /** Timestamp when a genuine 14+ day absence was detected at login;
+   *  0 = no welcome-back reward pending. */
+  returningEligibleAt: number;
+  /** ISO week in which the one-per-week streak freeze was used. */
+  streakFreezeWeek: string;
+}
+export function emptyHeroGrowth(): HeroGrowthState {
+  return { weeklyWeek: "", weeklyBaselines: {}, weeklyClaimed: [], returningEligibleAt: 0, streakFreezeWeek: "" };
 }
 
 export function newCharacter(name: string, outfit: string, hair: string, pet: string): CharState {
@@ -632,6 +652,7 @@ export function newCharacter(name: string, outfit: string, hair: string, pet: st
     cosmetics: [], equippedCosmetics: {}, badges: [], giftsFound: [],
     expeditionDone: [], twelveDaysDone: [],
     commercial: emptyCommercial(),
+    growth: emptyHeroGrowth(),
   };
 }
 
@@ -798,6 +819,34 @@ export function normalizeCharacter(raw: Partial<CharState> & { name: string }): 
     commercial.onboarding.dismissedAt = commercial.onboarding.welcomedAt;
   }
   st.commercial = commercial;
+  // Growth Engine state: legacy heroes normalize empty (no weekly progress,
+  // no returning reward, no freeze invented).
+  const rawGrowth = (raw as { growth?: Partial<HeroGrowthState> }).growth;
+  const growth = emptyHeroGrowth();
+  if (rawGrowth && typeof rawGrowth === "object") {
+    if (typeof rawGrowth.weeklyWeek === "string" && /^\d{4}-W\d{2}$/.test(rawGrowth.weeklyWeek)) {
+      growth.weeklyWeek = rawGrowth.weeklyWeek;
+    }
+    if (rawGrowth.weeklyBaselines && typeof rawGrowth.weeklyBaselines === "object") {
+      growth.weeklyBaselines = Object.fromEntries(
+        Object.entries(rawGrowth.weeklyBaselines)
+          .filter(([, v]) => Number.isFinite(v) && v >= 0)
+          .slice(0, 40)
+          .map(([k, v]) => [k.slice(0, 60), Math.floor(v)]));
+    }
+    if (Array.isArray(rawGrowth.weeklyClaimed)) {
+      growth.weeklyClaimed = [...new Set(rawGrowth.weeklyClaimed
+        .filter((x): x is string => typeof x === "string").map((x) => x.slice(0, 40)))].slice(0, 10);
+    }
+    if (typeof rawGrowth.returningEligibleAt === "number" && Number.isFinite(rawGrowth.returningEligibleAt)
+      && rawGrowth.returningEligibleAt > 0) {
+      growth.returningEligibleAt = Math.floor(rawGrowth.returningEligibleAt);
+    }
+    if (typeof rawGrowth.streakFreezeWeek === "string" && /^\d{4}-W\d{2}$/.test(rawGrowth.streakFreezeWeek)) {
+      growth.streakFreezeWeek = rawGrowth.streakFreezeWeek;
+    }
+  }
+  st.growth = growth;
   return st;
 }
 

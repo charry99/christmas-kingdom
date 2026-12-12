@@ -1,3 +1,34 @@
+# Data Plan — Global Player Growth Engine (2026-12-12)
+NO schema migration (verified admin backup still pending owner Super Admin
+action), invite-only beta unchanged (a referral code never bypasses a beta
+invite), payments disabled, revenue $0, no external analytics/tracking/
+third-party cookies, social drafts generated for owner approval and never
+posted. New state in existing structures only: settings key
+`growth_state_v1` JSON (referral codes/records+review state, registration
+sources, scheduled announcements, invite requests, creator records, player
+profiles/social links, guild recruitment + join requests, social drafts,
+recorded ad spend — bounded/pruned on save; non-pending invite requests
+older than 180 days removed) and character JSON `growth` (weekly
+baselines/claimed, returning-player eligibility, daily-streak freeze week;
+legacy heroes normalize empty, nothing invented). Payouts use the existing
+once-only `reward_claims` gate + SNOW GOLD ledger; staff actions audit-logged
+under least-privilege permissions (growth_view/growth_manage/
+referral_review/creator_manage). Privacy: invite-request contacts are stored
+in settings solely so staff can send invites and are therefore included in
+admin backup exports (settings export wholesale) — staff delete contacts when
+done. Analytics derive only from real records with explicit no-data states
+(Day 1/7/30 retention cohorts, approximate session duration labeled with
+sample size, CAC only from recorded ad spend, paying conversion honest 0);
+pre-Growth-Engine accounts are untracked, never backfilled. No background
+scheduler: announcements/calendar/alerts/weekly report evaluate on open or
+admin load. Gated on verified backup + migration: dedicated referral/
+invite-request/creator/announcement/profile/recruitment tables; gated on
+provider+pricing+legal approval: orders/refunds/payment tables and
+account-level entitlements. Full detail + QA evidence:
+GROWTH-ENGINE-REPORT.md, REFERRAL-SECURITY-REPORT.md,
+PLAYER-RETENTION-REPORT.md, COMMUNITY-OPERATIONS-GUIDE.md,
+GROWTH-ANALYTICS-REPORT.md.
+
 # Data Plan — Commercial Launch Phase (2026-12-12)
 NO schema migration (verified admin backup still pending owner Super Admin
 action) and NO real payments: `PAYMENTS_ENABLED = false`, no provider, no

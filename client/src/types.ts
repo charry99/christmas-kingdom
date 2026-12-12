@@ -37,6 +37,10 @@ export interface CharState {
   questCooldowns: Record<string, number>; arenaRating: number;
   cosmetics: string[]; equippedCosmetics: Record<string, string>; badges: string[];
   giftsFound: string[]; expeditionDone: string[]; twelveDaysDone: number[];
+  growth?: {
+    weeklyWeek: string; weeklyBaselines: Record<string, number>; weeklyClaimed: string[];
+    returningEligibleAt: number; streakFreezeWeek: string;
+  };
   commercial?: {
     onboarding: { welcomedAt: number | null; dismissedAt: number | null; completedAt: number | null; claimedSteps: string[] };
     membership: { planId: string; source: string; grantedAt: number; expiresAt: number; cancelledAt: number | null; revokedAt: number | null; grantedBy: number | null } | null;
@@ -150,6 +154,61 @@ export interface GameState {
     commercial?: CommercialCatalog;
   };
   commercial?: CommercialState | null;
+  growth?: GrowthState | null;
+}
+
+// ---- Growth Engine ----
+export interface GrowthAnnouncement { id: string; title: string; body: string; startsAt: string; endsAt: string }
+export interface CalendarItem { id: string; kind: string; name: string; detail: string; startsAt: string | null; endsAt: string | null; live: boolean }
+export interface ReferralMilestoneDef { id: string; name: string; desc: string; rewardGold: number }
+export interface MyReferral {
+  referredAccountId: number; heroName: string | null; joinedAt: string;
+  review: string; totalLevel: number | null;
+  milestones: { id: string; name: string; rewardGold: number; met: boolean; claimed: boolean }[];
+}
+export interface GrowthState {
+  announcements: GrowthAnnouncement[];
+  calendar: CalendarItem[];
+  referralMilestones: ReferralMilestoneDef[];
+  referralRules: string;
+  creatorDisclosure: string;
+  recruitingGuilds?: {
+    id: number; name: string; description: string; pitch: string;
+    members: number; totalXp: number; mine: boolean; requested: boolean;
+  }[];
+  profiles?: {
+    accountId: number; heroName: string; outfit: string; hair: string; pet: string;
+    totalLevel: number; guild: string | null; online: boolean;
+    bio: string; links: Record<string, string>; creator: boolean; isYou: boolean;
+  }[];
+  me: {
+    referralCode: string | null;
+    referrals: MyReferral[];
+    referralGoldThisMonth: number;
+    referralMonthlyCap: number;
+    referredBy: { heroName: string | null; welcomeClaimed: boolean; welcomeGold: number } | null;
+    source: string | null;
+    weekly: {
+      week: string; started: boolean; endsAt: string;
+      challenges: { id: string; name: string; desc: string; counter: string; target: number; rewardGold: number; progress: number; claimed: boolean }[];
+    } | null;
+    guildMission: {
+      id: string; name: string; desc: string; counter: string; target: number;
+      minContribution: number; rewardGold: number; week: string; progress: number;
+      myContribution: number; guildName: string; claimed: boolean; endsAt: string;
+    } | null;
+    guildRecruitment: {
+      guildId: number; recruiting: boolean; pitch: string; canManage: boolean;
+      joinRequests: { id: string; accountId: number; heroName: string | null; at: string }[];
+    } | null;
+    returning: { eligible: boolean; rewardGold: number; absenceDays: number } | null;
+    profile: { bio: string; links: Record<string, string>; updatedAt: number };
+    creator: {
+      status: string; platform: string; channelUrl: string; appliedAt: string;
+      reviewNote: string; bonusGold: number; referredHeroes: number;
+      referredLevel20: number; bonusPaid: number;
+    } | null;
+  } | null;
 }
 export interface RealMoneyProduct {
   id: string; kind: string; name: string; desc: string;

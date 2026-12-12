@@ -15,7 +15,8 @@ const STAFF_ROLES = ["super_admin", "game_admin", "moderator", "economy_manager"
 const isStaff = (role: string | undefined | null) => !!role && STAFF_ROLES.includes(role);
 
 export type Panel = "bag" | "quests" | "skills" | "craft" | "shop" | "events" | "map" | "chat" | "people" | "leaders" | "admin" | "more" | "workshop" | "arena"
-  | "character" | "equipment" | "dungeon" | "boss" | "guild" | "friends" | "market" | "cosmetics" | "achievements" | "settings" | "plus" | null;
+  | "character" | "equipment" | "dungeon" | "boss" | "guild" | "friends" | "market" | "cosmetics" | "achievements" | "settings" | "plus"
+  | "growth" | "community" | null;
 export interface AdminData {
   earned: number; spent: number; transactions: number; backup?: unknown; financial?: unknown;
   // Phase 7 command-center sections (permission-filtered on the server)
@@ -53,6 +54,7 @@ const PANEL_TITLES: Record<string, string> = {
   map: "World Map — Six Worlds", chat: "Kingdom Chat", people: "People & Social",
   leaders: "Leaderboards", admin: "Admin Command Center", more: "Kingdom Menu",
   plus: "Kingdom Plus · Guide, Membership & Season Pass",
+  growth: "Invite & Rewards", community: "Community Hub",
 };
 const PANEL_ICONS: Record<string, IconName> = {
   bag: "bag", quests: "scroll", skills: "chart", character: "user", equipment: "shield",
@@ -60,6 +62,7 @@ const PANEL_ICONS: Record<string, IconName> = {
   cosmetics: "bow", achievements: "medal", settings: "gear", workshop: "hammer",
   arena: "snowball", craft: "hammer", shop: "shop", events: "tree", map: "map",
   chat: "chat", people: "people", leaders: "trophy", admin: "wrench", more: "menu",
+  growth: "gift", community: "globe", plus: "crown",
 };
 
 export function App() {
@@ -283,6 +286,7 @@ export function App() {
         b: "bag", i: "bag", c: "character", e: "equipment", k: "skills", q: "quests",
         m: "map", g: "guild", f: "friends", p: "people", t: "chat", l: "leaders",
         j: "achievements", u: "dungeon", y: "boss", v: "plus",
+        r: "growth", n: "community",
       };
       if (shortcuts[k]) { e.preventDefault(); setPanel(panel === shortcuts[k] ? null : shortcuts[k]); return; }
       if (k === "1" || k === "2" || k === "3" || k === "4") {
@@ -332,7 +336,7 @@ export function App() {
       </div>
     );
   }
-  if (!state.account) return <AuthScreen state={state} />;
+  if (!state.account) return <LoggedOutScreen state={state} />;
   if (!ch) return <CreateCharacter state={state} run={run} />;
   if (!entered) return (
     <CharacterSelect state={state} ch={ch} run={run} snowOn={snowOn} quality={quality}
@@ -447,7 +451,7 @@ export function App() {
             </span>
           </div>
         </div>
-        {(state.phase8?.announcement || state.phase7?.maintenance || mp?.duplicate || (mpQuery.isError && !mp?.duplicate)) && (
+        {(state.phase8?.announcement || state.growth?.announcements[0] || state.phase7?.maintenance || mp?.duplicate || (mpQuery.isError && !mp?.duplicate)) && (
           <div className="ck-announce mx-auto mt-1.5 flex max-w-3xl flex-wrap items-center justify-center gap-x-3 gap-y-1 rounded-full border border-amber-300/40 bg-[#0b2e2a]/90 px-4 py-1.5 text-center text-[13px] font-bold text-emerald-50 shadow-lg" role="status">
             {mp?.duplicate ? (
               <>
@@ -460,7 +464,10 @@ export function App() {
             ) : (
               <span className="flex items-center gap-1.5">
                 <Icon name="bell" size={15} className="shrink-0 text-amber-300" />
-                {state.phase7?.maintenance ? state.phase7.maintenanceMessage : state.phase8?.announcement}
+                {state.phase7?.maintenance ? state.phase7.maintenanceMessage
+                  : state.phase8?.announcement
+                  || (state.growth?.announcements[0]
+                    ? `${state.growth.announcements[0].title} — ${state.growth.announcements[0].body}` : "")}
               </span>
             )}
           </div>
@@ -1016,10 +1023,16 @@ export function StatusCard({ state }: { state: GameState }) {
   );
 }
 
-function AuthScreen({ state }: { state: GameState }) {
+function AuthScreen({ state, initialMode, initialReferral, source, onBack }: {
+  state: GameState;
+  initialMode?: "login" | "register" | "recover";
+  initialReferral?: string;
+  source?: string;
+  onBack?: () => void;
+}) {
   const queryClient = useQueryClient();
   const [mode, setMode] = useState<"login" | "register" | "recover">(
-    state.legacyAvailable || state.accountCount === 0 ? "register" : "login");
+    initialMode ?? (state.legacyAvailable || state.accountCount === 0 ? "register" : "login"));
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [recoveryCode, setRecoveryCode] = useState("");
@@ -1028,6 +1041,7 @@ function AuthScreen({ state }: { state: GameState }) {
   const [busy, setBusy] = useState(false);
   const [issuedCode, setIssuedCode] = useState<string | null>(null);
   const [inviteCode, setInviteCode] = useState("");
+  const [referralCode, setReferralCode] = useState(initialReferral ?? "");
   const [acceptTerms, setAcceptTerms] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const beta = state.phase8;
@@ -1063,7 +1077,13 @@ function AuthScreen({ state }: { state: GameState }) {
     setBusy(true);
     try {
       if (mode === "register") {
-        const r = await api.register({ username: username.trim(), password, inviteCode: inviteCode.trim() || undefined, acceptTerms });
+        const r = await api.register({
+          username: username.trim(), password,
+          inviteCode: inviteCode.trim() || undefined,
+          referralCode: referralCode.trim() || undefined,
+          source: source ?? (referralCode.trim() ? "referral" : "landing"),
+          acceptTerms,
+        });
         if (!r.ok) { setError(r.message); return; }
         if (r.sessionToken) setSessionToken(r.sessionToken);
         setPendingState(r.state);
@@ -1129,6 +1149,12 @@ function AuthScreen({ state }: { state: GameState }) {
           </div>
         ) : (
           <form onSubmit={(e) => void submit(e)} className="pb-5">
+            {onBack && (
+              <button type="button" onClick={onBack}
+                className="mb-3 flex items-center gap-1.5 rounded-full bg-white/10 px-3.5 py-1.5 text-sm font-bold">
+                ← Back to the kingdom tour
+              </button>
+            )}
             <h2 className="ck-gold-text font-serif text-2xl font-black">
               {mode === "login" ? "Welcome back, hero" : mode === "register" ? "Join the kingdom" : "Recover your account"}
             </h2>
@@ -1193,6 +1219,20 @@ function AuthScreen({ state }: { state: GameState }) {
                   placeholder="CK-XXXX-XXXX-XXXX" className={inputCls} />
               </>
             )}
+            {mode === "register" && (
+              <>
+                <label className="mt-3 block text-sm font-semibold" htmlFor="auth-referral">
+                  Referral code <span className="font-normal text-white/55">(optional — who invited you?)</span>
+                </label>
+                <input id="auth-referral" {...FIELDS.register.referralCode} value={referralCode}
+                  onChange={(e) => setReferralCode(e.target.value)}
+                  placeholder="CK-XXXX-XXXX" className={inputCls} />
+                <p className="mt-1 text-xs text-white/55">
+                  A referral code credits your friend with SNOW GOLD as you reach milestones.
+                  It never replaces your beta invite code.
+                </p>
+              </>
+            )}
             <label className="mt-3 block text-sm font-semibold" htmlFor="auth-password">
               {mode === "recover" ? "New password" : "Password"}
             </label>
@@ -1230,6 +1270,392 @@ function AuthScreen({ state }: { state: GameState }) {
           </form>
         )}
       </div>
+    </div>
+  );
+}
+
+// ---- Growth Engine: public landing page for logged-out visitors ----
+// Honest invite-only beta: request an invite or enter an invite code.
+// No fake screenshots (the hero is the real game renderer), no fake online
+// counts (the status card shows real presence), no instant-access promise.
+function capturedReferral(): { code: string; source: string } {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const code = (params.get("ref") ?? "").trim().slice(0, 24);
+    const src = (params.get("src") ?? "").trim().slice(0, 30);
+    if (code) {
+      try { sessionStorage.setItem("ck-referral", code); } catch { /* session only */ }
+      return { code, source: src || "referral" };
+    }
+    const saved = sessionStorage.getItem("ck-referral") ?? "";
+    return { code: saved, source: src || (saved ? "referral" : "landing") };
+  } catch { return { code: "", source: "landing" }; }
+}
+
+function LoggedOutScreen({ state }: { state: GameState }) {
+  const captured = useMemo(capturedReferral, []);
+  const [view, setView] = useState<"landing" | "auth">(
+    state.legacyAvailable || state.accountCount === 0 ? "auth" : "landing");
+  const [authMode, setAuthMode] = useState<"login" | "register" | "recover">("login");
+  const [referral, setReferral] = useState(captured.code);
+  if (view === "auth") {
+    return <AuthScreen state={state} initialMode={authMode} initialReferral={referral}
+      source={captured.source} onBack={() => setView("landing")} />;
+  }
+  return <LandingPage state={state} referral={referral} setReferral={setReferral}
+    source={captured.source}
+    onAuth={(mode) => { setAuthMode(mode); setView("auth"); }} />;
+}
+
+function LandingPage({ state, referral, setReferral, source, onAuth }: {
+  state: GameState; referral: string; setReferral: (v: string) => void;
+  source: string; onAuth: (mode: "login" | "register" | "recover") => void;
+}) {
+  const cat = state.catalog;
+  const beta = state.phase8;
+  const [contact, setContact] = useState("");
+  const [desiredUsername, setDesiredUsername] = useState("");
+  const [message, setMessage] = useState("");
+  const [inviteResult, setInviteResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const [referralCheck, setReferralCheck] = useState<{ ok: boolean; text: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [faqOpen, setFaqOpen] = useState<string | null>(null);
+  const preview: CharState = useMemo(() => ({
+    name: "Hero", outfit: "red", hair: "brown", pet: "penguin", world: "village", x: 7, y: 7,
+    hp: 100, maxHp: 100, gold: 50, skills: {}, inventory: {}, bank: {}, equipment: {},
+    counters: {}, activeQuests: {}, doneQuests: [], eventClaims: {}, nodeReadyAt: {},
+    battle: null, lastDaily: "", dailyStreak: 0, createdAt: Date.now(),
+    energy: 100, maxEnergy: 100, lastEnergyAt: Date.now(), lastMoveAt: Date.now(),
+    claimedAchievements: [],
+    discoveredWorlds: ["village"], discoveredZones: ["festival_square"], workshopLevel: 0,
+    delivery: null, dungeon: null, dungeonCooldownUntil: 0, trial: null, bestTrialMs: 0,
+    contest: null, questCooldowns: {}, arenaRating: 1000, cosmetics: [], equippedCosmetics: {},
+    badges: [], giftsFound: [], expeditionDone: [], twelveDaysDone: [],
+  }), []);
+  const inputCls = "ck-input mt-1 w-full rounded-2xl border border-white/20 bg-black/35 px-4 py-3 text-white placeholder:text-white/40";
+  const requestInvite = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (contact.trim().length < 3) {
+      setInviteResult({ ok: false, text: "Tell us how to reach you (email or handle) so we can send an invite if a spot opens." });
+      return;
+    }
+    setBusy(true); setInviteResult(null);
+    try {
+      const r = await api.growthPublic({
+        action: "request_invite", contact: contact.trim(),
+        desiredUsername: desiredUsername.trim() || undefined,
+        message: message.trim() || undefined,
+        referralCode: referral.trim() || undefined, source,
+      });
+      setInviteResult({ ok: r.ok, text: r.message });
+      if (r.ok) { setContact(""); setDesiredUsername(""); setMessage(""); }
+    } catch (err) {
+      setInviteResult({ ok: false, text: err instanceof Error ? err.message : "Something went wrong. Please retry." });
+    } finally { setBusy(false); }
+  };
+  const checkReferral = async () => {
+    if (!referral.trim()) { setReferralCheck({ ok: false, text: "Enter a referral code first (it looks like CK-XXXX-XXXX)." }); return; }
+    setBusy(true); setReferralCheck(null);
+    try {
+      const r = await api.growthPublic({ action: "validate_referral", referralCode: referral.trim() });
+      setReferralCheck({ ok: r.ok, text: r.message });
+    } catch (err) {
+      setReferralCheck({ ok: false, text: err instanceof Error ? err.message : "Something went wrong. Please retry." });
+    } finally { setBusy(false); }
+  };
+  const faqs: [string, string][] = [
+    ["Is Christmas Kingdom free to play?",
+      "Yes. The core game is free, the cosmetic store uses SNOW GOLD earned in-game, and nothing is on sale for real money during beta. There is no pay-to-win, no gambling and no loot boxes."],
+    ["How do I get access?",
+      beta?.mode === "open"
+        ? "Public beta registration is currently open — create your account and hero right away."
+        : "The game is in invite-only beta. If you have an invite code, register with it. If not, request an invite below and we will contact you if a spot opens. Access is not instant and we never promise a date."],
+    ["What is SNOW GOLD?",
+      "SNOW GOLD is the in-game coin you earn from quests, monsters, crafting and events. It has no cash value, is not crypto, and cannot be withdrawn or traded for money. Playing never requires a wallet."],
+    ["How do referrals work?",
+      "Every player gets a unique referral code. When a friend registers with a beta invite code plus your referral code, you earn SNOW GOLD as they genuinely reach milestones (hero created, tutorial complete, total level 20 and 35, first guild). Rewards are capped monthly, each milestone pays once, and duplicate accounts earn nothing. A referral code never replaces a beta invite code."],
+    ["What can I do in the game?",
+      `${cat.worlds.length} regions and ${cat.zones.length} areas, ${cat.quests.length} quests, nine skills, gathering, crafting, a player marketplace, guilds, parties, ${cat.coopBosses.length} cooperative bosses, arena duels, seasonal events, daily gifts and weekly challenges — with real multiplayer presence and chat.`],
+    ["Are character classes playable?",
+      "Not yet. Six classes (Frost Knight, Arcane Mage, Shadow Ranger, Winter Paladin, Beast Tamer, Crystal Assassin) are planned for Premium Phase 3. Today every hero progresses through the nine skills, equipment and cosmetics — we would rather say that plainly than advertise classes that do not exist."],
+    ["What data do you collect?",
+      "Only what the game needs: username, hashed password, hero progress, chat, and security logs. No advertising trackers, no third-party analytics. An invite request stores your contact only so we can send an invite."],
+  ];
+  return (
+    <div className="h-dvh overflow-y-auto bg-[#071a24] text-white">
+      <header className="relative">
+        <div className="relative h-[62dvh] min-h-[420px]">
+          <WorldCanvas state={state} character={preview} target={{ x: 7, y: 7 }}
+            snowOn quality="balanced" onTileClick={() => {}} onArrive={() => {}} />
+          <div className="pointer-events-none absolute inset-x-0 top-0 bg-gradient-to-b from-[#04120f]/95 via-[#04120f]/78 to-transparent px-4 pb-16 pt-safe text-center [text-shadow:0_2px_10px_rgba(0,0,0,0.9)]">
+            <p className="pt-4 text-[11px] font-black tracking-[0.42em] text-emerald-100/85" aria-hidden>✦ ✦ ✦</p>
+            <h1 className="ck-gold-text font-serif text-4xl font-black sm:text-6xl">Christmas Kingdom</h1>
+            <p className="mt-0.5 text-xs font-black tracking-[0.38em] text-emerald-50 drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]">ETERNAL WINTER</p>
+            <p className="mx-auto mt-2 max-w-xl text-sm font-medium text-emerald-50 drop-shadow-[0_1px_4px_rgba(0,0,0,0.8)] sm:text-base">
+              A living Christmas fantasy MMORPG in your browser — gather, craft, quest,
+              battle and celebrate with real heroes. The scene behind this text is the real game renderer.
+            </p>
+          </div>
+          <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-[#071a24] via-[#071a24]/70 to-transparent px-4 pb-5 pt-14">
+            <div className="mx-auto flex max-w-2xl flex-col items-center gap-2.5">
+              <p className="ck-chip flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-black text-amber-200" role="status">
+                <Icon name="ticket" size={14} />
+                {beta?.mode === "open" ? "Public beta — registration open"
+                  : beta?.mode === "closed" ? "Beta registration currently closed"
+                  : beta?.mode === "setup" ? "First-run setup"
+                  : "Invite-only beta — request an invite or enter your code"}
+              </p>
+              {referral.trim() && (
+                <p className="ck-chip rounded-full px-3.5 py-1.5 text-xs font-bold text-emerald-100" role="status">
+                  Referral code <span className="font-mono font-black text-amber-300">{referral.trim().toUpperCase()}</span> captured — it will be applied when you register.
+                </p>
+              )}
+              <div className="flex flex-wrap justify-center gap-2">
+                {beta?.mode === "open" ? (
+                  <button className="ck-btn-primary flex items-center gap-2 rounded-full px-6 py-3 text-base font-black"
+                    onClick={() => onAuth("register")}>
+                    <Icon name="tree" size={18} /> Play now — create your hero
+                  </button>
+                ) : (
+                  <>
+                    <a href="#request-invite" className="ck-btn-primary flex items-center gap-2 rounded-full px-6 py-3 text-base font-black">
+                      <Icon name="mail" size={18} /> Request a beta invite
+                    </a>
+                    <button className="ck-chip flex items-center gap-2 rounded-full px-6 py-3 text-base font-black text-emerald-50"
+                      onClick={() => onAuth("register")}>
+                      <Icon name="ticket" size={18} className="text-amber-300" /> I have an invite code
+                    </button>
+                  </>
+                )}
+                <button className="ck-chip flex items-center gap-2 rounded-full px-6 py-3 text-base font-black text-emerald-50"
+                  onClick={() => onAuth("login")}>
+                  <Icon name="user" size={18} className="text-amber-300" /> Log in
+                </button>
+              </div>
+              <p className="flex flex-wrap justify-center gap-x-3 gap-y-1 text-xs font-bold text-emerald-100/85" aria-label="Kingdom contents">
+                <span>{cat.worlds.length} regions</span><span aria-hidden>·</span>
+                <span>{cat.zones.length} areas</span><span aria-hidden>·</span>
+                <span>{cat.quests.length} quests</span><span aria-hidden>·</span>
+                <span>{SKILLS.length} skills</span><span aria-hidden>·</span>
+                <span>{cat.coopBosses.length} co-op bosses</span><span aria-hidden>·</span>
+                <span>{beta ? `${beta.onlineNow} hero${beta.onlineNow === 1 ? "" : "es"} online now (real)` : "Live multiplayer"}</span>
+              </p>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <main className="mx-auto flex max-w-5xl flex-col gap-10 px-4 pb-16 pt-8 sm:px-6">
+        {(state.growth?.announcements.length ?? 0) > 0 && (
+          <section aria-label="Kingdom announcements" className="flex flex-col gap-2">
+            {state.growth?.announcements.map((a) => (
+              <article key={a.id} className="ck-card rounded-3xl p-4">
+                <h2 className="flex items-center gap-2 font-serif text-lg font-black text-amber-200">
+                  <Icon name="bell" size={18} /> {a.title}
+                </h2>
+                <p className="mt-1 text-sm leading-relaxed text-white/85">{a.body}</p>
+              </article>
+            ))}
+          </section>
+        )}
+
+        <section aria-labelledby="landing-regions">
+          <h2 id="landing-regions" className="ck-gold-text font-serif text-3xl font-black">Six regions to explore</h2>
+          <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-white/75">
+            Every region is playable today with its own zones, gathering nodes, monsters and NPCs.
+            Deeper regions unlock as your total level grows.
+          </p>
+          <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {cat.worlds.map((w) => (
+              <article key={w.id} className="ck-card rounded-3xl p-4">
+                <h3 className="font-serif text-lg font-black" style={{ color: w.palette[0] }}>{w.name}</h3>
+                <p className="mt-1 text-sm leading-relaxed text-white/80">{w.desc}</p>
+                <p className="mt-2 text-xs font-bold text-amber-200">
+                  {cat.zones.filter((z) => z.world === w.id).length} areas
+                  {w.minTotalLevel > 0 ? ` · unlocks at total level ${w.minTotalLevel}` : " · open from the start"}
+                </p>
+              </article>
+            ))}
+          </div>
+        </section>
+
+        <section aria-labelledby="landing-play">
+          <h2 id="landing-play" className="ck-gold-text font-serif text-3xl font-black">How the kingdom plays</h2>
+          <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {[
+              ["scroll", "Quest & progress", `${cat.quests.length} quests across nine skills — woodcutting, mining, fishing, cooking, crafting, farming, combat, smithing and exploration. Guided tutorial and starter goals from your first login.`],
+              ["dragon", "Cooperative bosses", `${cat.coopBosses.length} shared boss encounters, a royal dungeon, arena snowball duels and time trials — with fair daily reward caps, no gambling and no paid entry.`],
+              ["castle", "Guilds & community", "Found or join a guild from the recruitment board, chat in global/local/guild/party/private channels, party up, and complete shared guild missions every week."],
+              ["gift", "Daily & weekly rewards", "A daily gift with a fair streak (one freeze per week bridges a missed day), rotating weekly challenges, seasonal events and returning-player welcome-back gifts."],
+              ["bow", "Cosmetics, never power", `${cat.cosmetics.length} cosmetic outfits, pets, mounts, emotes and decorations bought with SNOW GOLD earned in-game. Membership and season pass are architecture only — nothing is on sale for real money.`],
+              ["scale", "A real player economy", "Player marketplace with transparent fees, dynamic merchant prices from real supply and demand, and a full SNOW GOLD ledger you can inspect."],
+            ].map(([icon, title, body]) => (
+              <article key={title} className="ck-card rounded-3xl p-4">
+                <h3 className="flex items-center gap-2 font-serif text-lg font-black text-amber-100">
+                  <Icon name={icon as IconName} size={20} className="text-amber-300" /> {title}
+                </h3>
+                <p className="mt-1.5 text-sm leading-relaxed text-white/80">{body}</p>
+              </article>
+            ))}
+          </div>
+          <div className="ck-card mt-3 rounded-3xl p-4">
+            <h3 className="flex items-center gap-2 font-serif text-lg font-black text-amber-100">
+              <Icon name="shield" size={20} className="text-amber-300" /> Character classes — coming with Premium Phase 3
+            </h3>
+            <p className="mt-1.5 text-sm leading-relaxed text-white/80">
+              Frost Knight, Arcane Mage, Shadow Ranger, Winter Paladin, Beast Tamer and Crystal Assassin
+              are designed and planned, but <b>not playable yet</b>. Today your hero grows through the nine
+              skills, equipment and cosmetics. Existing heroes will keep everything when classes arrive.
+            </p>
+          </div>
+        </section>
+
+        <section aria-labelledby="landing-events">
+          <h2 id="landing-events" className="ck-gold-text font-serif text-3xl font-black">Events & seasons</h2>
+          <div className="mt-4 grid gap-3 sm:grid-cols-2">
+            {cat.seasonEvents.slice(0, 4).map((ev) => (
+              <article key={ev.id} className="ck-card rounded-3xl p-4">
+                <h3 className="font-serif text-lg font-black text-amber-100">{ev.name}</h3>
+                <p className="mt-1 text-sm leading-relaxed text-white/80">{ev.desc}</p>
+                <p className="mt-1.5 text-xs font-semibold text-emerald-100/80">{ev.how}</p>
+              </article>
+            ))}
+          </div>
+          {(state.growth?.calendar.length ?? 0) > 0 && (
+            <div className="ck-card mt-3 rounded-3xl p-4">
+              <h3 className="flex items-center gap-2 font-serif text-lg font-black text-amber-100">
+                <Icon name="calendar" size={19} className="text-amber-300" /> Community calendar
+              </h3>
+              <ul className="mt-2 flex flex-col gap-2">
+                {state.growth?.calendar.slice(0, 6).map((item) => (
+                  <li key={item.id} className="rounded-2xl bg-black/25 px-3.5 py-2.5 text-sm">
+                    <span className="font-bold">{item.name}</span>
+                    {item.live && <span className="ml-2 rounded-full bg-emerald-400/25 px-2 py-0.5 text-[11px] font-black text-emerald-200">LIVE</span>}
+                    <span className="mt-0.5 block text-white/75">{item.detail}</span>
+                    {item.endsAt && <span className="text-xs text-amber-200/80">Ends {new Date(item.endsAt).toLocaleString()}</span>}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </section>
+
+        <section aria-labelledby="landing-referral" className="ck-card rounded-3xl p-5">
+          <h2 id="landing-referral" className="flex items-center gap-2 font-serif text-2xl font-black text-amber-100">
+            <Icon name="gift" size={24} className="text-amber-300" /> Invited by a friend?
+          </h2>
+          <p className="mt-1.5 text-sm leading-relaxed text-white/80">
+            Enter their referral code to check it, then register with your beta invite code —
+            your friend earns SNOW GOLD as you reach verified milestones, and you get a welcome gift.
+            A referral code never replaces a beta invite code.
+          </p>
+          <div className="mt-3 flex flex-col gap-2 sm:flex-row">
+            <div className="flex-1">
+              <label className="text-sm font-semibold" htmlFor="landing-referral">Referral code</label>
+              <input id="landing-referral" {...FIELDS.growthPublic.referralCode} value={referral}
+                onChange={(e) => setReferral(e.target.value)} placeholder="CK-XXXX-XXXX" className={inputCls} />
+            </div>
+            <button type="button" disabled={busy} onClick={() => void checkReferral()}
+              className="self-end rounded-full bg-white/15 px-5 py-3 font-black disabled:opacity-50">
+              Check code
+            </button>
+          </div>
+          {referralCheck && (
+            <p className={`mt-2.5 text-sm font-semibold ${referralCheck.ok ? "text-emerald-200" : "text-red-300"}`} role="status">
+              {referralCheck.text}
+            </p>
+          )}
+          <ul className="mt-3 grid gap-1.5 text-sm text-white/80 sm:grid-cols-2">
+            {(state.growth?.referralMilestones ?? []).map((m) => (
+              <li key={m.id} className="flex items-center justify-between gap-2 rounded-xl bg-black/25 px-3 py-2">
+                <span>{m.name}</span>
+                <span className="flex items-center gap-1 font-black text-amber-300"><Coin size={14} /> {m.rewardGold}</span>
+              </li>
+            ))}
+          </ul>
+        </section>
+
+        <section id="request-invite" aria-labelledby="landing-invite" className="ck-card scroll-mt-4 rounded-3xl p-5">
+          <h2 id="landing-invite" className="flex items-center gap-2 font-serif text-2xl font-black text-amber-100">
+            <Icon name="mail" size={24} className="text-amber-300" />
+            {beta?.mode === "open" ? "Registration is open" : "Request a beta invite"}
+          </h2>
+          {beta?.mode === "open" ? (
+            <>
+              <p className="mt-1.5 text-sm leading-relaxed text-white/80">
+                Public beta registration is open — no invite needed.
+              </p>
+              <button className="ck-btn-primary mt-3 rounded-full px-6 py-3 font-black" onClick={() => onAuth("register")}>
+                Create your account
+              </button>
+            </>
+          ) : (
+            <>
+              <p className="mt-1.5 text-sm leading-relaxed text-white/80">
+                Christmas Kingdom is in <b>invite-only beta</b> while we harden the game for public launch.
+                Leave a contact and we will send an invite code if a spot opens — access is not instant,
+                and your contact is stored only to send that invite.
+              </p>
+              <form onSubmit={(e) => void requestInvite(e)} className="mt-3">
+                <label className="text-sm font-semibold" htmlFor="invite-contact">Email or handle we can reach you at</label>
+                <input id="invite-contact" {...FIELDS.growthPublic.contact} value={contact}
+                  onChange={(e) => setContact(e.target.value)} placeholder="you@example.com or @handle" className={inputCls} />
+                <label className="mt-3 block text-sm font-semibold" htmlFor="invite-username">
+                  Desired username <span className="font-normal text-white/55">(optional)</span>
+                </label>
+                <input id="invite-username" {...FIELDS.growthPublic.desiredUsername} value={desiredUsername}
+                  onChange={(e) => setDesiredUsername(e.target.value)} placeholder="e.g. SnowyHero" className={inputCls} />
+                <label className="mt-3 block text-sm font-semibold" htmlFor="invite-message">
+                  Anything we should know? <span className="font-normal text-white/55">(optional)</span>
+                </label>
+                <textarea id="invite-message" {...FIELDS.growthPublic.message} value={message} rows={3}
+                  onChange={(e) => setMessage(e.target.value)}
+                  placeholder="Creator, guild leader, returning tester…" className={inputCls} />
+                {inviteResult && (
+                  <p className={`mt-2.5 text-sm font-semibold ${inviteResult.ok ? "text-emerald-200" : "text-red-300"}`} role="status">
+                    {inviteResult.text}
+                  </p>
+                )}
+                <button type="submit" disabled={busy}
+                  className="ck-btn-primary mt-4 flex w-full items-center justify-center gap-2 rounded-full py-3.5 text-lg font-black disabled:opacity-50">
+                  <Icon name="mail" size={19} /> {busy ? "Sending…" : "Request invite"}
+                </button>
+                <p className="mt-2 text-center text-xs text-white/55">
+                  Already have a code?{" "}
+                  <button type="button" className="font-black text-amber-300 underline" onClick={() => onAuth("register")}>
+                    Register with your invite code
+                  </button>
+                </p>
+              </form>
+            </>
+          )}
+        </section>
+
+        <section aria-labelledby="landing-faq">
+          <h2 id="landing-faq" className="ck-gold-text font-serif text-3xl font-black">Questions</h2>
+          <div className="mt-4 flex flex-col gap-1.5">
+            {faqs.map(([q, a]) => (
+              <div key={q} className="ck-card rounded-2xl">
+                <button aria-label={`Answer: ${q}`} aria-expanded={faqOpen === q}
+                  onClick={() => setFaqOpen(faqOpen === q ? null : q)}
+                  className="flex w-full items-center justify-between px-4 py-3 text-left font-bold">
+                  <span>{q}</span><span aria-hidden>{faqOpen === q ? "▾" : "▸"}</span>
+                </button>
+                {faqOpen === q && <p className="px-4 pb-3.5 text-sm leading-relaxed text-white/85">{a}</p>}
+              </div>
+            ))}
+          </div>
+          <div className="mt-4 flex flex-col gap-2">
+            <StatusCard state={state} />
+            <LegalSections />
+          </div>
+        </section>
+
+        <footer className="border-t border-amber-300/20 pt-5 text-center text-xs leading-relaxed text-white/55">
+          <p>Christmas Kingdom: Eternal Winter · {beta?.version ?? "Beta"} · Free to play · Cosmetic-only store · No pay-to-win, no gambling, no loot boxes</p>
+          <p>SNOW GOLD is in-game coin only — never cash, crypto or an investment. Payments are not enabled; real-money revenue is $0.</p>
+        </footer>
+      </main>
     </div>
   );
 }
@@ -1423,6 +1849,8 @@ function Panels(props: PanelProps) {
     case "admin": return <AdminPanel {...props} />;
     case "settings": return <SettingsPanel {...props} />;
     case "plus": return <KingdomPlusPanel {...props} />;
+    case "growth": return <GrowthPanel {...props} />;
+    case "community": return <CommunityPanel {...props} />;
     case "more": return <MorePanel {...props} />;
     default: return null;
   }
@@ -3749,6 +4177,9 @@ function AdminPanel({ state, run, admin, setAdmin, toast }: PanelProps) {
   const [expenseForm, setExpenseForm] = useState({ category: "", amount: "", currency: "USD", note: "" });
   const [grantTarget, setGrantTarget] = useState("");
   const [sponsorMetaForm, setSponsorMetaForm] = useState({ agreementApproved: false, campaignType: "general", placement: "" });
+  const [annForm, setAnnForm] = useState({ title: "", body: "", startsAt: "", endsAt: "" });
+  const [draftKind, setDraftKind] = useState("weekly_update");
+  const [adForm, setAdForm] = useState({ campaign: "", amount: "", currency: "USD", notes: "" });
 
   const load = useCallback(async (extraArgs: AnyRec = {}) => {
     try {
@@ -3795,6 +4226,7 @@ function AdminPanel({ state, run, admin, setAdmin, toast }: PanelProps) {
     ["market", " Market & Cosmetics", can("cosmetics_manage") || can("economy_view")],
     ["sponsors", " Sponsors", can("sponsors_manage") || can("economy_view")],
     ["business", " Business", can("economy_view") || can("commercial_manage")],
+    ["growth", " Growth", can("growth_view") || can("growth_manage") || can("referral_review") || can("creator_manage")],
     ["security", " Security", can("security_view")],
     ["backup", " Backup", can("backup")],
     ["roles", " Roles", true],
@@ -4986,6 +5418,297 @@ function AdminPanel({ state, run, admin, setAdmin, toast }: PanelProps) {
         </div>
       )}
 
+      {tab === "growth" && (() => {
+        const g = a.growth ?? {};
+        const ret = g.retention ?? {};
+        const retCell = (label: string, r: AnyRec) => (
+          <Stat label={label}
+            value={r?.pct === null || r?.pct === undefined ? "No data yet" : `${r.pct}%`}
+            sub={r?.cohort ? `${r.retained}/${r.cohort} accounts` : "no account old enough"} />
+        );
+        return (
+          <div className="flex flex-col gap-3">
+            <p className="text-white/75">
+              Growth analytics from verified records only. No-data states mean the history does not
+              exist yet — nothing is backfilled. Social drafts are never posted by the game.
+            </p>
+            {(g.alerts ?? []).length > 0 && (
+              <div className="rounded-2xl bg-amber-400/15 p-3">
+                <p className="font-bold text-amber-200">Growth alerts</p>
+                {(g.alerts as AnyRec[]).map((al, i) => (
+                  <p key={i} className="text-xs text-white/85"><b>{al.kind}</b> — {al.detail}</p>
+                ))}
+              </div>
+            )}
+            <div className="grid grid-cols-3 gap-2">
+              <Stat label="Total registrations" value={g.registrations ?? "…"} sub={`${g.heroes ?? 0} heroes created`} />
+              <Stat label="DAU / WAU / MAU" value={`${g.dau ?? "…"} / ${g.wau ?? "…"} / ${g.mau ?? "…"}`} />
+              <Stat label="New vs returning (7d)" value={`${g.newVsReturning7d?.newPlayers ?? "…"} / ${g.newVsReturning7d?.returning ?? "…"}`} />
+              {retCell("Day 1 retention", ret.day1)}
+              {retCell("Day 7 retention", ret.day7)}
+              {retCell("Day 30 retention", ret.day30)}
+              <Stat label="Median session (approx.)"
+                value={g.sessionDuration?.medianMinutes === null || g.sessionDuration?.medianMinutes === undefined
+                  ? "No data yet" : `${g.sessionDuration.medianMinutes} min`}
+                sub={`sample ${g.sessionDuration?.sample ?? 0} sessions`} />
+              <Stat label="Paying conversion" value={g.paying?.conversionPct === null ? "No data" : `${g.paying?.conversionPct ?? 0}%`}
+                sub="payments disabled · revenue $0" />
+              <Stat label="Chat messages (7d)" value={g.community?.chat7d ?? "…"}
+                sub={Object.entries(g.community?.chatByChannel7d ?? {}).map(([k, v]) => `${k} ${String(v)}`).join(" · ")} />
+            </div>
+            <p className="text-xs text-white/60">{ret.note} {g.sessionDuration?.note} {g.paying?.note}</p>
+            <div className="ck-card rounded-2xl p-3">
+              <p className="font-bold">Registration sources</p>
+              {Object.entries(g.sources ?? {}).length === 0
+                ? <p className="text-white/60">No source records yet.</p>
+                : Object.entries(g.sources ?? {}).map(([k, v]) => (
+                  <p key={k} className="text-xs text-white/80">{k}: {String(v)}</p>
+                ))}
+              <p className="mt-1.5 font-bold">Acquisition cost</p>
+              <p className="text-xs text-white/75">{g.acquisitionCost?.note}</p>
+              {(g.acquisitionCost?.byCurrency ?? []).map((c: AnyRec) => (
+                <p key={c.currency} className="text-xs text-white/80">
+                  {c.spend.toFixed(2)} {c.currency} spent · {c.perRegistration === null ? "—" : `${c.perRegistration.toFixed(2)} ${c.currency}`} per registration
+                </p>
+              ))}
+            </div>
+            <div className="ck-card rounded-2xl p-3">
+              <p className="font-bold">Referral funnel</p>
+              <p className="text-xs leading-relaxed text-white/80">
+                Codes issued {g.referral?.codesIssued ?? 0} · referred registrations {g.referral?.referredRegistrations ?? 0}
+                {" "}({g.referral?.conversionPct === null ? "—" : `${g.referral?.conversionPct}%`} of registrations) ·
+                heroes {g.referral?.heroesCreated ?? 0} · tutorial {g.referral?.tutorialComplete ?? 0} ·
+                total Lv 20 {g.referral?.totalLevel20 ?? 0} · guild {g.referral?.guildJoined ?? 0} ·
+                flagged {g.referral?.flagged ?? 0} · confirmed abuse {g.referral?.confirmedAbuse ?? 0} ·
+                rewards paid {g.referral?.rewardsPaidGold ?? 0} SNOW GOLD (cap {g.referral?.monthlyCapGold ?? 0}/referrer/month)
+              </p>
+              {(g.referral?.records ?? []).map((r: AnyRec) => (
+                <div key={r.referredAccountId} className="mt-1.5 flex flex-wrap items-center gap-2 rounded-xl bg-black/25 px-3 py-2 text-xs">
+                  <span className="flex-1">
+                    <b>{r.referredHero ?? r.referred}</b> referred by <b>{r.referrerHero ?? r.referrer}</b>
+                    {" "}· {new Date(r.at).toLocaleDateString()} · {r.review}
+                    {r.flagReasons?.length > 0 && <span className="block text-amber-200">{r.flagReasons.join("; ")}</span>}
+                  </span>
+                  {can("referral_review") && r.review === "flagged" && (
+                    <>
+                      <button aria-label={`Clear referral for ${r.referred}`} className={smallBtn}
+                        onClick={() => void act({ action: "referral_review", referredAccountId: r.referredAccountId, decision: "clear" })}>
+                        Clear (genuine)
+                      </button>
+                      <button aria-label={`Confirm duplicate referral for ${r.referred}`}
+                        className="rounded-full bg-red-600 px-3 py-1.5 text-xs font-bold"
+                        onClick={() => void act({ action: "referral_review", referredAccountId: r.referredAccountId, decision: "confirm" })}>
+                        Confirm duplicate
+                      </button>
+                    </>
+                  )}
+                </div>
+              ))}
+            </div>
+            {can("growth_manage") && (
+              <div className="ck-card rounded-2xl p-3">
+                <p className="font-bold">Scheduled announcements</p>
+                <label className={labelCls} htmlFor="ann-title">Title</label>
+                <input id="ann-title" {...FIELDS.admin.title} className={inputCls} value={annForm.title}
+                  onChange={(e) => setAnnForm({ ...annForm, title: e.target.value })} placeholder="Winter Festival begins" />
+                <label className={labelCls} htmlFor="ann-body">Body</label>
+                <textarea id="ann-body" {...FIELDS.admin.body} className={inputCls} rows={2} value={annForm.body}
+                  onChange={(e) => setAnnForm({ ...annForm, body: e.target.value })}
+                  placeholder="What is happening, where, and until when?" />
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className={labelCls} htmlFor="ann-starts">Starts (empty = now)</label>
+                    <input id="ann-starts" type="datetime-local" className={inputCls} value={annForm.startsAt}
+                      onChange={(e) => setAnnForm({ ...annForm, startsAt: e.target.value })} />
+                  </div>
+                  <div>
+                    <label className={labelCls} htmlFor="ann-ends">Ends (empty = +7 days)</label>
+                    <input id="ann-ends" type="datetime-local" className={inputCls} value={annForm.endsAt}
+                      onChange={(e) => setAnnForm({ ...annForm, endsAt: e.target.value })} />
+                  </div>
+                </div>
+                <button className="ck-btn-primary mt-2.5 rounded-full px-5 py-2 font-black"
+                  onClick={() => void act({
+                    action: "announcement_create", title: annForm.title.trim(), body: annForm.body.trim(),
+                    startsAt: annForm.startsAt ? new Date(annForm.startsAt).toISOString() : undefined,
+                    endsAt: annForm.endsAt ? new Date(annForm.endsAt).toISOString() : undefined,
+                  }).then((r) => { if (r?.ok) setAnnForm({ title: "", body: "", startsAt: "", endsAt: "" }); })}>
+                  Publish / schedule announcement
+                </button>
+                {(g.announcements ?? []).map((ann: AnyRec) => (
+                  <div key={ann.id} className="mt-1.5 flex flex-wrap items-center gap-2 rounded-xl bg-black/25 px-3 py-2 text-xs">
+                    <span className="flex-1">
+                      <b>{ann.title}</b> {ann.live ? <span className="font-black text-emerald-300">LIVE</span> : <span className="text-white/55">scheduled/ended</span>}
+                      <span className="block text-white/65">{ann.body}</span>
+                      <span className="text-white/50">{new Date(ann.startsAt).toLocaleString()} → {new Date(ann.endsAt).toLocaleString()}</span>
+                    </span>
+                    <button aria-label={`Delete announcement ${ann.title}`} className={smallBtn}
+                      onClick={() => void act({ action: "announcement_delete", announcementId: ann.id })}>Delete</button>
+                  </div>
+                ))}
+              </div>
+            )}
+            {can("growth_manage") && (
+              <div className="ck-card rounded-2xl p-3">
+                <p className="font-bold">Beta invite requests</p>
+                {(g.inviteRequests ?? []).length === 0 && <p className="text-white/60">No invite requests yet.</p>}
+                {(g.inviteRequests ?? []).map((r: AnyRec) => (
+                  <div key={r.id} className="mt-1.5 rounded-xl bg-black/25 px-3 py-2 text-xs">
+                    <p><b>{r.contact}</b> · {r.status} · {new Date(r.at).toLocaleString()}
+                      {r.desiredUsername ? ` · wants @${r.desiredUsername}` : ""}
+                      {r.referralCode ? ` · referral ${r.referralCode}` : ""} · source {r.source}</p>
+                    {r.message && <p className="text-white/70">{r.message}</p>}
+                    <span className="mt-1 flex flex-wrap gap-1.5">
+                      {(["invited", "declined", "pending"] as const).map((s) => (
+                        <button key={s} aria-label={`Mark invite request from ${r.contact} as ${s}`} className={smallBtn}
+                          onClick={() => void act({ action: "invite_request_update", inviteRequestId: r.id, requestStatus: s })}>
+                          {s}
+                        </button>
+                      ))}
+                      <button aria-label={`Delete invite request from ${r.contact}`}
+                        className="rounded-full bg-red-600 px-3 py-1.5 text-xs font-bold"
+                        onClick={() => void act({ action: "invite_request_update", inviteRequestId: r.id, requestStatus: "deleted" })}>
+                        Delete contact
+                      </button>
+                    </span>
+                  </div>
+                ))}
+                <p className="mt-1.5 text-xs text-white/55">
+                  Create invite codes in Beta &amp; Support, then send them through your own channel.
+                  Contacts are stored only to send invites; delete them when done.
+                </p>
+              </div>
+            )}
+            {can("creator_manage") && (
+              <div className="ck-card rounded-2xl p-3">
+                <p className="font-bold">Creator program</p>
+                {(g.creators ?? []).length === 0 && <p className="text-white/60">No creator applications yet.</p>}
+                {(g.creators ?? []).map((c: AnyRec) => (
+                  <div key={c.accountId} className="mt-1.5 rounded-xl bg-black/25 px-3 py-2 text-xs">
+                    <p><b>{c.hero ?? c.username}</b> · {c.status} · {c.platform} · applied {new Date(c.appliedAt).toLocaleDateString()}</p>
+                    {c.channelUrl && <p><a className="text-sky-300 underline" href={c.channelUrl} target="_blank" rel="noreferrer">{c.channelUrl}</a></p>}
+                    {c.audienceNote && <p className="text-white/70">{c.audienceNote}</p>}
+                    <p className="text-white/75">
+                      Verified referrals {c.referredRegistrations} · reached total Lv 20: {c.referredLevel20} ·
+                      bonus paid {c.bonusPaidGold} SNOW GOLD ({c.bonusGold} per verified hero, owner-approved only)
+                    </p>
+                    <span className="mt-1 flex flex-wrap gap-1.5">
+                      {(["approved", "rejected", "suspended"] as const).map((d) => (
+                        <button key={d} aria-label={`Mark creator ${c.username} as ${d}`} className={smallBtn}
+                          onClick={() => void act({ action: "creator_review", targetAccountId: c.accountId, decision: d })}>
+                          {d}
+                        </button>
+                      ))}
+                      {c.status === "approved" && (
+                        <button aria-label={`Approve creator bonus payout for ${c.username}`}
+                          className="rounded-full bg-amber-400 px-3 py-1.5 text-xs font-black text-black"
+                          onClick={() => void act({ action: "creator_payout_approve", targetAccountId: c.accountId })}>
+                          Approve bonus payout
+                        </button>
+                      )}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+            {can("growth_manage") && (
+              <div className="ck-card rounded-2xl p-3">
+                <p className="font-bold">Social media drafts (owner approval — never auto-posted)</p>
+                <div className="mt-1.5 flex flex-wrap items-end gap-2">
+                  <div className="min-w-44 flex-1">
+                    <label className={labelCls} htmlFor="draft-kind">Draft kind</label>
+                    <select id="draft-kind" value={draftKind} onChange={(e) => setDraftKind(e.target.value)} className={inputCls}>
+                      <option value="weekly_update">Weekly update</option>
+                      <option value="event_spotlight">Event spotlight</option>
+                      <option value="boss_call">Boss call</option>
+                      <option value="invite_wave">Invite wave</option>
+                      <option value="milestone">Milestone</option>
+                    </select>
+                  </div>
+                  <button className="ck-btn-primary rounded-full px-5 py-2.5 font-black"
+                    onClick={() => void act({ action: "social_draft_generate", draftKind })}>
+                    Generate draft from real data
+                  </button>
+                </div>
+                {(g.socialDrafts ?? []).map((d: AnyRec) => (
+                  <div key={d.id} className="mt-1.5 rounded-xl bg-black/25 px-3 py-2 text-xs">
+                    <p className="font-bold">{d.kind} · {d.status} · {new Date(d.createdAt).toLocaleString()}</p>
+                    <p className="mt-0.5 leading-relaxed text-white/85">{d.text}</p>
+                    <span className="mt-1 flex flex-wrap gap-1.5">
+                      <button aria-label="Copy social draft" className={smallBtn}
+                        onClick={() => { void navigator.clipboard?.writeText(d.text).then(() => toast("Draft copied. Post it manually only after owner approval.")); }}>
+                        Copy
+                      </button>
+                      {(["approved", "discarded", "draft"] as const).map((s) => (
+                        <button key={s} aria-label={`Mark draft as ${s}`} className={smallBtn}
+                          onClick={() => void act({ action: "social_draft_update", draftId: d.id, draftStatus: s })}>
+                          {s}
+                        </button>
+                      ))}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+            {can("growth_manage") && (
+              <div className="ck-card rounded-2xl p-3">
+                <p className="font-bold">Advertising spend (actual spend only)</p>
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <div>
+                    <label className={labelCls} htmlFor="ad-campaign">Campaign</label>
+                    <input id="ad-campaign" {...FIELDS.admin.campaign} className={inputCls} value={adForm.campaign}
+                      onChange={(e) => setAdForm({ ...adForm, campaign: e.target.value })} placeholder="December invite wave" />
+                  </div>
+                  <div>
+                    <label className={labelCls} htmlFor="ad-amount">Amount spent</label>
+                    <input id="ad-amount" inputMode="decimal" className={inputCls} value={adForm.amount}
+                      onChange={(e) => setAdForm({ ...adForm, amount: e.target.value })} placeholder="25.00" />
+                  </div>
+                  <div>
+                    <label className={labelCls} htmlFor="ad-currency">Currency</label>
+                    <input id="ad-currency" {...FIELDS.admin.currency} className={inputCls} value={adForm.currency}
+                      onChange={(e) => setAdForm({ ...adForm, currency: e.target.value.toUpperCase() })} placeholder="USD" />
+                  </div>
+                  <div>
+                    <label className={labelCls} htmlFor="ad-notes">Note</label>
+                    <input id="ad-notes" {...FIELDS.admin.notes} className={inputCls} value={adForm.notes}
+                      onChange={(e) => setAdForm({ ...adForm, notes: e.target.value })} placeholder="Where it ran" />
+                  </div>
+                </div>
+                <button className="ck-btn-primary mt-2.5 rounded-full px-5 py-2 font-black"
+                  onClick={() => {
+                    const amountMinor = Math.round(Number(adForm.amount) * 100);
+                    if (!Number.isFinite(amountMinor) || amountMinor <= 0) { toast("Enter the actual amount spent.", false); return; }
+                    void act({
+                      action: "ad_spend_add", campaign: adForm.campaign.trim() || "Campaign",
+                      amountMinor, currency: adForm.currency.trim() || "USD", notes: adForm.notes.trim(),
+                    }).then((r) => { if (r?.ok) setAdForm({ campaign: "", amount: "", currency: "USD", notes: "" }); });
+                  }}>
+                  Record ad spend
+                </button>
+                {(g.adSpend ?? []).map((s: AnyRec) => (
+                  <div key={s.id} className="mt-1.5 flex flex-wrap items-center gap-2 rounded-xl bg-black/25 px-3 py-2 text-xs">
+                    <span className="flex-1"><b>{s.campaign}</b> · {s.amount.toFixed(2)} {s.currency} · {new Date(s.at).toLocaleDateString()}{s.note ? ` · ${s.note}` : ""}</span>
+                    <button aria-label={`Delete ad spend ${s.campaign}`} className={smallBtn}
+                      onClick={() => void act({ action: "ad_spend_delete", expenseId: s.id })}>Delete</button>
+                  </div>
+                ))}
+              </div>
+            )}
+            <div className="ck-card rounded-2xl p-3">
+              <p className="font-bold">Weekly growth report (generated from real records)</p>
+              <pre className="mt-1.5 whitespace-pre-wrap rounded-xl bg-black/30 px-3.5 py-2.5 text-xs leading-relaxed text-white/85">
+                {g.weeklyReport ?? "No report data yet."}
+              </pre>
+              <button className={smallBtn}
+                onClick={() => { void navigator.clipboard?.writeText(g.weeklyReport ?? "").then(() => toast("Weekly growth report copied.")); }}>
+                Copy report
+              </button>
+            </div>
+          </div>
+        );
+      })()}
+
       {tab === "exports" && (
         <div className="flex flex-col gap-3">
           <div className="grid grid-cols-3 gap-2">
@@ -5497,6 +6220,656 @@ function KingdomPlusPanel({ state, ch, run, setPanel }: PanelProps) {
 }
 
 
+// ---- Growth Engine: Invite & Rewards panel ----
+function GrowthPanel({ state, ch, run, setPanel, toast }: PanelProps) {
+  const growth = state.growth;
+  const me = growth?.me;
+  const [tab, setTab] = useState<"referrals" | "rewards" | "creator">("referrals");
+  const [platform, setPlatform] = useState("youtube");
+  const [channelUrl, setChannelUrl] = useState("");
+  const [audienceNote, setAudienceNote] = useState("");
+  const [disclosure, setDisclosure] = useState(false);
+  if (!growth || !me) {
+    return <p className="text-sm text-white/75">Growth data is loading — reopen this panel in a moment.</p>;
+  }
+  const inviteText = me.referralCode
+    ? `Join me in Christmas Kingdom: Eternal Winter, a free Christmas fantasy MMORPG in your browser. It is in invite-only beta, so you will need a beta invite code — when you register, enter my referral code ${me.referralCode} too and we both earn SNOW GOLD as you reach milestones.`
+    : "";
+  const copyText = async (text: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast(`${label} copied. Share it anywhere — no tracking links, ever.`);
+    } catch {
+      toast("Copy failed on this device — long-press the text to copy it manually.", false);
+    }
+  };
+  const shareInvite = async () => {
+    const nav = navigator as Navigator & { share?: (d: { title: string; text: string }) => Promise<void> };
+    if (nav.share) {
+      try { await nav.share({ title: "Christmas Kingdom: Eternal Winter", text: inviteText }); return; }
+      catch { /* user cancelled; fall through to copy */ }
+    }
+    await copyText(inviteText, "Invite message");
+  };
+  const dailyReady = ch.lastDaily !== new Date().toISOString().slice(0, 10);
+  const nextAchievements = state.catalog.achievements
+    .filter((a) => !ch.claimedAchievements.includes(a.id))
+    .map((a) => ({ ...a, progress: Math.min(a.target, ch.counters[a.counter] ?? 0) }))
+    .sort((a, b) => (b.progress / b.target) - (a.progress / a.target))
+    .slice(0, 3);
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="grid grid-cols-3 gap-1.5" role="group" aria-label="Invite and rewards sections">
+        {([["referrals", "gift", "Referrals"], ["rewards", "star", "Rewards"], ["creator", "sparkle", "Creator"]] as const).map(([id, icon, label]) => (
+          <button key={id} type="button" aria-pressed={tab === id} onClick={() => setTab(id)}
+            className={`ck-tab flex items-center justify-center gap-1.5 rounded-full py-2.5 text-sm font-bold ${tab === id ? "ck-tab-active" : "bg-white/10"}`}>
+            <Icon name={icon} size={15} /> {label}
+          </button>
+        ))}
+      </div>
+
+      {tab === "referrals" && (
+        <>
+          <div className="ck-card rounded-3xl p-4">
+            <h3 className="flex items-center gap-2 font-serif text-lg font-black text-amber-100">
+              <Icon name="gift" size={20} className="text-amber-300" /> Your referral code
+            </h3>
+            {me.referralCode ? (
+              <>
+                <p className="mt-2 rounded-2xl border border-amber-300/40 bg-black/40 px-4 py-3 text-center font-mono text-2xl font-black tracking-widest text-amber-300">
+                  {me.referralCode}
+                </p>
+                <p className="mt-2 text-sm leading-relaxed text-white/80">
+                  Friends register with a <b>beta invite code plus your referral code</b> (or a link
+                  ending in <span className="font-mono">?ref={me.referralCode.replace("CK-", "").replace("-", "")}</span> where
+                  links are supported). You earn SNOW GOLD as they genuinely reach milestones —
+                  up to {me.referralMonthlyCap.toLocaleString()} per month
+                  ({me.referralGoldThisMonth.toLocaleString()} earned this month).
+                </p>
+                <div className="mt-3 flex flex-wrap gap-1.5">
+                  <button className={smallBtn} onClick={() => void copyText(me.referralCode ?? "", "Referral code")}>Copy code</button>
+                  <button className={smallBtn} onClick={() => void copyText(inviteText, "Invite message")}>Copy invite message</button>
+                  <button className="ck-btn-primary rounded-full px-4 py-1.5 text-xs font-black" onClick={() => void shareInvite()}>
+                    Share invite
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <p className="mt-1.5 text-sm text-white/80">
+                  Get your unique code and earn SNOW GOLD when friends you invite reach verified milestones.
+                </p>
+                <button className="ck-btn-primary mt-3 rounded-full px-5 py-2.5 font-black"
+                  onClick={() => void run(api.growthAction({ action: "ensure_code" }))}>
+                  Get my referral code
+                </button>
+              </>
+            )}
+            <ul className="mt-3 grid gap-1.5 text-sm text-white/80 sm:grid-cols-2">
+              {growth.referralMilestones.map((m) => (
+                <li key={m.id} className="rounded-xl bg-black/25 px-3 py-2">
+                  <span className="flex items-center justify-between gap-2">
+                    <b>{m.name}</b>
+                    <span className="flex items-center gap-1 font-black text-amber-300"><Coin size={14} /> {m.rewardGold}</span>
+                  </span>
+                  <span className="text-xs text-white/65">{m.desc}</span>
+                </li>
+              ))}
+            </ul>
+            <p className="mt-2.5 text-xs leading-relaxed text-white/60">{growth.referralRules}</p>
+          </div>
+
+          {me.referredBy && (
+            <div className="ck-card rounded-3xl p-4">
+              <h3 className="font-serif font-black text-amber-100">You were invited by {me.referredBy.heroName ?? "a kingdom hero"}</h3>
+              {me.referredBy.welcomeClaimed ? (
+                <p className="mt-1 text-sm text-white/75">Welcome gift claimed. Keep reaching milestones — your friend earns SNOW GOLD as you grow.</p>
+              ) : (
+                <>
+                  <p className="mt-1 text-sm text-white/80">A welcome gift of {me.referredBy.welcomeGold} SNOW GOLD is waiting for your hero.</p>
+                  <button className="ck-btn-primary mt-2.5 rounded-full px-5 py-2.5 font-black"
+                    onClick={() => void run(api.growthAction({ action: "claim_welcome" }))}>
+                    Claim welcome gift
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+
+          <div className="ck-card rounded-3xl p-4">
+            <h3 className="font-serif font-black text-amber-100">Referral history</h3>
+            {me.referrals.length === 0 ? (
+              <p className="mt-1 text-sm text-white/70">
+                No referrals yet. Share your code with friends who receive a beta invite —
+                their milestones will appear here with claim buttons.
+              </p>
+            ) : me.referrals.map((r) => (
+              <div key={r.referredAccountId} className="mt-2.5 rounded-2xl bg-black/25 p-3">
+                <p className="flex flex-wrap items-center gap-x-2 text-sm font-bold">
+                  {r.heroName ?? "Hero not created yet"}
+                  <span className="text-xs font-semibold text-white/60">
+                    joined {new Date(r.joinedAt).toLocaleDateString()}
+                    {r.totalLevel !== null ? ` · total Lv ${r.totalLevel}` : ""}
+                  </span>
+                  {r.review === "flagged" && (
+                    <span className="rounded-full bg-amber-400/25 px-2 py-0.5 text-[11px] font-black text-amber-200">UNDER REVIEW — rewards withheld</span>
+                  )}
+                  {r.review === "confirmed" && (
+                    <span className="rounded-full bg-red-400/25 px-2 py-0.5 text-[11px] font-black text-red-200">CONFIRMED DUPLICATE — no rewards</span>
+                  )}
+                </p>
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {r.milestones.map((m) => (
+                    <button key={m.id}
+                      aria-label={`Claim ${m.name} referral reward (${m.rewardGold} SNOW GOLD)`}
+                      disabled={!m.met || m.claimed || r.review !== "clear"}
+                      onClick={() => void run(api.growthAction({
+                        action: "claim_referral", referredAccountId: r.referredAccountId, milestoneId: m.id,
+                      }))}
+                      className={`rounded-full px-3 py-1.5 text-xs font-bold ${m.claimed
+                        ? "bg-emerald-400/25 text-emerald-200"
+                        : m.met && r.review === "clear"
+                          ? "bg-amber-400 text-black"
+                          : "bg-white/10 text-white/55"}`}>
+                      {m.claimed ? `✓ ${m.name}` : `${m.name} · ${m.rewardGold}`}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        </>
+      )}
+
+      {tab === "rewards" && (
+        <>
+          {me.returning?.eligible && (
+            <div className="rounded-3xl border border-amber-300/50 bg-amber-400/15 p-4">
+              <h3 className="flex items-center gap-2 font-serif text-lg font-black text-amber-100">
+                <Icon name="tree" size={20} className="text-amber-300" /> Welcome back, hero!
+              </h3>
+              <p className="mt-1 text-sm text-white/85">
+                You were away {me.returning.absenceDays}+ days. Claim {me.returning.rewardGold} SNOW GOLD
+                and full energy, then check Events and this week's challenges to catch up.
+              </p>
+              <button className="ck-btn-primary mt-2.5 rounded-full px-5 py-2.5 font-black"
+                onClick={() => void run(api.growthAction({ action: "claim_returning" }))}>
+                Claim welcome-back gift
+              </button>
+            </div>
+          )}
+          <div className="ck-card rounded-3xl p-4">
+            <h3 className="flex items-center gap-2 font-serif font-black text-amber-100">
+              <Icon name="gift" size={18} className="text-amber-300" /> Daily gift & streak
+            </h3>
+            <p className="mt-1 text-sm leading-relaxed text-white/80">
+              Streak: <b>{ch.dailyStreak} day{ch.dailyStreak === 1 ? "" : "s"}</b>. Missing one day no longer
+              wipes your streak — one freeze per week bridges the gap automatically. The streak bonus is
+              capped so it stays a thank-you, not an income.
+            </p>
+            <button disabled={!dailyReady}
+              className="ck-btn-primary mt-2.5 rounded-full px-5 py-2.5 font-black disabled:opacity-45"
+              onClick={() => void run(api.dailyClaim({}))}>
+              {dailyReady ? "Claim today's gift" : "Today's gift claimed — back tomorrow"}
+            </button>
+          </div>
+          <div className="ck-card rounded-3xl p-4">
+            <h3 className="flex items-center gap-2 font-serif font-black text-amber-100">
+              <Icon name="calendar" size={18} className="text-amber-300" /> Weekly challenges
+            </h3>
+            {me.weekly ? (
+              <>
+                <p className="mt-1 text-xs text-white/65">
+                  Week {me.weekly.week} · resets {new Date(me.weekly.endsAt).toLocaleString()} (UTC Monday).
+                  {me.weekly.started
+                    ? " Progress counts from when your week started (first login this week)."
+                    : " Your week starts at your next login or when you claim — progress counts from then."}
+                </p>
+                <div className="mt-2.5 flex flex-col gap-2">
+                  {me.weekly.challenges.map((c) => (
+                    <div key={c.id} className="rounded-2xl bg-black/25 p-3">
+                      <p className="flex items-center justify-between gap-2 text-sm font-bold">
+                        <span>{c.name}</span>
+                        <span className="flex items-center gap-1 text-amber-300"><Coin size={14} /> {c.rewardGold}</span>
+                      </p>
+                      <p className="text-xs text-white/70">{c.desc}</p>
+                      <div className="mt-1.5 flex items-center gap-2">
+                        <div className="h-2 flex-1 overflow-hidden rounded-full bg-black/60" role="progressbar"
+                          aria-label={`${c.name} progress`} aria-valuenow={c.progress} aria-valuemax={c.target}>
+                          <div className="h-full rounded-full bg-gradient-to-r from-amber-500 to-amber-300"
+                            style={{ width: `${Math.round((c.progress / Math.max(1, c.target)) * 100)}%` }} />
+                        </div>
+                        <span className="text-xs font-black text-amber-200">{c.progress}/{c.target}</span>
+                        <button disabled={c.claimed || c.progress < c.target}
+                          aria-label={`Claim weekly challenge ${c.name}`}
+                          onClick={() => void run(api.growthAction({ action: "claim_weekly", challengeId: c.id }))}
+                          className="rounded-full bg-amber-400 px-3.5 py-1.5 text-xs font-black text-black disabled:bg-white/15 disabled:text-white/55">
+                          {c.claimed ? "Claimed" : "Claim"}
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </>
+            ) : <p className="mt-1 text-sm text-white/70">Weekly challenges appear once your hero is created.</p>}
+          </div>
+          <div className="ck-card rounded-3xl p-4">
+            <h3 className="flex items-center gap-2 font-serif font-black text-amber-100">
+              <Icon name="castle" size={18} className="text-amber-300" /> Guild mission
+            </h3>
+            {me.guildMission ? (
+              <>
+                <p className="mt-1 text-sm text-white/85">
+                  <b>{me.guildMission.name}</b> with {me.guildMission.guildName}: {me.guildMission.desc}
+                </p>
+                <p className="mt-1 text-xs text-white/65">
+                  Guild progress {me.guildMission.progress}/{me.guildMission.target} · your contribution{" "}
+                  {me.guildMission.myContribution} (claim needs {me.guildMission.minContribution}+) ·
+                  ends {new Date(me.guildMission.endsAt).toLocaleString()}
+                </p>
+                <div className="mt-1.5 h-2 overflow-hidden rounded-full bg-black/60" role="progressbar"
+                  aria-label="Guild mission progress" aria-valuenow={Math.min(me.guildMission.progress, me.guildMission.target)}
+                  aria-valuemax={me.guildMission.target}>
+                  <div className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-emerald-300"
+                    style={{ width: `${Math.round(Math.min(1, me.guildMission.progress / Math.max(1, me.guildMission.target)) * 100)}%` }} />
+                </div>
+                <button disabled={me.guildMission.claimed}
+                  className="ck-btn-primary mt-2.5 rounded-full px-5 py-2.5 font-black disabled:opacity-45"
+                  onClick={() => void run(api.growthAction({ action: "claim_guild_mission" }))}>
+                  {me.guildMission.claimed ? "Guild mission claimed" : `Claim ${me.guildMission.rewardGold} SNOW GOLD`}
+                </button>
+              </>
+            ) : (
+              <>
+                <p className="mt-1 text-sm text-white/80">
+                  Join a guild to take on a shared weekly mission — every contributing member claims the reward.
+                </p>
+                <button className={smallBtn} onClick={() => setPanel("community")}>Browse recruiting guilds</button>
+              </>
+            )}
+          </div>
+          <div className="ck-card rounded-3xl p-4">
+            <h3 className="flex items-center gap-2 font-serif font-black text-amber-100">
+              <Icon name="medal" size={18} className="text-amber-300" /> Closest achievements
+            </h3>
+            {nextAchievements.length === 0
+              ? <p className="mt-1 text-sm text-white/70">All achievements claimed — legendary!</p>
+              : nextAchievements.map((a) => (
+                <p key={a.id} className="mt-1.5 flex items-center justify-between gap-2 text-sm text-white/85">
+                  <span>{a.name} <span className="text-xs text-white/60">{a.progress}/{a.target}</span></span>
+                  <span className="flex items-center gap-1 font-black text-amber-300"><Coin size={13} /> {a.rewardGold}</span>
+                </p>
+              ))}
+            <div className="mt-2.5 flex flex-wrap gap-1.5">
+              <button className={smallBtn} onClick={() => setPanel("achievements")}>All achievements</button>
+              <button className={smallBtn} onClick={() => setPanel("events")}>Seasonal events</button>
+              <button className={smallBtn} onClick={() => setPanel("plus")}>Guide & next goals</button>
+            </div>
+          </div>
+        </>
+      )}
+
+      {tab === "creator" && (
+        <div className="ck-card rounded-3xl p-4">
+          <h3 className="flex items-center gap-2 font-serif text-lg font-black text-amber-100">
+            <Icon name="sparkle" size={20} className="text-amber-300" /> Creator program
+          </h3>
+          {me.creator ? (
+            <>
+              <p className="mt-1.5 text-sm leading-relaxed text-white/85">
+                Status: <b className="capitalize">{me.creator.status}</b> · {me.creator.platform}
+                {me.creator.channelUrl ? <> · <a className="font-bold text-sky-300 underline" href={me.creator.channelUrl} target="_blank" rel="noreferrer">{me.creator.channelUrl}</a></> : null}
+              </p>
+              {me.creator.reviewNote && <p className="mt-1 text-sm text-white/75">Staff note: {me.creator.reviewNote}</p>}
+              {me.creator.status === "approved" && (
+                <div className="mt-2.5 grid grid-cols-3 gap-2 text-center">
+                  <div className="rounded-2xl bg-black/25 px-2 py-2.5">
+                    <p className="font-serif text-lg font-black text-amber-300">{me.creator.referredHeroes}</p>
+                    <p className="text-[11px] font-bold text-white/65">VERIFIED REFERRALS</p>
+                  </div>
+                  <div className="rounded-2xl bg-black/25 px-2 py-2.5">
+                    <p className="font-serif text-lg font-black text-amber-300">{me.creator.referredLevel20}</p>
+                    <p className="text-[11px] font-bold text-white/65">REACHED TOTAL LV 20</p>
+                  </div>
+                  <div className="rounded-2xl bg-black/25 px-2 py-2.5">
+                    <p className="font-serif text-lg font-black text-amber-300">{me.creator.bonusPaid}</p>
+                    <p className="text-[11px] font-bold text-white/65">BONUS GOLD PAID</p>
+                  </div>
+                </div>
+              )}
+              <p className="mt-2.5 text-sm leading-relaxed text-white/80">
+                Creator bonus: {me.creator.bonusGold} SNOW GOLD per verified referred hero reaching total
+                level 20, <b>payable only after staff/owner approval</b> in the command center. Your referral
+                code carries your creator attribution — share it from the Referrals tab.
+              </p>
+            </>
+          ) : (
+            <>
+              <p className="mt-1.5 text-sm leading-relaxed text-white/85">
+                Streamers and video creators can apply for verified creator status: your referral link
+                carries creator attribution, registrations and engagement are tracked from real records,
+                and a SNOW GOLD bonus is defined per verified hero reaching total level 20 — payable only
+                after owner approval. Registration stays invite-only for your audience.
+              </p>
+              <label className="mt-3 block text-sm font-semibold" htmlFor="creator-platform">Main platform</label>
+              <select id="creator-platform" value={platform} onChange={(e) => setPlatform(e.target.value)}
+                className="ck-input mt-1 w-full rounded-2xl border border-white/20 bg-black/35 px-4 py-3 text-white">
+                <option value="youtube">YouTube</option>
+                <option value="twitch">Twitch</option>
+                <option value="x">X</option>
+                <option value="discord">Discord</option>
+                <option value="other">Other</option>
+              </select>
+              <label className="mt-3 block text-sm font-semibold" htmlFor="creator-channel">Channel / profile link</label>
+              <input id="creator-channel" {...FIELDS.growthAction.channelUrl} value={channelUrl}
+                onChange={(e) => setChannelUrl(e.target.value)}
+                placeholder="https://youtube.com/@yourchannel"
+                className="ck-input mt-1 w-full rounded-2xl border border-white/20 bg-black/35 px-4 py-3 text-white placeholder:text-white/40" />
+              <label className="mt-3 block text-sm font-semibold" htmlFor="creator-note">
+                About your audience <span className="font-normal text-white/55">(optional)</span>
+              </label>
+              <textarea id="creator-note" {...FIELDS.growthAction.audienceNote} value={audienceNote} rows={3}
+                onChange={(e) => setAudienceNote(e.target.value)}
+                placeholder="What do you stream or post, and how often?"
+                className="ck-input mt-1 w-full rounded-2xl border border-white/20 bg-black/35 px-4 py-3 text-white placeholder:text-white/40" />
+              <label className="mt-3 flex items-start gap-2.5 text-sm text-white/85" htmlFor="creator-disclosure">
+                <input id="creator-disclosure" type="checkbox" checked={disclosure}
+                  aria-label="Accept the sponsorship disclosure requirements"
+                  onChange={(e) => setDisclosure(e.target.checked)} className="mt-0.5 h-5 w-5 shrink-0" />
+                <span>I accept the sponsorship disclosure requirements below.</span>
+              </label>
+              <button className="ck-btn-primary mt-3.5 w-full rounded-full py-3 font-black"
+                onClick={() => void run(api.growthAction({
+                  action: "apply_creator", platform, channelUrl: channelUrl.trim(),
+                  audienceNote: audienceNote.trim() || undefined, disclosureAccepted: disclosure,
+                }))}>
+                Apply as a creator
+              </button>
+            </>
+          )}
+          <p className="mt-3 rounded-2xl bg-black/25 px-3.5 py-2.5 text-xs leading-relaxed text-white/70">
+            <b className="text-amber-200">Disclosure requirement:</b> {growth.creatorDisclosure}
+          </p>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---- Growth Engine: Community Hub panel ----
+function CommunityPanel({ state, ch, run, setPanel }: PanelProps) {
+  const growth = state.growth;
+  const me = growth?.me;
+  const [tab, setTab] = useState<"news" | "guilds" | "profiles">("news");
+  const [bio, setBio] = useState(me?.profile.bio ?? "");
+  const [linkKind, setLinkKind] = useState("youtube");
+  const [linkUrl, setLinkUrl] = useState("");
+  const [pitch, setPitch] = useState(me?.guildRecruitment?.pitch ?? "");
+  const [profileSearch, setProfileSearch] = useState("");
+  if (!growth || !me) {
+    return <p className="text-sm text-white/75">Community data is loading — reopen this panel in a moment.</p>;
+  }
+  const profiles = (growth.profiles ?? []).filter((p) =>
+    !profileSearch.trim() || p.heroName.toLowerCase().includes(profileSearch.trim().toLowerCase()));
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="grid grid-cols-3 gap-1.5" role="group" aria-label="Community sections">
+        {([["news", "bell", "News & Calendar"], ["guilds", "castle", "Guild Board"], ["profiles", "people", "Profiles"]] as const).map(([id, icon, label]) => (
+          <button key={id} type="button" aria-pressed={tab === id} onClick={() => setTab(id)}
+            className={`ck-tab flex items-center justify-center gap-1.5 rounded-full py-2.5 text-sm font-bold ${tab === id ? "ck-tab-active" : "bg-white/10"}`}>
+            <Icon name={icon} size={15} /> {label}
+          </button>
+        ))}
+      </div>
+
+      {tab === "news" && (
+        <>
+          {growth.announcements.length === 0 && (
+            <p className="ck-card rounded-3xl p-4 text-sm text-white/75">
+              No official announcements right now. Scheduled announcements from the kingdom team appear here and in the HUD.
+            </p>
+          )}
+          {growth.announcements.map((a) => (
+            <article key={a.id} className="ck-card rounded-3xl p-4">
+              <h3 className="flex items-center gap-2 font-serif font-black text-amber-100">
+                <Icon name="bell" size={17} className="text-amber-300" /> {a.title}
+              </h3>
+              <p className="mt-1 text-sm leading-relaxed text-white/85">{a.body}</p>
+              <p className="mt-1 text-xs text-white/55">Until {new Date(a.endsAt).toLocaleString()}</p>
+            </article>
+          ))}
+          <div className="ck-card rounded-3xl p-4">
+            <h3 className="flex items-center gap-2 font-serif font-black text-amber-100">
+              <Icon name="calendar" size={18} className="text-amber-300" /> Community event calendar
+            </h3>
+            <ul className="mt-2 flex flex-col gap-2">
+              {growth.calendar.map((item) => (
+                <li key={item.id} className="rounded-2xl bg-black/25 px-3.5 py-2.5 text-sm">
+                  <span className="font-bold">{item.name}</span>
+                  {item.live && <span className="ml-2 rounded-full bg-emerald-400/25 px-2 py-0.5 text-[11px] font-black text-emerald-200">LIVE</span>}
+                  <span className="mt-0.5 block text-white/75">{item.detail}</span>
+                  {item.startsAt && !item.live && <span className="text-xs text-sky-200/85">Starts {new Date(item.startsAt).toLocaleString()} · </span>}
+                  {item.endsAt && <span className="text-xs text-amber-200/85">Ends {new Date(item.endsAt).toLocaleString()}</span>}
+                </li>
+              ))}
+            </ul>
+            <div className="mt-3 flex flex-wrap gap-1.5">
+              <button className={smallBtn} onClick={() => setPanel("chat")}>Kingdom chat</button>
+              <button className={smallBtn} onClick={() => setPanel("events")}>Seasonal events</button>
+              <button className={smallBtn} onClick={() => setPanel("boss")}>Co-op bosses</button>
+              <button className={smallBtn} onClick={() => setPanel("people")}>Friends & party</button>
+            </div>
+            <p className="mt-2 text-xs leading-relaxed text-white/60">
+              Discussion happens in the real chat channels (global, local, guild, party, private) with
+              mute/block/report tools. Moderators review reports in the command center.
+            </p>
+          </div>
+        </>
+      )}
+
+      {tab === "guilds" && (
+        <>
+          {me.guildRecruitment && (
+            <div className="ck-card rounded-3xl p-4">
+              <h3 className="font-serif font-black text-amber-100">Your guild's recruitment</h3>
+              {me.guildRecruitment.canManage ? (
+                <>
+                  <p className="mt-1 text-sm text-white/80">
+                    {me.guildRecruitment.recruiting
+                      ? "Your guild is listed on the recruitment board."
+                      : "Your guild is not listed. Turn recruitment on to receive join requests."}
+                  </p>
+                  <label className="mt-2.5 block text-sm font-semibold" htmlFor="guild-pitch">Recruitment pitch</label>
+                  <input id="guild-pitch" {...FIELDS.growthAction.pitch} value={pitch}
+                    onChange={(e) => setPitch(e.target.value)}
+                    placeholder="Friendly weekly guild — all levels welcome!"
+                    className="ck-input mt-1 w-full rounded-2xl border border-white/20 bg-black/35 px-4 py-2.5 text-white placeholder:text-white/40" />
+                  <div className="mt-2.5 flex flex-wrap gap-1.5">
+                    <button className="ck-btn-primary rounded-full px-4 py-2 text-sm font-black"
+                      onClick={() => void run(api.growthAction({
+                        action: "guild_recruitment_set", recruiting: true, pitch: pitch.trim(),
+                      }))}>
+                      {me.guildRecruitment.recruiting ? "Update listing" : "Start recruiting"}
+                    </button>
+                    {me.guildRecruitment.recruiting && (
+                      <button className={smallBtn}
+                        onClick={() => void run(api.growthAction({
+                          action: "guild_recruitment_set", recruiting: false, pitch: pitch.trim(),
+                        }))}>
+                        Stop recruiting
+                      </button>
+                    )}
+                  </div>
+                  {me.guildRecruitment.joinRequests.length > 0 && (
+                    <div className="mt-3">
+                      <p className="text-sm font-black text-amber-200">Join requests</p>
+                      {me.guildRecruitment.joinRequests.map((r) => (
+                        <div key={r.id} className="mt-1.5 flex flex-wrap items-center gap-2 rounded-2xl bg-black/25 px-3.5 py-2.5 text-sm">
+                          <span className="flex-1 font-bold">{r.heroName ?? `Account #${r.accountId}`}
+                            <span className="block text-xs font-semibold text-white/60">{new Date(r.at).toLocaleString()}</span>
+                          </span>
+                          <button aria-label={`Accept ${r.heroName ?? "hero"} into the guild`}
+                            className="rounded-full bg-[#1e8a4c] px-3.5 py-1.5 text-xs font-black"
+                            onClick={() => void run(api.growthAction({
+                              action: "guild_join_review", requestId2: r.id, approve: true,
+                            }))}>Accept</button>
+                          <button aria-label={`Decline ${r.heroName ?? "hero"}'s join request`}
+                            className={smallBtn}
+                            onClick={() => void run(api.growthAction({
+                              action: "guild_join_review", requestId2: r.id, approve: false,
+                            }))}>Decline</button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </>
+              ) : (
+                <p className="mt-1 text-sm text-white/80">
+                  {me.guildRecruitment.recruiting
+                    ? "Your guild is recruiting — join requests go to your leader and officers."
+                    : "Your guild is not currently recruiting. Leaders and officers manage the listing."}
+                </p>
+              )}
+            </div>
+          )}
+          <div className="ck-card rounded-3xl p-4">
+            <h3 className="flex items-center gap-2 font-serif font-black text-amber-100">
+              <Icon name="castle" size={18} className="text-amber-300" /> Guild recruitment board
+            </h3>
+            {(growth.recruitingGuilds ?? []).length === 0 ? (
+              <p className="mt-1 text-sm text-white/70">
+                No guilds are recruiting right now. Found your own guild from People → Guild,
+                then list it here.
+              </p>
+            ) : (growth.recruitingGuilds ?? []).map((g) => (
+              <div key={g.id} className="mt-2.5 rounded-2xl bg-black/25 p-3.5">
+                <p className="flex flex-wrap items-center gap-x-2 font-serif font-black">
+                  {g.name}{g.mine ? " (yours)" : ""}
+                  <span className="text-xs font-bold text-white/60">
+                    {g.members} member{g.members === 1 ? "" : "s"} · {g.totalXp.toLocaleString()} XP
+                  </span>
+                </p>
+                {g.pitch && <p className="mt-0.5 text-sm text-amber-100/90">{g.pitch}</p>}
+                {g.description && <p className="text-sm text-white/70">{g.description}</p>}
+                {!g.mine && (
+                  <button disabled={g.requested}
+                    aria-label={`Request to join guild ${g.name}`}
+                    onClick={() => void run(api.growthAction({ action: "guild_join_request", guildId: g.id }))}
+                    className="ck-btn-primary mt-2 rounded-full px-4 py-2 text-sm font-black disabled:opacity-45">
+                    {g.requested ? "Request pending" : "Request to join"}
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        </>
+      )}
+
+      {tab === "profiles" && (
+        <>
+          <div className="ck-card rounded-3xl p-4">
+            <h3 className="font-serif font-black text-amber-100">Your public profile</h3>
+            <p className="mt-1 text-xs leading-relaxed text-white/65">
+              Optional and public to other heroes: a short bio and validated social links
+              (https YouTube/Twitch/X/Discord only, tracking parameters stripped).
+            </p>
+            <label className="mt-2.5 block text-sm font-semibold" htmlFor="profile-bio">Bio</label>
+            <textarea id="profile-bio" {...FIELDS.growthAction.bio} value={bio} rows={2}
+              onChange={(e) => setBio(e.target.value)}
+              placeholder={`Hi, I am ${ch.name} — I love the Frozen Mines and guild missions.`}
+              className="ck-input mt-1 w-full rounded-2xl border border-white/20 bg-black/35 px-4 py-2.5 text-white placeholder:text-white/40" />
+            <button className={smallBtn}
+              onClick={() => void run(api.growthAction({ action: "update_profile", bio: bio.trim() }))}>
+              Save bio
+            </button>
+            <div className="mt-3 grid gap-2 sm:grid-cols-[140px_1fr_auto]">
+              <div>
+                <label className="text-sm font-semibold" htmlFor="profile-link-kind">Link type</label>
+                <select id="profile-link-kind" value={linkKind} onChange={(e) => setLinkKind(e.target.value)}
+                  className="ck-input mt-1 w-full rounded-2xl border border-white/20 bg-black/35 px-3 py-2.5 text-white">
+                  <option value="youtube">YouTube</option>
+                  <option value="twitch">Twitch</option>
+                  <option value="x">X</option>
+                  <option value="discord">Discord</option>
+                </select>
+              </div>
+              <div>
+                <label className="text-sm font-semibold" htmlFor="profile-link-url">Link URL (empty removes it)</label>
+                <input id="profile-link-url" {...FIELDS.growthAction.linkUrl} value={linkUrl}
+                  onChange={(e) => setLinkUrl(e.target.value)}
+                  placeholder="https://youtube.com/@you"
+                  className="ck-input mt-1 w-full rounded-2xl border border-white/20 bg-black/35 px-4 py-2.5 text-white placeholder:text-white/40" />
+              </div>
+              <button className="self-end rounded-full bg-white/15 px-4 py-2.5 text-sm font-black"
+                onClick={() => void run(api.growthAction({
+                  action: "update_profile", linkKind, linkUrl: linkUrl.trim(),
+                }))}>
+                Save link
+              </button>
+            </div>
+            {Object.entries(me.profile.links).length > 0 && (
+              <p className="mt-2 flex flex-wrap gap-1.5 text-xs">
+                {Object.entries(me.profile.links).map(([kind, url]) => (
+                  <a key={kind} href={url} target="_blank" rel="noreferrer"
+                    className="rounded-full bg-sky-400/20 px-2.5 py-1 font-bold text-sky-200 underline">
+                    {kind}: {url}
+                  </a>
+                ))}
+              </p>
+            )}
+          </div>
+          <div className="ck-card rounded-3xl p-4">
+            <h3 className="flex items-center gap-2 font-serif font-black text-amber-100">
+              <Icon name="people" size={18} className="text-amber-300" /> Hero profiles
+            </h3>
+            <label className="mt-2 block text-sm font-semibold" htmlFor="profile-search">Search heroes</label>
+            <input id="profile-search" value={profileSearch} onChange={(e) => setProfileSearch(e.target.value)}
+              placeholder="Hero name…" aria-label="Search hero profiles"
+              className="ck-input mt-1 w-full rounded-2xl border border-white/20 bg-black/35 px-4 py-2.5 text-white placeholder:text-white/40" />
+            {profiles.length === 0 && <p className="mt-2 text-sm text-white/70">No heroes match that search.</p>}
+            {profiles.map((p) => (
+              <div key={p.accountId} className="mt-2.5 flex gap-3 rounded-2xl bg-black/25 p-3.5">
+                <span className="ck-portrait flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl text-white"
+                  style={{ background: `linear-gradient(160deg, ${OUTFITS[p.outfit] ?? "#d63a2f"}, #0b2e2a 130%)` }} aria-hidden>
+                  <PetIcon pet={p.pet} size={26} />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <p className="flex flex-wrap items-center gap-x-2 font-bold">
+                    {p.heroName}{p.isYou ? " (you)" : ""}
+                    {p.creator && <span className="rounded-full bg-purple-400/25 px-2 py-0.5 text-[11px] font-black text-purple-200">CREATOR</span>}
+                    <span className={`text-xs font-bold ${p.online ? "text-emerald-300" : "text-white/50"}`}>
+                      {p.online ? "online" : "offline"}
+                    </span>
+                  </p>
+                  <p className="text-xs text-white/65">
+                    Total Lv {p.totalLevel}{p.guild ? ` · ${p.guild}` : " · no guild"}
+                  </p>
+                  {p.bio && <p className="mt-0.5 text-sm text-white/85">{p.bio}</p>}
+                  {Object.entries(p.links).length > 0 && (
+                    <p className="mt-1 flex flex-wrap gap-1.5 text-xs">
+                      {Object.entries(p.links).map(([kind, url]) => (
+                        <a key={kind} href={url} target="_blank" rel="noreferrer"
+                          aria-label={`${p.heroName} on ${kind}`}
+                          className="rounded-full bg-sky-400/20 px-2.5 py-1 font-bold capitalize text-sky-200 underline">
+                          {kind}
+                        </a>
+                      ))}
+                    </p>
+                  )}
+                </div>
+              </div>
+            ))}
+            <p className="mt-2.5 text-xs leading-relaxed text-white/60">
+              Report or block heroes from People. Staff moderate reports, chat and profiles;
+              every staff action is audit-logged.
+            </p>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
 const MENU_GROUPS: [string, [Panel, IconName, string, string][]][] = [
   ["Hero", [
     ["character", "user", "Character", "C"], ["equipment", "shield", "Equipment", "E"],
@@ -5514,6 +6887,7 @@ const MENU_GROUPS: [string, [Panel, IconName, string, string][]][] = [
     ["guild", "castle", "Guild", "G"], ["chat", "chat", "Chat", "T"],
     ["shop", "shop", "Shop & Bank", ""], ["market", "scale", "Marketplace", ""],
     ["cosmetics", "bow", "Cosmetics", ""], ["plus", "crown", "Kingdom Plus", "V"],
+    ["growth", "gift", "Invite & Rewards", "R"], ["community", "globe", "Community Hub", "N"],
     ["settings", "gear", "Settings", ""],
   ]],
 ];

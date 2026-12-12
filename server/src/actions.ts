@@ -26,6 +26,16 @@ import {
   seasonClaimError, seasonMissionProgress, seasonPoints, sponsorDisplayable,
   type OperatingExpense, type SponsorCampaignType,
 } from "./commercial";
+import {
+  CREATOR_BONUS_GOLD, CREATOR_DISCLOSURE, REFERRAL_MILESTONES, REFERRAL_MONTHLY_CAP_GOLD,
+  REFERRAL_RULES, REFERRED_WELCOME_GOLD, RETURNING_ABSENCE_DAYS, RETURNING_REWARD_GOLD,
+  SOCIAL_DRAFT_KINDS, activeAnnouncements, cleanBio, dailyStreakOutcome, dayRetention,
+  formatReferralCode, guildMissionFor, isPlausibleReferralCode, isoWeekKey, median,
+  milestoneById, milestoneMet, monthKey, normalizeReferralCode, parseGrowthState,
+  referralAbuseSignals, referralCodeFromBytes, returningEligible, sanitizeSource,
+  socialDraftText, validateSocialLink, weekEndsAt, weeklyChallengesFor,
+  type GrowthState, type ReferredFacts,
+} from "./growth";
 
 const result = z.object({
   ok: z.boolean(),
@@ -317,6 +327,13 @@ const PERMISSIONS: Record<string, StaffRole[]> = {
   export: ["game_admin", "economy_manager", "event_manager"],
   beta_manage: [],
   tickets_manage: ["game_admin", "moderator", "support_agent"],
+  // Growth Engine least-privilege: analytics read, announcements/invite
+  // requests/drafts/ad-spend write, referral abuse review, creator review
+  // and creator payout approval are separate permissions.
+  growth_view: ["game_admin", "economy_manager", "event_manager"],
+  growth_manage: ["game_admin", "event_manager"],
+  referral_review: ["game_admin", "moderator"],
+  creator_manage: ["game_admin", "economy_manager"],
 };
 function can(role: StaffRole | null, permission: string): boolean {
   if (!role) return false;
@@ -359,8 +376,16 @@ async function worldConfig(db: Db): Promise<WorldConfig> {
 // required), "open" (public beta), "closed" (no new accounts). The Super
 // Admin switches modes in the command center; public registration never
 // opens by itself.
-export const BETA_VERSION = "Beta 0.8.0 · Phase 8";
+export const BETA_VERSION = "Beta 0.9.0 · Growth Engine";
 export const RELEASE_NOTES = [
+  { version: "Growth Engine · Beta 0.9.0", date: "2026-12-12", notes: [
+    "Public landing page for visitors with honest invite-only beta status, invite requests and referral-code entry.",
+    "Referral program: unique code per player, verified SNOW GOLD milestone rewards, monthly cap, anti-abuse review — a referral code never replaces a beta invite.",
+    "Community hub: scheduled announcements, event calendar, guild recruitment board with join requests, player profiles with optional social links.",
+    "Retention: fair daily streaks (one freeze per week, capped bonus), weekly challenges, guild missions, returning-player welcome-back reward.",
+    "Creator program with application, staff review, verified tracking and sponsorship disclosure; creator bonuses pay only after staff approval.",
+    "Registration stays invite-only; payments stay disabled; real-money revenue $0.",
+  ] },
   { version: "Commercial Launch · Beta", date: "2026-12-12", notes: [
     "Premium onboarding with guided tutorial steps and starter-quest goals.",
     "Kingdom Membership and Eternal Winter Season Pass architecture — cosmetic/social only, not yet on sale, payments disabled, revenue $0.",
@@ -539,6 +564,129 @@ function grantProductCosmetics(st: CharState, productId: string): string {
   for (const id of product.grantsCosmetics) msg += grantCosmetic(st, id);
   if (product.grantsBadge) msg += awardBadge(st, product.grantsBadge);
   return msg;
+}
+
+// ---- Growth Engine helpers (no migration: settings JSON + character JSON) ----
+// All growth mutations run inside exclusive() (guard/register/login queues),
+// so load-modify-save of the single settings row cannot race.
+const GROWTH_SETTING_KEY = "growth_state_v1";
+async function loadGrowth(db: Db): Promise<GrowthState> {
+  return parseGrowthState(await getSetting(db, GROWTH_SETTING_KEY));
+}
+async function saveGrowth(db: Db, state: GrowthState) {
+  // Bounded growth: prune stale invite requests (180d) and old drafts.
+  const cutoff = Date.now() - 180 * 24 * 3600_000;
+  state.inviteRequests = state.inviteRequests
+    .filter((r) => r.at >= cutoff || r.status === "pending").slice(-500);
+  state.socialDrafts = state.socialDrafts.slice(-100);
+  state.guildJoinRequests = state.guildJoinRequests
+    .filter((r) => r.status === "pending" || Date.now() - r.at < 30 * 24 * 3600_000).slice(-300);
+  state.announcements = state.announcements.slice(-50);
+  await setSetting(db, GROWTH_SETTING_KEY, JSON.stringify(state));
+}
+function newGrowthId(prefix: string): string {
+  return `${prefix}_${randomHex(6)}`;
+}
+/** Ensure the account has a unique referral code (generated once, stored). */
+function ensureReferralCode(state: GrowthState, accountId: number): string {
+  const existing = state.codes[String(accountId)];
+  if (existing) return existing;
+  const taken = new Set(Object.values(state.codes));
+  let code = referralCodeFromBytes(crypto.getRandomValues(new Uint8Array(8)));
+  while (taken.has(code)) code = referralCodeFromBytes(crypto.getRandomValues(new Uint8Array(8)));
+  state.codes[String(accountId)] = code;
+  return code;
+}
+function referrerIdForCode(state: GrowthState, code: string): number | null {
+  for (const [id, c] of Object.entries(state.codes)) {
+    if (c === code) return Number(id);
+  }
+  return null;
+}
+/** Server-verified facts about a referred hero for milestone checks. */
+async function referredFacts(db: Db, referredAccountId: number): Promise<ReferredFacts> {
+  const char = await loadChar(db, referredAccountId);
+  if (!char) return { heroExists: false, tutorialComplete: false, totalLevel: 0, guildJoined: false };
+  const st = char.st;
+  const guild = await guildOf(db, referredAccountId);
+  return {
+    heroExists: true,
+    tutorialComplete: st.commercial.onboarding.completedAt !== null
+      || ONBOARDING_STEPS.every((s) => st.commercial.onboarding.claimedSteps.includes(s.id)),
+    totalLevel: totalLevel(st),
+    guildJoined: guild !== null || (st.counters.guild_joined ?? 0) > 0,
+  };
+}
+/** Start (or roll over) the hero's weekly challenge baselines. The week
+ *  starts at first login / first growth action that week; progress counts
+ *  from that snapshot and the UI says so plainly. */
+function ensureWeeklySnapshot(st: CharState, now: number): boolean {
+  const week = isoWeekKey(now);
+  if (st.growth.weeklyWeek === week) return false;
+  const counters = new Set<string>();
+  for (const c of weeklyChallengesFor(week)) counters.add(c.counter);
+  counters.add(guildMissionFor(week).counter);
+  st.growth.weeklyWeek = week;
+  st.growth.weeklyBaselines = Object.fromEntries(
+    [...counters].map((c) => [c, st.counters[c] ?? 0]));
+  st.growth.weeklyClaimed = [];
+  return true;
+}
+function weeklyProgress(st: CharState, counter: string): number {
+  if (st.growth.weeklyWeek !== isoWeekKey(Date.now())) return 0;
+  return Math.max(0, (st.counters[counter] ?? 0) - (st.growth.weeklyBaselines[counter] ?? 0));
+}
+/** Community calendar from real event data only (custom events, season
+ *  events, weekly/daily resets, community goals, boss encounters). */
+async function communityCalendar(db: Db) {
+  const now = Date.now();
+  const customRows = await db.select().from(schema.customEvents);
+  const bossRows = await db.select().from(schema.bossEncounters)
+    .orderBy(desc(schema.bossEncounters.id)).limit(20);
+  const goalRows = await db.select().from(schema.communityGoals)
+    .orderBy(desc(schema.communityGoals.id)).limit(4);
+  const items: { id: string; kind: string; name: string; detail: string; startsAt: string | null; endsAt: string | null; live: boolean }[] = [];
+  for (const ev of customRows.filter((e) => e.active === 1 && e.endsAt.getTime() >= now)) {
+    items.push({
+      id: `custom:${ev.id}`, kind: "custom_event", name: ev.name,
+      detail: ev.description || ev.rules,
+      startsAt: ev.startsAt.toISOString(), endsAt: ev.endsAt.toISOString(),
+      live: now >= ev.startsAt.getTime(),
+    });
+  }
+  for (const def of COOP_BOSSES) {
+    const enc = bossRows.find((b) => b.bossId === def.id);
+    if (!enc) continue;
+    const live = enc.status === "active" && enc.endsAt.getTime() > now;
+    items.push({
+      id: `boss:${def.id}`, kind: "boss", name: `${def.name} (co-op boss)`,
+      detail: live ? `Active now — ${enc.hp.toLocaleString()}/${enc.maxHp.toLocaleString()} HP remaining.`
+        : enc.status === "defeated" && enc.defeatedAt
+          ? `Defeated ${enc.defeatedAt.toLocaleDateString()}; cooldown applies before the next encounter.`
+          : "No active encounter right now.",
+      startsAt: enc.startedAt.toISOString(), endsAt: live ? enc.endsAt.toISOString() : null, live,
+    });
+  }
+  for (const g of goalRows.filter((x) => x.status === "active")) {
+    items.push({
+      id: `goal:${g.id}`, kind: "community_goal", name: g.name,
+      detail: `Community progress ${g.progress.toLocaleString()} / ${g.goal.toLocaleString()}.`,
+      startsAt: g.startedAt.toISOString(), endsAt: null, live: true,
+    });
+  }
+  items.push({
+    id: "weekly_reset", kind: "weekly", name: "Weekly challenges & guild mission reset",
+    detail: `This week: ${weeklyChallengesFor(isoWeekKey(now)).map((c) => c.name).join(" · ")}; guild mission: ${guildMissionFor(isoWeekKey(now)).name}.`,
+    startsAt: null, endsAt: new Date(weekEndsAt(now)).toISOString(), live: true,
+  });
+  items.push({
+    id: "daily_reset", kind: "daily", name: "Daily gift reset",
+    detail: "A new daily gift (SNOW GOLD, Lost Present, full energy) becomes available at UTC midnight. Missing one day no longer wipes your streak — one freeze per week bridges the gap.",
+    startsAt: null,
+    endsAt: new Date(Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth(), new Date(now).getUTCDate() + 1)).toISOString(),
+    live: true,
+  });
+  return items.sort((a, b) => Number(b.live) - Number(a.live));
 }
 
 // Dynamic NPC pricing from real supply/demand: merchant buys in the last
@@ -952,9 +1100,21 @@ async function fullState(ctx: Ctx, account: Account | null) {
     const legacy = await db.select().from(schema.characters)
       .where(isNull(schema.characters.accountId)).limit(1);
     const acctCount = (await db.select().from(schema.accounts)).length;
+    const growthAnon = await loadGrowth(db);
     return {
       character: null, listings: [], chat: [], settings: {}, catalog,
       account: null, others: [], leaderboard: [], phase5: null, phase6: null, commercial: null,
+      growth: {
+        announcements: activeAnnouncements(growthAnon, Date.now()).map((a) => ({
+          id: a.id, title: a.title, body: a.body,
+          startsAt: new Date(a.startsAt).toISOString(), endsAt: new Date(a.endsAt).toISOString(),
+        })),
+        calendar: await communityCalendar(db),
+        referralMilestones: REFERRAL_MILESTONES,
+        referralRules: REFERRAL_RULES,
+        creatorDisclosure: CREATOR_DISCLOSURE,
+        me: null,
+      },
       phase7: { maintenance: wcfg.maintenance, maintenanceMessage: wcfg.maintenanceMessage, customEvents: [] },
       phase8: { ...(await betaStatus(db)), myTickets: [] },
       legacyAvailable: legacy.length > 0 && acctCount === 0,
@@ -1163,6 +1323,162 @@ async function fullState(ctx: Ctx, account: Account | null) {
       detail: t.detail, status: t.status, staffReply: t.staffReply,
       createdAt: t.createdAt.toISOString(), updatedAt: t.updatedAt.toISOString() }));
 
+  // ---- Growth Engine state for this player (real records only) ----
+  const growthState = await loadGrowth(db);
+  const nowG = Date.now();
+  const weekG = isoWeekKey(nowG);
+  const heroNameOf = (accountId: number) =>
+    parsed.find((p) => p.accountId === accountId)?.st.name ?? null;
+  const myClaimRows = await db.select().from(schema.rewardClaims)
+    .where(eq(schema.rewardClaims.accountId, account.id));
+  const claimedKeys = new Set(myClaimRows.map((c) => c.claimKey));
+  const referralGoldThisMonth = myClaimRows
+    .filter((c) => c.kind === "referral" && monthKey(c.createdAt.getTime()) === monthKey(nowG))
+    .reduce((s, c) => s + c.gold, 0);
+  const myReferrals = await Promise.all(
+    Object.entries(growthState.referrals)
+      .filter(([, r]) => r.referrerId === account.id)
+      .sort((a, b) => b[1].at - a[1].at)
+      .slice(0, 50)
+      .map(async ([referredId, r]) => {
+        const rid = Number(referredId);
+        const facts = await referredFacts(db, rid);
+        return {
+          referredAccountId: rid,
+          heroName: heroNameOf(rid),
+          joinedAt: new Date(r.at).toISOString(),
+          review: r.review,
+          totalLevel: facts.heroExists ? facts.totalLevel : null,
+          milestones: REFERRAL_MILESTONES.map((m) => ({
+            id: m.id, name: m.name, rewardGold: m.rewardGold,
+            met: milestoneMet(m.id, facts),
+            claimed: claimedKeys.has(`referral:${rid}:${m.id}`),
+          })),
+        };
+      }));
+  const myReferralRecord = growthState.referrals[String(account.id)] ?? null;
+  const myGuildRow = guildMemberRows.find((g) => g.accountId === account.id) ?? null;
+  const mission = guildMissionFor(weekG);
+  let guildMissionState: unknown = null;
+  if (myGuildRow && char) {
+    const members = guildMemberRows.filter((g) => g.guildId === myGuildRow.guildId);
+    let progress = 0, myContribution = 0;
+    for (const m of members) {
+      const hero = parsed.find((p) => p.accountId === m.accountId);
+      if (!hero || hero.st.growth.weeklyWeek !== weekG) continue;
+      const delta = Math.max(0, (hero.st.counters[mission.counter] ?? 0)
+        - (hero.st.growth.weeklyBaselines[mission.counter] ?? 0));
+      progress += delta;
+      if (m.accountId === account.id) myContribution = delta;
+    }
+    guildMissionState = {
+      ...mission, week: weekG, progress, myContribution,
+      guildName: guildRows.find((g) => g.id === myGuildRow.guildId)?.name ?? "Guild",
+      claimed: claimedKeys.has(`guild_mission:${weekG}:${myGuildRow.guildId}`),
+      endsAt: new Date(weekEndsAt(nowG)).toISOString(),
+    };
+  }
+  const recruitingGuilds = guildRows
+    .filter((g) => growthState.guildRecruitment[String(g.id)]?.recruiting)
+    .map((g) => ({
+      id: g.id, name: g.name, description: g.description,
+      pitch: growthState.guildRecruitment[String(g.id)]?.pitch ?? "",
+      members: guildMemberRows.filter((m) => m.guildId === g.id).length,
+      totalXp: guildMemberRows.filter((m) => m.guildId === g.id)
+        .reduce((s, m) => s + Object.values(
+          parsed.find((p) => p.accountId === m.accountId)?.st.skills ?? {})
+          .reduce((a, v) => a + v, 0), 0),
+      mine: myGuildRow?.guildId === g.id,
+      requested: growthState.guildJoinRequests.some((r) =>
+        r.guildId === g.id && r.accountId === account.id && r.status === "pending"),
+    }))
+    .sort((a, b) => b.totalXp - a.totalXp).slice(0, 30);
+  const profileDirectory = parsed
+    .filter((p) => p.accountId !== null)
+    .map((p) => {
+      const profile = growthState.profiles[String(p.accountId)];
+      const gm = guildMemberRows.find((g) => g.accountId === p.accountId);
+      return {
+        accountId: p.accountId as number, heroName: p.st.name,
+        outfit: p.st.outfit, hair: p.st.hair, pet: p.st.pet,
+        totalLevel: totalLevel(p.st),
+        guild: gm ? guildRows.find((g) => g.id === gm.guildId)?.name ?? null : null,
+        online: p.accountId !== null && online.has(p.accountId),
+        bio: profile?.bio ?? "", links: profile?.links ?? {},
+        creator: growthState.creators[String(p.accountId)]?.status === "approved",
+        isYou: p.accountId === account.id,
+      };
+    })
+    .sort((a, b) => Number(b.online) - Number(a.online) || b.totalLevel - a.totalLevel)
+    .slice(0, 50);
+  const creatorRecord = growthState.creators[String(account.id)] ?? null;
+  const growth = {
+    announcements: activeAnnouncements(growthState, nowG).map((a) => ({
+      id: a.id, title: a.title, body: a.body,
+      startsAt: new Date(a.startsAt).toISOString(), endsAt: new Date(a.endsAt).toISOString(),
+    })),
+    calendar: await communityCalendar(db),
+    referralMilestones: REFERRAL_MILESTONES,
+    referralRules: REFERRAL_RULES,
+    creatorDisclosure: CREATOR_DISCLOSURE,
+    recruitingGuilds,
+    profiles: profileDirectory,
+    me: {
+      referralCode: growthState.codes[String(account.id)]
+        ? formatReferralCode(growthState.codes[String(account.id)] as string) : null,
+      referrals: myReferrals,
+      referralGoldThisMonth,
+      referralMonthlyCap: REFERRAL_MONTHLY_CAP_GOLD,
+      referredBy: myReferralRecord ? {
+        heroName: heroNameOf(myReferralRecord.referrerId),
+        welcomeClaimed: claimedKeys.has("referral_welcome"),
+        welcomeGold: REFERRED_WELCOME_GOLD,
+      } : null,
+      source: growthState.sources[String(account.id)]?.source ?? null,
+      weekly: char ? {
+        week: weekG,
+        started: char.st.growth.weeklyWeek === weekG,
+        endsAt: new Date(weekEndsAt(nowG)).toISOString(),
+        challenges: weeklyChallengesFor(weekG).map((c) => ({
+          ...c,
+          progress: Math.min(c.target, weeklyProgress(char.st, c.counter)),
+          claimed: claimedKeys.has(`weekly:${weekG}:${c.id}`),
+        })),
+      } : null,
+      guildMission: guildMissionState,
+      guildRecruitment: myGuildRow ? {
+        guildId: myGuildRow.guildId,
+        recruiting: growthState.guildRecruitment[String(myGuildRow.guildId)]?.recruiting ?? false,
+        pitch: growthState.guildRecruitment[String(myGuildRow.guildId)]?.pitch ?? "",
+        canManage: myGuildRow.role === "leader" || myGuildRow.role === "officer",
+        joinRequests: (myGuildRow.role === "leader" || myGuildRow.role === "officer")
+          ? growthState.guildJoinRequests
+              .filter((r) => r.guildId === myGuildRow.guildId && r.status === "pending")
+              .map((r) => ({ id: r.id, accountId: r.accountId, heroName: heroNameOf(r.accountId),
+                at: new Date(r.at).toISOString() }))
+          : [],
+      } : null,
+      returning: char ? {
+        eligible: char.st.growth.returningEligibleAt > 0
+          && !claimedKeys.has(`returning:${char.st.growth.returningEligibleAt}`),
+        rewardGold: RETURNING_REWARD_GOLD,
+        absenceDays: RETURNING_ABSENCE_DAYS,
+      } : null,
+      profile: growthState.profiles[String(account.id)] ?? { bio: "", links: {}, updatedAt: 0 },
+      creator: creatorRecord ? {
+        status: creatorRecord.status, platform: creatorRecord.platform,
+        channelUrl: creatorRecord.channelUrl,
+        appliedAt: new Date(creatorRecord.appliedAt).toISOString(),
+        reviewNote: creatorRecord.reviewNote,
+        bonusGold: CREATOR_BONUS_GOLD,
+        referredHeroes: myReferrals.length,
+        referredLevel20: myReferrals.filter((r) => (r.totalLevel ?? 0) >= 20).length,
+        bonusPaid: myClaimRows.filter((c) => c.kind === "creator_bonus")
+          .reduce((s, c) => s + c.gold, 0),
+      } : null,
+    },
+  };
+
   return {
     character: char?.st ?? null,
     listings: listings.map((l) => ({
@@ -1239,6 +1555,7 @@ async function fullState(ctx: Ctx, account: Account | null) {
       })),
     },
     phase8: { ...(await betaStatus(db)), myTickets },
+    growth,
     legacyAvailable: false,
     accountCount: (await db.select().from(schema.accounts)).length,
   };
@@ -2028,6 +2345,205 @@ async function adminOverview(
       },
     };
   }
+  if (can(role, "growth_view") || can(role, "growth_manage")
+    || can(role, "referral_review") || can(role, "creator_manage")) {
+    // Growth dashboard: verified records only. Anything without history is
+    // an explicit no-data state; nothing is backfilled or estimated except
+    // session duration, which is labelled approximate with its sample size.
+    const growth = await loadGrowth(db);
+    const referralEntries = Object.entries(growth.referrals);
+    const factsCache = new Map<number, ReferredFacts>();
+    const factsOf = async (id: number) => {
+      const hit = factsCache.get(id);
+      if (hit) return hit;
+      const facts = await referredFacts(db, id);
+      factsCache.set(id, facts);
+      return facts;
+    };
+    let refHero = 0, refTutorial = 0, refLevel20 = 0, refGuild = 0;
+    for (const [referredId] of referralEntries) {
+      const facts = await factsOf(Number(referredId));
+      if (facts.heroExists) refHero++;
+      if (facts.tutorialComplete) refTutorial++;
+      if (facts.totalLevel >= 20) refLevel20++;
+      if (facts.guildJoined) refGuild++;
+    }
+    const sourceCounts: Record<string, number> = {};
+    for (const s of Object.values(growth.sources)) {
+      sourceCounts[s.source] = (sourceCounts[s.source] ?? 0) + 1;
+    }
+    const untracked = accountRows.length - Object.keys(growth.sources).length;
+    if (untracked > 0) sourceCounts.untracked_before_growth_engine = untracked;
+    const activityDays = new Map<number, Set<string>>();
+    const markDay = (id: number | null, at: number) => {
+      if (id === null) return;
+      const set = activityDays.get(id) ?? new Set<string>();
+      set.add(new Date(at).toISOString().slice(0, 10));
+      activityDays.set(id, set);
+    };
+    for (const l of ledgerRows) markDay(l.accountId, l.createdAt.getTime());
+    for (const c of chatRows) markDay(c.accountId, c.createdAt.getTime());
+    for (const c of claimRows) markDay(c.accountId, c.createdAt.getTime());
+    for (const a of auditRows) if (a.action === "login" || a.action === "register") {
+      markDay(a.accountId, a.createdAt.getTime());
+    }
+    const accountAges = accountRows.map((a) => ({ id: a.id, createdAt: a.createdAt.getTime() }));
+    const sessionDurations = sessionRows
+      .filter((s) => now - s.createdAt.getTime() > 24 * 3600_000)
+      .map((s) => (s.lastSeenAt.getTime() - s.createdAt.getTime()) / 60000)
+      .filter((m) => m >= 0 && m <= 30 * 24 * 60);
+    const newActive7d = [...wau].filter((id) => {
+      const a = accountRows.find((x) => x.id === id);
+      return a !== undefined && now - a.createdAt.getTime() < 7 * 24 * 3600_000;
+    }).length;
+    const adSpendByCurrency: Record<string, number> = {};
+    for (const spend of growth.adSpend) {
+      adSpendByCurrency[spend.currency] = (adSpendByCurrency[spend.currency] ?? 0) + spend.amountMinor;
+    }
+    const referrals24h = referralEntries.filter(([, r]) => now - r.at < 24 * 3600_000).length;
+    const referralsPrior7d = referralEntries.filter(([, r]) =>
+      now - r.at >= 24 * 3600_000 && now - r.at < 8 * 24 * 3600_000).length;
+    const alerts: { kind: string; detail: string }[] = [];
+    const flagged = referralEntries.filter(([, r]) => r.review === "flagged");
+    if (flagged.length > 0) {
+      alerts.push({ kind: "referral_review", detail: `${flagged.length} flagged referral(s) awaiting review — rewards withheld.` });
+    }
+    if (referrals24h >= 5 || (referrals24h >= 3 && referrals24h > referralsPrior7d)) {
+      alerts.push({ kind: "referral_spike", detail: `${referrals24h} referrals in 24h vs ${referralsPrior7d} in the prior 7 days — check for abuse.` });
+    }
+    const pendingInvites = growth.inviteRequests.filter((r) => r.status === "pending").length;
+    if (pendingInvites > 0) {
+      alerts.push({ kind: "invite_requests", detail: `${pendingInvites} beta invite request(s) pending.` });
+    }
+    const pendingCreators = Object.values(growth.creators).filter((c) => c.status === "pending").length;
+    if (pendingCreators > 0) {
+      alerts.push({ kind: "creator_applications", detail: `${pendingCreators} creator application(s) awaiting review.` });
+    }
+    const failedLogins24h = securityRows.filter((e) =>
+      e.kind === "login_failed" && now - e.createdAt.getTime() < 24 * 3600_000).length;
+    if (failedLogins24h >= 20) {
+      alerts.push({ kind: "login_failures", detail: `${failedLogins24h} failed logins in 24h — possible credential stuffing.` });
+    }
+    const weeklyReport = [
+      `Christmas Kingdom weekly growth report — ${new Date(now).toISOString().slice(0, 10)}`,
+      `Registered accounts: ${accountRows.length} (new in 7d: ${accountRows.filter((a) => now - a.createdAt.getTime() < 7 * 24 * 3600_000).length})`,
+      `Active: DAU ${dau.size} · WAU ${wau.size} · MAU ${mau.size} (session/ledger/chat/login evidence)`,
+      `Referrals: ${referralEntries.length} total (${referrals24h} in 24h), ${refHero} heroes created, ${refLevel20} reached total level 20, ${flagged.length} flagged awaiting review`,
+      `Referral SNOW GOLD paid: ${claimRows.filter((c) => c.kind === "referral").reduce((s, c) => s + c.gold, 0)} (in-game coin only)`,
+      `Community: ${chatRows.filter((c) => now - c.createdAt.getTime() < 7 * 24 * 3600_000).length} chat messages in 7d, ${pendingInvites} invite requests pending, ${pendingCreators} creator applications pending`,
+      `Real-money revenue: ${validPayments.length === 0 ? "$0 (payments disabled)" : "verified sponsorship payments only — see Business tab"}`,
+      alerts.length ? `Alerts: ${alerts.map((a) => a.detail).join(" ")}` : "Alerts: none.",
+    ].join("\n");
+    data.growth = {
+      registrations: accountRows.length,
+      heroes: charRows.length,
+      dau: dau.size, wau: wau.size, mau: mau.size,
+      newVsReturning7d: { newPlayers: newActive7d, returning: wau.size - newActive7d },
+      sources: sourceCounts,
+      referral: {
+        codesIssued: Object.keys(growth.codes).length,
+        referredRegistrations: referralEntries.length,
+        conversionPct: accountRows.length
+          ? Math.round((referralEntries.length / accountRows.length) * 100) : null,
+        heroesCreated: refHero, tutorialComplete: refTutorial,
+        totalLevel20: refLevel20, guildJoined: refGuild,
+        flagged: flagged.length,
+        confirmedAbuse: referralEntries.filter(([, r]) => r.review === "confirmed").length,
+        rewardsPaidGold: claimRows.filter((c) => c.kind === "referral")
+          .reduce((s, c) => s + c.gold, 0),
+        welcomeGiftsPaid: claimRows.filter((c) => c.kind === "referral_welcome").length,
+        monthlyCapGold: REFERRAL_MONTHLY_CAP_GOLD,
+        records: can(role, "referral_review") ? referralEntries
+          .sort((a, b) => b[1].at - a[1].at).slice(0, 50)
+          .map(([referredId, r]) => ({
+            referredAccountId: Number(referredId),
+            referred: nameOf(Number(referredId)),
+            referredHero: heroOf(Number(referredId))?.st.name ?? null,
+            referrer: nameOf(r.referrerId),
+            referrerHero: heroOf(r.referrerId)?.st.name ?? null,
+            source: r.source, at: new Date(r.at).toISOString(),
+            review: r.review, flagReasons: r.flagReasons,
+          })) : [],
+      },
+      sessionDuration: sessionDurations.length >= 3 ? {
+        medianMinutes: Math.round((median(sessionDurations) ?? 0) * 10) / 10,
+        sample: sessionDurations.length,
+        note: "Approximate: session first-seen to last-seen from stored session rows (no heartbeat duration tracking). Treat as an upper bound.",
+      } : {
+        medianMinutes: null, sample: sessionDurations.length,
+        note: "Not enough completed sessions yet to estimate session duration.",
+      },
+      retention: {
+        day1: dayRetention(accountAges, activityDays, 1, now),
+        day7: dayRetention(accountAges, activityDays, 7, now),
+        day30: dayRetention(accountAges, activityDays, 30, now),
+        note: "Retained = ledger/chat/claim/login evidence on that UTC day after registration. Null % means no account is old enough yet.",
+      },
+      community: {
+        chat7d: chatRows.filter((c) => now - c.createdAt.getTime() < 7 * 24 * 3600_000).length,
+        chatByChannel7d: Object.fromEntries(["global", "local", "guild", "party", "private"].map((ch) => [
+          ch, chatRows.filter((c) => c.channel === ch && now - c.createdAt.getTime() < 7 * 24 * 3600_000).length])),
+        guilds: (await db.select().from(schema.guilds)).length,
+        guildMembers: (await db.select().from(schema.guildMembers)).length,
+        recruitingGuilds: Object.values(growth.guildRecruitment).filter((r) => r.recruiting).length,
+        openReports: reportRows.filter((r) => r.status === "open").length,
+        profilesWithBio: Object.values(growth.profiles).filter((p) => p.bio).length,
+      },
+      paying: {
+        payingAccounts: 0,
+        conversionPct: accountRows.length ? 0 : null,
+        note: "Payments are disabled and nothing is on sale: paying conversion is an honest 0 and real-money revenue is $0.",
+      },
+      acquisitionCost: growth.adSpend.length === 0 ? {
+        note: "No advertising spend recorded, so customer acquisition cost is not measurable. Record actual spend below to compute it.",
+        byCurrency: [],
+      } : {
+        note: "Acquisition cost = recorded ad spend divided by total registrations (all sources).",
+        byCurrency: Object.entries(adSpendByCurrency).map(([currency, minor]) => ({
+          currency, spend: minor / 100,
+          perRegistration: accountRows.length ? Math.round((minor / 100 / accountRows.length) * 100) / 100 : null,
+        })),
+      },
+      announcements: can(role, "growth_manage") ? growth.announcements
+        .sort((a, b) => b.createdAt - a.createdAt)
+        .map((a) => ({ ...a, startsAt: new Date(a.startsAt).toISOString(),
+          endsAt: new Date(a.endsAt).toISOString(), createdAt: new Date(a.createdAt).toISOString(),
+          live: a.active && a.startsAt <= now && a.endsAt >= now })) : [],
+      inviteRequests: can(role, "growth_manage") ? growth.inviteRequests
+        .sort((a, b) => b.at - a.at).slice(0, 100)
+        .map((r) => ({ ...r, at: new Date(r.at).toISOString() })) : [],
+      creators: can(role, "creator_manage") ? await Promise.all(
+        Object.entries(growth.creators).map(async ([id, c]) => {
+          const cid = Number(id);
+          const mine = referralEntries.filter(([, r]) => r.referrerId === cid);
+          let level20 = 0;
+          for (const [referredId] of mine) {
+            const facts = await factsOf(Number(referredId));
+            if (facts.totalLevel >= 20) level20++;
+          }
+          return {
+            accountId: cid, username: nameOf(cid),
+            hero: heroOf(cid)?.st.name ?? null,
+            status: c.status, platform: c.platform, channelUrl: c.channelUrl,
+            audienceNote: c.audienceNote,
+            appliedAt: new Date(c.appliedAt).toISOString(),
+            reviewNote: c.reviewNote,
+            referredRegistrations: mine.length, referredLevel20: level20,
+            bonusPaidGold: claimRows.filter((x) => x.accountId === cid && x.kind === "creator_bonus")
+              .reduce((s, x) => s + x.gold, 0),
+            bonusGold: CREATOR_BONUS_GOLD,
+          };
+        })) : [],
+      socialDrafts: can(role, "growth_manage") ? growth.socialDrafts
+        .sort((a, b) => b.createdAt - a.createdAt).slice(0, 30)
+        .map((d) => ({ ...d, createdAt: new Date(d.createdAt).toISOString() })) : [],
+      adSpend: can(role, "growth_manage") ? growth.adSpend
+        .sort((a, b) => b.at - a.at)
+        .map((a) => ({ ...a, amount: a.amountMinor / 100, at: new Date(a.at).toISOString() })) : [],
+      alerts,
+      weeklyReport,
+    };
+  }
   data.roles = {
     staff: accountRows.filter((a) => staffRole(a)).map((a) => ({
       accountId: a.id, username: a.username, role: staffRole(a), disabled: a.disabled === 1,
@@ -2073,10 +2589,12 @@ export const Actions = {
   }),
 
   register: defineAction({
-    description: "Creates a player account under the controlled beta rollout (first account becomes Super Admin; afterwards invite-only until the Super Admin opens public beta). Requires accepting the Terms, Privacy Policy and Community Rules.",
+    description: "Creates a player account under the controlled beta rollout (first account becomes Super Admin; afterwards invite-only until the Super Admin opens public beta). Requires accepting the Terms, Privacy Policy and Community Rules. An optional referral code records who invited you — it never replaces a beta invite code.",
     request: z.object({
       username: usernameArg, password: passwordArg,
       inviteCode: z.string().trim().max(40).optional(),
+      referralCode: z.string().trim().max(24).optional(),
+      source: z.string().trim().max(30).optional(),
       acceptTerms: z.boolean().optional(),
     }),
     response: result,
@@ -2156,11 +2674,61 @@ export const Actions = {
             adopted = ` Your existing hero ${legacy[0].name} is now linked to this account.`;
           }
         }
-        await audit(db, account.id, "register", `${account.username} (${account.role})${inviteRow ? ` via invite #${inviteRow.id}` : ""}${adopted}`);
+        // Growth Engine: registration source + referral attribution.
+        // A referral code never bypasses the invite gate above; it only
+        // records who invited this player for verified milestone rewards.
+        const growth = await loadGrowth(db);
+        ensureReferralCode(growth, account.id);
+        const refCode = normalizeReferralCode(args.referralCode ?? "");
+        let referralNote = "";
+        let referrerId: number | null = null;
+        if (refCode) {
+          referrerId = isPlausibleReferralCode(refCode) ? referrerIdForCode(growth, refCode) : null;
+          if (referrerId === account.id) referrerId = null; // self-referral impossible/blocked
+          if (referrerId === null) {
+            referralNote = " The referral code was not recognized, so no referral was recorded.";
+            await securityEvent(db, account.id, "referral_code_rejected",
+              `Unrecognized referral code at registration for "${lower}"`);
+          }
+        }
+        const source = sanitizeSource(args.source, referrerId !== null);
+        growth.sources[String(account.id)] = {
+          source, referralCode: referrerId !== null ? refCode : "",
+          inviteId: inviteRow?.id ?? null, at: Date.now(),
+        };
+        if (referrerId !== null) {
+          const referrer = all.find((a) => a.id === referrerId);
+          const nowMs = Date.now();
+          const reasons = referralAbuseSignals({
+            referrerUsername: referrer?.username ?? "",
+            newUsername: account.username,
+            referrerReferrals24h: Object.values(growth.referrals)
+              .filter((r) => r.referrerId === referrerId && nowMs - r.at < 24 * 3600_000).length,
+            sameInviteAccounts: inviteRow
+              ? Object.entries(growth.sources)
+                  .filter(([id, s]) => s.inviteId === inviteRow.id && Number(id) !== account.id).length
+              : 0,
+            referrerUsedSameInvite: inviteRow !== null
+              && growth.sources[String(referrerId)]?.inviteId === inviteRow.id,
+          });
+          growth.referrals[String(account.id)] = {
+            referrerId, code: refCode, source,
+            inviteId: inviteRow?.id ?? null, at: nowMs,
+            review: reasons.length > 0 ? "flagged" : "clear",
+            flagReasons: reasons, reviewedBy: null, reviewedAt: null,
+          };
+          if (reasons.length > 0) {
+            await securityEvent(db, account.id, "referral_flagged",
+              `Referral from account #${referrerId} flagged for review: ${reasons.join("; ")}`);
+          }
+          referralNote = " Your referral was recorded — your friend earns SNOW GOLD as you reach verified milestones, and a welcome gift waits in Invite & Rewards once your hero is created.";
+        }
+        await saveGrowth(db, growth);
+        await audit(db, account.id, "register", `${account.username} (${account.role})${inviteRow ? ` via invite #${inviteRow.id}` : ""}${referrerId !== null ? ` referred by account #${referrerId}` : ""} source=${source}${adopted}`);
         const token = await createSession(db, account.id);
         return respond(ctx, account, {
           ok: true,
-          message: `Welcome, ${account.username}!${isFirst ? " You are the kingdom Super Admin. Beta registration is invite-only until you open it in Admin → Beta." : ""}${adopted} Save your recovery code — it is shown only once.`,
+          message: `Welcome, ${account.username}!${isFirst ? " You are the kingdom Super Admin. Beta registration is invite-only until you open it in Admin → Beta." : ""}${adopted}${referralNote} Save your recovery code — it is shown only once.`,
           sessionToken: token, recoveryCode,
         });
       });
@@ -2195,11 +2763,26 @@ export const Actions = {
         return respond(ctx, null, { ok: false, message: "This account has been suspended by an admin." });
       }
       return exclusive(async () => {
+        // Growth Engine: detect a genuine 14+ day absence BEFORE stamping
+        // this login, and start the hero's weekly challenge snapshot.
+        const previousLogin = account.lastLoginAt?.getTime() ?? null;
+        const char = await loadChar(db, account.id);
+        let welcomeBack = "";
+        if (char) {
+          let dirty = ensureWeeklySnapshot(char.st, Date.now());
+          if (returningEligible(previousLogin, Date.now())
+            && char.st.growth.returningEligibleAt === 0) {
+            char.st.growth.returningEligibleAt = Date.now();
+            dirty = true;
+            welcomeBack = ` We missed you — a welcome-back gift of ${RETURNING_REWARD_GOLD} SNOW GOLD waits in Invite & Rewards.`;
+          }
+          if (dirty) await saveChar(db, char).catch(() => undefined);
+        }
         await db.update(schema.accounts).set({ lastLoginAt: new Date() })
           .where(eq(schema.accounts.id, account.id));
         await audit(db, account.id, "login", account.username);
         const token = await createSession(db, account.id);
-        return respond(ctx, account, { ok: true, message: `Welcome back, ${account.username}!`, sessionToken: token });
+        return respond(ctx, account, { ok: true, message: `Welcome back, ${account.username}!${welcomeBack}`, sessionToken: token });
       });
     },
   }),
@@ -2372,6 +2955,19 @@ export const Actions = {
             }
           }
         }
+        // Growth Engine privacy cleanup: profile, creator record, referral
+        // code/source and pending guild requests die with the account.
+        // Referral records where this account was the referrer are kept
+        // only as review history with rewards impossible (no hero).
+        const growthCleanup = await loadGrowth(db);
+        delete growthCleanup.profiles[String(account.id)];
+        delete growthCleanup.creators[String(account.id)];
+        delete growthCleanup.codes[String(account.id)];
+        delete growthCleanup.sources[String(account.id)];
+        delete growthCleanup.referrals[String(account.id)];
+        growthCleanup.guildJoinRequests = growthCleanup.guildJoinRequests
+          .filter((r) => r.accountId !== account.id);
+        await saveGrowth(db, growthCleanup);
         await db.delete(schema.sessions).where(eq(schema.sessions.accountId, account.id));
         await db.delete(schema.accounts).where(eq(schema.accounts.id, account.id));
         await audit(db, null, "delete_account", account.username);
@@ -3019,16 +3615,21 @@ export const Actions = {
         if (!(await claimOnce(db, account.id, `daily:${today}`, "daily", "Daily gift", 0))) {
           return { ok: false, message: "Today's gift is already claimed. Come back tomorrow!" };
         }
-        const yesterday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
-        st.dailyStreak = st.lastDaily === yesterday ? st.dailyStreak + 1 : 1;
+        // Fair streak (Growth Engine): one freeze per ISO week bridges a
+        // single missed day; the gold bonus is capped (see growth.ts).
+        const outcome = dailyStreakOutcome(st.lastDaily, st.dailyStreak,
+          st.growth.streakFreezeWeek, Date.now());
+        st.dailyStreak = outcome.streak;
+        st.growth.streakFreezeWeek = outcome.freezeUsedWeek;
         st.lastDaily = today;
         bump(st, "daily_claim");
+        ensureWeeklySnapshot(st, Date.now());
         st.energy = st.maxEnergy; st.lastEnergyAt = Date.now();
-        const gold = 40 + st.dailyStreak * 10;
+        const gold = outcome.gold;
         give(st, "lost_present");
         await gainGold(db, account.id, char.id, st, gold, "Daily gift");
         await saveChar(db, char);
-        return { ok: true, message: `🎁 Day ${st.dailyStreak} gift: +${gold} SNOW GOLD, a Lost Present, and full energy!` };
+        return { ok: true, message: `🎁 Day ${st.dailyStreak} gift: +${gold} SNOW GOLD, a Lost Present, and full energy!${outcome.froze ? " Your weekly streak freeze bridged yesterday — streak kept." : ""}` };
       });
     },
   }),
@@ -3541,6 +4142,8 @@ export const Actions = {
           if (!guild) return done(false, "Could not create the guild. Please retry.");
           await db.insert(schema.guildMembers)
             .values({ guildId: guild.id, accountId: account.id, role: "leader" });
+          bump(char.st, "guild_joined");
+          await saveChar(db, char);
           await audit(db, account.id, "guild_create", name);
           return done(true, `🏰 Guild founded: ${name}! You are its leader. Invite heroes from the People panel.`);
         }
@@ -3562,6 +4165,8 @@ export const Actions = {
           if (!guildRows[0]) return done(false, "That guild no longer exists.");
           await db.insert(schema.guildMembers)
             .values({ guildId: invite.guildId, accountId: account.id, role: "member" });
+          bump(char.st, "guild_joined");
+          await saveChar(db, char);
           await db.update(schema.guildInvites).set({ status: "accepted" })
             .where(eq(schema.guildInvites.id, invite.id));
           await db.insert(schema.chatLog).values({
@@ -4781,6 +5386,397 @@ export const Actions = {
     },
   }),
 
+  growthPublic: defineAction({
+    description: "Public growth endpoints for logged-out visitors: check a referral code (shows the inviting hero's public name) or request a beta invite. Registration itself stays invite-only — requesting an invite never grants instant access.",
+    request: z.object({
+      action: z.enum(["validate_referral", "request_invite"]),
+      referralCode: z.string().trim().max(24).optional(),
+      contact: z.string().trim().max(120).optional(),
+      desiredUsername: z.string().trim().max(20).optional(),
+      message: z.string().trim().max(300).optional(),
+      source: z.string().trim().max(30).optional(),
+    }),
+    response: result,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      if (rateLimited("growthPublic:global", 60, 60_000)) {
+        return respond(ctx, null, { ok: false, message: "Too many requests. Try again in a minute.", noState: true });
+      }
+      if (args.action === "validate_referral") {
+        const code = normalizeReferralCode(args.referralCode ?? "");
+        if (!isPlausibleReferralCode(code)) {
+          return respond(ctx, null, { ok: false, message: "That referral code does not look right — codes look like CK-XXXX-XXXX.", noState: true });
+        }
+        const growth = await loadGrowth(db);
+        const referrerId = referrerIdForCode(growth, code);
+        if (referrerId === null) {
+          return respond(ctx, null, { ok: false, message: "That referral code was not recognized. You can still register with a beta invite code.", noState: true });
+        }
+        const hero = await heroByAccount(db, referrerId);
+        const isCreator = growth.creators[String(referrerId)]?.status === "approved";
+        return respond(ctx, null, {
+          ok: true, noState: true,
+          message: hero
+            ? `Invited by ${hero.st.name}${isCreator ? " (approved creator)" : ""}. Register with your beta invite code and this referral code to credit them.`
+            : "Referral code recognized. Register with your beta invite code and this referral code to credit your friend.",
+        });
+      }
+      // request_invite
+      const contact = (args.contact ?? "").trim();
+      if (contact.length < 3) {
+        return respond(ctx, null, { ok: false, message: "Tell us how to reach you (email or handle) so we can send an invite if a spot opens.", noState: true });
+      }
+      if (rateLimited(`inviteRequest:${contact.toLowerCase()}`, 3, 24 * 3600_000)) {
+        return respond(ctx, null, { ok: false, message: "You have already requested an invite recently — one request is enough, we keep them in order.", noState: true });
+      }
+      const mode = await betaMode(db);
+      if (mode === "open") {
+        return respond(ctx, null, { ok: false, message: "Public beta registration is open — you can register right away, no invite needed.", noState: true });
+      }
+      if (mode === "setup") {
+        return respond(ctx, null, { ok: false, message: "The kingdom is in first-run setup. Registration opens once the Super Admin account exists.", noState: true });
+      }
+      return exclusive(async () => {
+        const growth = await loadGrowth(db);
+        const refCode = normalizeReferralCode(args.referralCode ?? "");
+        const validRef = isPlausibleReferralCode(refCode)
+          && referrerIdForCode(growth, refCode) !== null ? refCode : "";
+        const duplicate = growth.inviteRequests.some((r) =>
+          r.status === "pending" && r.contact.toLowerCase() === contact.toLowerCase());
+        if (duplicate) {
+          return respond(ctx, null, { ok: false, message: "An invite request for that contact is already in the queue.", noState: true });
+        }
+        growth.inviteRequests.push({
+          id: newGrowthId("inv"), contact,
+          desiredUsername: (args.desiredUsername ?? "").slice(0, 20),
+          message: (args.message ?? "").slice(0, 300),
+          referralCode: validRef,
+          source: sanitizeSource(args.source, validRef !== ""),
+          at: Date.now(), status: "pending", handledBy: null, handledAt: null,
+        });
+        await saveGrowth(db, growth);
+        await audit(db, null, "invite_request", `source=${sanitizeSource(args.source, validRef !== "")}${validRef ? " with referral" : ""}`);
+        return respond(ctx, null, {
+          ok: true, noState: true,
+          message: "Invite request received. Christmas Kingdom is in invite-only beta, so access is not instant — if a spot opens, we will contact you with an invite code. Your contact is stored only to send that invite.",
+        });
+      });
+    },
+  }),
+
+  growthAction: defineAction({
+    description: "Growth Engine player actions: get your referral code, claim verified referral milestone rewards (once each, monthly-capped, flagged referrals withheld), referred welcome gift, weekly challenges, guild mission, returning-player gift, creator application, public profile with validated social links, guild recruitment board and join requests.",
+    request: z.object({
+      ...auth,
+      action: z.enum(["ensure_code", "claim_referral", "claim_welcome", "claim_weekly",
+        "claim_guild_mission", "claim_returning", "apply_creator", "update_profile",
+        "guild_recruitment_set", "guild_join_request", "guild_join_review"]),
+      referredAccountId: z.number().int().optional(),
+      milestoneId: z.string().max(40).optional(),
+      challengeId: z.string().max(40).optional(),
+      platform: z.string().trim().max(30).optional(),
+      channelUrl: z.string().trim().max(200).optional(),
+      audienceNote: z.string().trim().max(300).optional(),
+      disclosureAccepted: z.boolean().optional(),
+      bio: z.string().trim().max(160).optional(),
+      linkKind: z.string().trim().max(20).optional(),
+      linkUrl: z.string().trim().max(200).optional(),
+      recruiting: z.boolean().optional(),
+      pitch: z.string().trim().max(200).optional(),
+      guildId: z.number().int().optional(),
+      requestId2: z.string().max(40).optional(),
+      approve: z.boolean().optional(),
+    }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "growthAction", async (db, account) => {
+        const growth = await loadGrowth(db);
+        if (args.action === "ensure_code") {
+          const code = ensureReferralCode(growth, account.id);
+          await saveGrowth(db, growth);
+          return { ok: true, message: `Your referral code is ${formatReferralCode(code)}. Friends enter it with their beta invite code when registering.` };
+        }
+        if (args.action === "claim_referral") {
+          const char = await loadChar(db, account.id);
+          if (!char) return { ok: false, message: "Create a character first." };
+          const milestone = milestoneById(args.milestoneId ?? "");
+          if (!milestone) return { ok: false, message: "Unknown referral milestone." };
+          const record = growth.referrals[String(args.referredAccountId ?? -1)];
+          if (!record || record.referrerId !== account.id) {
+            return { ok: false, message: "That referral does not belong to you." };
+          }
+          if (record.review === "flagged") {
+            return { ok: false, message: "This referral is under staff review, so its rewards are withheld until the review finishes. Genuine referrals are cleared; duplicate accounts earn nothing." };
+          }
+          if (record.review === "confirmed") {
+            return { ok: false, message: "This referral was reviewed and confirmed as a duplicate/self-referral, so it earns no rewards." };
+          }
+          const facts = await referredFacts(db, args.referredAccountId as number);
+          if (!milestoneMet(milestone.id, facts)) {
+            return { ok: false, message: `Milestone not reached yet: ${milestone.desc}` };
+          }
+          const monthClaims = (await db.select().from(schema.rewardClaims)
+            .where(eq(schema.rewardClaims.accountId, account.id)))
+            .filter((c) => c.kind === "referral" && monthKey(c.createdAt.getTime()) === monthKey(Date.now()));
+          const earnedThisMonth = monthClaims.reduce((s, c) => s + c.gold, 0);
+          if (earnedThisMonth + milestone.rewardGold > REFERRAL_MONTHLY_CAP_GOLD) {
+            return { ok: false, message: `Monthly referral cap reached (${earnedThisMonth}/${REFERRAL_MONTHLY_CAP_GOLD} SNOW GOLD). This milestone stays claimable next month.` };
+          }
+          if (!(await claimOnce(db, account.id,
+            `referral:${args.referredAccountId}:${milestone.id}`, "referral",
+            `Referral milestone ${milestone.id} for account #${args.referredAccountId}`,
+            milestone.rewardGold))) {
+            return { ok: false, message: "That milestone reward was already claimed." };
+          }
+          await gainGold(db, account.id, char.id, char.st, milestone.rewardGold,
+            `Referral reward: ${milestone.name}`);
+          bump(char.st, "referral_reward", milestone.rewardGold);
+          await saveChar(db, char);
+          await audit(db, account.id, "referral_claim",
+            `${milestone.id} for referred account #${args.referredAccountId}: +${milestone.rewardGold}`);
+          return { ok: true, message: `🎁 Referral milestone claimed: ${milestone.name} — +${milestone.rewardGold} SNOW GOLD. Thank you for growing the kingdom!` };
+        }
+        if (args.action === "claim_welcome") {
+          const char = await loadChar(db, account.id);
+          if (!char) return { ok: false, message: "Create your hero first — the welcome gift is for your hero." };
+          if (!growth.referrals[String(account.id)]) {
+            return { ok: false, message: "No referral was recorded for your account." };
+          }
+          if (!(await claimOnce(db, account.id, "referral_welcome", "referral_welcome",
+            "Referred player welcome gift", REFERRED_WELCOME_GOLD))) {
+            return { ok: false, message: "Welcome gift already claimed." };
+          }
+          await gainGold(db, account.id, char.id, char.st, REFERRED_WELCOME_GOLD,
+            "Welcome gift (referred player)");
+          await saveChar(db, char);
+          return { ok: true, message: `🎁 Welcome gift claimed: +${REFERRED_WELCOME_GOLD} SNOW GOLD. Enjoy the kingdom!` };
+        }
+        if (args.action === "claim_weekly") {
+          const char = await loadChar(db, account.id);
+          if (!char) return { ok: false, message: "Create a character first." };
+          const started = ensureWeeklySnapshot(char.st, Date.now());
+          const week = isoWeekKey(Date.now());
+          const challenge = weeklyChallengesFor(week).find((c) => c.id === args.challengeId);
+          if (!challenge) {
+            if (started) await saveChar(db, char);
+            return { ok: false, message: started
+              ? "Your weekly challenges just started — progress counts from now until Monday (UTC)."
+              : "That challenge is not part of this week's set." };
+          }
+          const progress = weeklyProgress(char.st, challenge.counter);
+          if (progress < challenge.target) {
+            if (started) await saveChar(db, char);
+            return { ok: false, message: `${challenge.name}: ${progress}/${challenge.target}. ${challenge.desc}` };
+          }
+          if (!(await claimOnce(db, account.id, `weekly:${week}:${challenge.id}`,
+            "weekly_challenge", challenge.name, challenge.rewardGold))) {
+            return { ok: false, message: "Weekly challenge reward already claimed." };
+          }
+          if (!char.st.growth.weeklyClaimed.includes(challenge.id)) {
+            char.st.growth.weeklyClaimed.push(challenge.id);
+          }
+          await gainGold(db, account.id, char.id, char.st, challenge.rewardGold,
+            `Weekly challenge: ${challenge.name}`);
+          await saveChar(db, char);
+          return { ok: true, message: `🏆 Weekly challenge complete: ${challenge.name} — +${challenge.rewardGold} SNOW GOLD!` };
+        }
+        if (args.action === "claim_guild_mission") {
+          const char = await loadChar(db, account.id);
+          if (!char) return { ok: false, message: "Create a character first." };
+          const myGuild = await guildOf(db, account.id);
+          if (!myGuild) return { ok: false, message: "Join a guild first — guild missions are shared goals." };
+          ensureWeeklySnapshot(char.st, Date.now());
+          const week = isoWeekKey(Date.now());
+          const mission = guildMissionFor(week);
+          const members = await db.select().from(schema.guildMembers)
+            .where(eq(schema.guildMembers.guildId, myGuild.guild.id));
+          let progress = 0, mine = 0;
+          for (const m of members) {
+            const hero = m.accountId === account.id ? char : await loadChar(db, m.accountId);
+            if (!hero || hero.st.growth.weeklyWeek !== week) continue;
+            const delta = Math.max(0, (hero.st.counters[mission.counter] ?? 0)
+              - (hero.st.growth.weeklyBaselines[mission.counter] ?? 0));
+            progress += delta;
+            if (m.accountId === account.id) mine = delta;
+          }
+          if (progress < mission.target) {
+            await saveChar(db, char);
+            return { ok: false, message: `${mission.name}: guild progress ${progress}/${mission.target} (you contributed ${mine}). ${mission.desc}` };
+          }
+          if (mine < mission.minContribution) {
+            await saveChar(db, char);
+            return { ok: false, message: `Your guild reached the goal, but claiming needs your own contribution of at least ${mission.minContribution} (yours: ${mine}).` };
+          }
+          if (!(await claimOnce(db, account.id, `guild_mission:${week}:${myGuild.guild.id}`,
+            "guild_mission", mission.name, mission.rewardGold))) {
+            return { ok: false, message: "Guild mission reward already claimed this week." };
+          }
+          await gainGold(db, account.id, char.id, char.st, mission.rewardGold,
+            `Guild mission: ${mission.name}`);
+          await saveChar(db, char);
+          await audit(db, account.id, "guild_mission_claim",
+            `${mission.id} guild #${myGuild.guild.id} progress ${progress}/${mission.target}`);
+          return { ok: true, message: `🏰 Guild mission complete: ${mission.name} — +${mission.rewardGold} SNOW GOLD for every contributing member!` };
+        }
+        if (args.action === "claim_returning") {
+          const char = await loadChar(db, account.id);
+          if (!char) return { ok: false, message: "Create a character first." };
+          const eligibleAt = char.st.growth.returningEligibleAt;
+          if (eligibleAt <= 0) {
+            return { ok: false, message: `The welcome-back gift is for heroes returning after ${RETURNING_ABSENCE_DAYS}+ days away. Nothing is pending right now.` };
+          }
+          if (!(await claimOnce(db, account.id, `returning:${eligibleAt}`,
+            "returning", "Returning player welcome-back gift", RETURNING_REWARD_GOLD))) {
+            char.st.growth.returningEligibleAt = 0;
+            await saveChar(db, char);
+            return { ok: false, message: "Welcome-back gift already claimed." };
+          }
+          char.st.growth.returningEligibleAt = 0;
+          char.st.energy = char.st.maxEnergy;
+          char.st.lastEnergyAt = Date.now();
+          await gainGold(db, account.id, char.id, char.st, RETURNING_REWARD_GOLD,
+            "Welcome-back gift (returning hero)");
+          await saveChar(db, char);
+          return { ok: true, message: `🎄 Welcome back! +${RETURNING_REWARD_GOLD} SNOW GOLD and full energy. Check Events and this week's challenges to catch up.` };
+        }
+        if (args.action === "apply_creator") {
+          const existing = growth.creators[String(account.id)];
+          if (existing?.status === "approved") return { ok: false, message: "You are already an approved creator." };
+          if (existing?.status === "pending") return { ok: false, message: "Your creator application is already awaiting staff review." };
+          if (args.disclosureAccepted !== true) {
+            return { ok: false, message: "Please accept the sponsorship disclosure requirements to apply." };
+          }
+          const platform = (args.platform ?? "").trim().toLowerCase();
+          if (!["youtube", "twitch", "x", "discord", "other"].includes(platform)) {
+            return { ok: false, message: "Pick your main platform (YouTube, Twitch, X, Discord or other)." };
+          }
+          const channelUrl = (args.channelUrl ?? "").trim();
+          if (platform !== "other") {
+            if (!validateSocialLink(platform, channelUrl)) {
+              return { ok: false, message: `Enter a valid https ${platform} channel/profile link.` };
+            }
+          } else if (channelUrl && !/^https:\/\/[^\s]+\.[^\s]+$/.test(channelUrl)) {
+            return { ok: false, message: "Channel link must be a valid https URL." };
+          }
+          ensureReferralCode(growth, account.id);
+          growth.creators[String(account.id)] = {
+            status: "pending", platform,
+            channelUrl: platform === "other" ? channelUrl.slice(0, 200)
+              : validateSocialLink(platform, channelUrl) ?? "",
+            audienceNote: (args.audienceNote ?? "").slice(0, 300),
+            disclosureAccepted: true,
+            appliedAt: Date.now(), reviewedBy: null, reviewedAt: null, reviewNote: "",
+          };
+          await saveGrowth(db, growth);
+          await audit(db, account.id, "creator_apply", `${account.username} (${platform})`);
+          return { ok: true, message: "Creator application submitted. Staff review it in the command center — approval is never automatic, and beta registration stays invite-only for your audience too." };
+        }
+        if (args.action === "update_profile") {
+          const profile = growth.profiles[String(account.id)] ?? { bio: "", links: {}, updatedAt: 0 };
+          if (args.bio !== undefined) profile.bio = cleanBio(args.bio);
+          if (args.linkKind) {
+            const kind = args.linkKind.trim().toLowerCase();
+            if (!(kind in { youtube: 1, twitch: 1, x: 1, discord: 1 })) {
+              return { ok: false, message: "Supported link types: YouTube, Twitch, X, Discord." };
+            }
+            const raw = (args.linkUrl ?? "").trim();
+            if (!raw) delete profile.links[kind];
+            else {
+              const valid = validateSocialLink(kind, raw);
+              if (!valid) return { ok: false, message: `That is not a valid https ${kind} link.` };
+              profile.links[kind] = valid;
+            }
+          }
+          profile.updatedAt = Date.now();
+          growth.profiles[String(account.id)] = profile;
+          await saveGrowth(db, growth);
+          return { ok: true, message: "Public profile updated. Other heroes can see your bio and links in the Community hub." };
+        }
+        if (args.action === "guild_recruitment_set") {
+          const myGuild = await guildOf(db, account.id);
+          if (!myGuild) return { ok: false, message: "You are not in a guild." };
+          if (myGuild.member.role !== "leader" && myGuild.member.role !== "officer") {
+            return { ok: false, message: "Only the guild leader or officers can manage recruitment." };
+          }
+          growth.guildRecruitment[String(myGuild.guild.id)] = {
+            recruiting: args.recruiting === true,
+            pitch: (args.pitch ?? "").trim().slice(0, 200),
+            updatedBy: account.id, updatedAt: Date.now(),
+          };
+          await saveGrowth(db, growth);
+          await audit(db, account.id, "guild_recruitment",
+            `${myGuild.guild.name} recruiting=${args.recruiting === true}`);
+          return { ok: true, message: args.recruiting
+            ? `🏰 ${myGuild.guild.name} is now listed on the recruitment board. Join requests appear in the Community hub.`
+            : `${myGuild.guild.name} is no longer listed as recruiting.` };
+        }
+        if (args.action === "guild_join_request") {
+          const char = await loadChar(db, account.id);
+          if (!char) return { ok: false, message: "Create a character first." };
+          if (await guildOf(db, account.id)) return { ok: false, message: "Leave your current guild first." };
+          const guildId = args.guildId ?? -1;
+          const guildRows = await db.select().from(schema.guilds)
+            .where(eq(schema.guilds.id, guildId)).limit(1);
+          if (!guildRows[0]) return { ok: false, message: "That guild no longer exists." };
+          if (!growth.guildRecruitment[String(guildId)]?.recruiting) {
+            return { ok: false, message: "That guild is not currently recruiting." };
+          }
+          if (growth.guildJoinRequests.some((r) => r.guildId === guildId
+            && r.accountId === account.id && r.status === "pending")) {
+            return { ok: false, message: "Your join request is already pending with that guild." };
+          }
+          if (growth.guildJoinRequests.filter((r) =>
+            r.accountId === account.id && r.status === "pending").length >= 3) {
+            return { ok: false, message: "You already have 3 pending join requests. Wait for a reply first." };
+          }
+          growth.guildJoinRequests.push({
+            id: newGrowthId("gjr"), guildId, accountId: account.id,
+            at: Date.now(), status: "pending",
+          });
+          await saveGrowth(db, growth);
+          return { ok: true, message: `Join request sent to ${guildRows[0].name}. A leader or officer will review it.` };
+        }
+        // guild_join_review
+        const myGuild = await guildOf(db, account.id);
+        if (!myGuild) return { ok: false, message: "You are not in a guild." };
+        if (myGuild.member.role !== "leader" && myGuild.member.role !== "officer") {
+          return { ok: false, message: "Only the guild leader or officers can review join requests." };
+        }
+        const request = growth.guildJoinRequests.find((r) => r.id === args.requestId2);
+        if (!request || request.guildId !== myGuild.guild.id || request.status !== "pending") {
+          return { ok: false, message: "That join request is no longer pending." };
+        }
+        if (!args.approve) {
+          request.status = "declined";
+          await saveGrowth(db, growth);
+          return { ok: true, message: "Join request declined." };
+        }
+        if (await guildOf(db, request.accountId)) {
+          request.status = "declined";
+          await saveGrowth(db, growth);
+          return { ok: false, message: "That hero already joined another guild." };
+        }
+        await db.insert(schema.guildMembers)
+          .values({ guildId: myGuild.guild.id, accountId: request.accountId, role: "member" });
+        request.status = "accepted";
+        await saveGrowth(db, growth);
+        const joiner = await loadChar(db, request.accountId);
+        if (joiner) {
+          bump(joiner.st, "guild_joined");
+          await saveChar(db, joiner).catch(() => undefined);
+          await db.insert(schema.chatLog).values({
+            accountId: request.accountId, sender: joiner.st.name, channel: "guild",
+            guildId: myGuild.guild.id, world: joiner.st.world,
+            text: `👋 ${joiner.st.name} joined the guild!`,
+          });
+        }
+        await audit(db, account.id, "guild_join_approve",
+          `${joiner?.st.name ?? `account #${request.accountId}`} -> ${myGuild.guild.name}`);
+        return { ok: true, message: `🏰 ${joiner?.st.name ?? "Hero"} joined ${myGuild.guild.name}!` };
+      });
+    },
+  }),
+
   admin: defineAction({
     description: "Staff-only command center (Super Admin, Game Administrator, Moderator, Economy Manager, Event Manager, Support Agent) with least-privilege permissions enforced server-side: command overview, player management, world/economy/quest/event control, guilds and reports, marketplace and cosmetics, sponsorships, security center, backups, roles, analytics and CSV/JSON exports. Destructive actions require explicit confirmation and every action is audit-logged. Passwords, recovery codes and session tokens are never exposed.",
     request: z.object({
@@ -4800,6 +5796,11 @@ export const Actions = {
         "membership_grant", "membership_revoke", "membership_cancel_admin",
         "season_premium_grant", "season_premium_revoke",
         "expense_add", "expense_delete",
+        "announcement_create", "announcement_update", "announcement_delete",
+        "invite_request_update", "referral_review",
+        "creator_review", "creator_payout_approve",
+        "ad_spend_add", "ad_spend_delete",
+        "social_draft_generate", "social_draft_update",
         "integrity_check"]),
       eventId: z.string().max(60).optional(),
       messageId: z.number().int().optional(),
@@ -4864,6 +5865,17 @@ export const Actions = {
       placement: z.string().trim().max(80).optional(),
       expenseId: z.string().max(60).optional(),
       expenseCategory: z.string().trim().max(60).optional(),
+      announcementId: z.string().max(60).optional(),
+      title: z.string().trim().max(120).optional(),
+      body: z.string().trim().max(600).optional(),
+      inviteRequestId: z.string().max(60).optional(),
+      requestStatus: z.enum(["pending", "invited", "declined", "deleted"]).optional(),
+      referredAccountId: z.number().int().optional(),
+      decision: z.enum(["clear", "confirm", "approved", "rejected", "suspended"]).optional(),
+      draftId: z.string().max(60).optional(),
+      draftKind: z.string().trim().max(40).optional(),
+      draftStatus: z.enum(["draft", "approved", "discarded"]).optional(),
+      campaign: z.string().trim().max(80).optional(),
     }),
     response: z.object({
       ok: z.boolean(), message: z.string(), state: z.any().nullable(),
@@ -4903,6 +5915,12 @@ export const Actions = {
         membership_cancel_admin: "commercial_manage",
         season_premium_grant: "commercial_manage", season_premium_revoke: "commercial_manage",
         expense_add: "commercial_manage", expense_delete: "commercial_manage",
+        announcement_create: "growth_manage", announcement_update: "growth_manage",
+        announcement_delete: "growth_manage", invite_request_update: "growth_manage",
+        referral_review: "referral_review",
+        creator_review: "creator_manage", creator_payout_approve: "creator_manage",
+        ad_spend_add: "growth_manage", ad_spend_delete: "growth_manage",
+        social_draft_generate: "growth_manage", social_draft_update: "growth_manage",
       };
       const DESTRUCTIVE = new Set(["reset_character", "sponsor_delete", "custom_event_delete",
         "reverse_purchase", "reverse_market", "sponsor_payment_add"]);
@@ -4999,6 +6017,205 @@ export const Actions = {
             .where(eq(schema.accounts.id, args.targetAccountId ?? -1)).limit(1);
           return rows[0] ?? null;
         };
+
+        // ---- Growth Engine staff actions (all audit-logged) ----
+        if (args.action.startsWith("announcement_") || args.action === "invite_request_update"
+          || args.action === "referral_review" || args.action === "creator_review"
+          || args.action === "creator_payout_approve" || args.action.startsWith("ad_spend_")
+          || args.action.startsWith("social_draft_")) {
+          const growth = await loadGrowth(db);
+          if (args.action === "announcement_create" || args.action === "announcement_update") {
+            const title = (args.title ?? "").trim();
+            const body = (args.body ?? "").trim();
+            if (!title || !body) return { ok: false, message: "Announcement needs a title and body." };
+            const startsAt = args.startsAt ? Date.parse(args.startsAt) : Date.now();
+            const endsAt = args.endsAt ? Date.parse(args.endsAt) : Date.now() + 7 * 24 * 3600_000;
+            if (!Number.isFinite(startsAt) || !Number.isFinite(endsAt) || endsAt <= startsAt) {
+              return { ok: false, message: "Announcement end must be after its start." };
+            }
+            if (args.action === "announcement_create") {
+              growth.announcements.push({
+                id: newGrowthId("ann"), title: title.slice(0, 120), body: body.slice(0, 600),
+                startsAt, endsAt, active: args.active !== false,
+                createdBy: account.id, createdAt: Date.now(),
+              });
+              await saveGrowth(db, growth);
+              await audit(db, account.id, "admin_announcement_create",
+                `${title} (${new Date(startsAt).toISOString()} -> ${new Date(endsAt).toISOString()})`);
+              return { ok: true, message: startsAt > Date.now()
+                ? `Announcement scheduled for ${new Date(startsAt).toLocaleString()}.`
+                : "Announcement is live in the kingdom." };
+            }
+            const ann = growth.announcements.find((a) => a.id === args.announcementId);
+            if (!ann) return { ok: false, message: "Announcement not found." };
+            ann.title = title.slice(0, 120); ann.body = body.slice(0, 600);
+            ann.startsAt = startsAt; ann.endsAt = endsAt;
+            if (args.active !== undefined) ann.active = args.active;
+            await saveGrowth(db, growth);
+            await audit(db, account.id, "admin_announcement_update", title);
+            return { ok: true, message: "Announcement updated." };
+          }
+          if (args.action === "announcement_delete") {
+            const before = growth.announcements.length;
+            growth.announcements = growth.announcements.filter((a) => a.id !== args.announcementId);
+            if (growth.announcements.length === before) return { ok: false, message: "Announcement not found." };
+            await saveGrowth(db, growth);
+            await audit(db, account.id, "admin_announcement_delete", args.announcementId ?? "");
+            return { ok: true, message: "Announcement deleted." };
+          }
+          if (args.action === "invite_request_update") {
+            const req = growth.inviteRequests.find((r) => r.id === args.inviteRequestId);
+            if (!req) return { ok: false, message: "Invite request not found." };
+            if (args.requestStatus === "deleted") {
+              growth.inviteRequests = growth.inviteRequests.filter((r) => r.id !== req.id);
+              await saveGrowth(db, growth);
+              await audit(db, account.id, "admin_invite_request_delete", `request ${req.id}`);
+              return { ok: true, message: "Invite request deleted (contact removed)." };
+            }
+            req.status = args.requestStatus ?? req.status;
+            req.handledBy = account.id; req.handledAt = Date.now();
+            await saveGrowth(db, growth);
+            await audit(db, account.id, "admin_invite_request_update", `${req.id} -> ${req.status}`);
+            return { ok: true, message: `Invite request marked ${req.status}. Send the invite code through your own channel — the game never emails anyone.` };
+          }
+          if (args.action === "referral_review") {
+            const record = growth.referrals[String(args.referredAccountId ?? -1)];
+            if (!record) return { ok: false, message: "Referral not found." };
+            if (args.decision !== "clear" && args.decision !== "confirm") {
+              return { ok: false, message: "Decision must be clear (genuine) or confirm (duplicate/self-referral)." };
+            }
+            record.review = args.decision === "clear" ? "clear" : "confirmed";
+            record.reviewedBy = account.id; record.reviewedAt = Date.now();
+            await saveGrowth(db, growth);
+            await audit(db, account.id, "admin_referral_review",
+              `referred #${args.referredAccountId} referrer #${record.referrerId} -> ${record.review} (flags: ${record.flagReasons.join("; ") || "none"})`,
+              args.referredAccountId);
+            return { ok: true, message: record.review === "clear"
+              ? "Referral cleared — milestone rewards can now be claimed."
+              : "Referral confirmed as duplicate/self-referral — it will never pay rewards." };
+          }
+          if (args.action === "creator_review") {
+            const record = growth.creators[String(args.targetAccountId ?? -1)];
+            if (!record) return { ok: false, message: "Creator application not found." };
+            if (!["approved", "rejected", "suspended"].includes(args.decision ?? "")) {
+              return { ok: false, message: "Decision must be approved, rejected or suspended." };
+            }
+            record.status = args.decision as typeof record.status;
+            record.reviewedBy = account.id; record.reviewedAt = Date.now();
+            record.reviewNote = (args.resolution ?? "").slice(0, 300);
+            if (record.status === "approved") ensureReferralCode(growth, args.targetAccountId as number);
+            await saveGrowth(db, growth);
+            await audit(db, account.id, "admin_creator_review",
+              `account #${args.targetAccountId} -> ${record.status}`, args.targetAccountId);
+            return { ok: true, message: `Creator ${record.status}.` };
+          }
+          if (args.action === "creator_payout_approve") {
+            // Creator bonuses are defined but payable ONLY after staff/owner
+            // approval here: one bonus per referred hero verified at total
+            // level 20, once-only via reward_claims, paid in SNOW GOLD.
+            const creatorId = args.targetAccountId ?? -1;
+            const record = growth.creators[String(creatorId)];
+            if (!record || record.status !== "approved") {
+              return { ok: false, message: "That account is not an approved creator." };
+            }
+            const creatorChar = await loadChar(db, creatorId);
+            if (!creatorChar) return { ok: false, message: "The creator has no hero to receive SNOW GOLD." };
+            const referred = Object.entries(growth.referrals)
+              .filter(([, r]) => r.referrerId === creatorId && r.review === "clear");
+            let paid = 0, heroes = 0;
+            for (const [referredId] of referred) {
+              const facts = await referredFacts(db, Number(referredId));
+              if (!facts.heroExists || facts.totalLevel < 20) continue;
+              if (await claimOnce(db, creatorId, `creator_bonus:${referredId}`,
+                "creator_bonus", `Creator bonus for referred account #${referredId}`,
+                CREATOR_BONUS_GOLD)) {
+                await gainGold(db, creatorId, creatorChar.id, creatorChar.st,
+                  CREATOR_BONUS_GOLD, "Creator bonus (staff-approved)");
+                paid += CREATOR_BONUS_GOLD; heroes++;
+              }
+            }
+            if (paid > 0) await saveChar(db, creatorChar);
+            await audit(db, account.id, "admin_creator_payout",
+              `creator #${creatorId}: +${paid} SNOW GOLD for ${heroes} verified hero(es)`, creatorId);
+            return { ok: true, message: paid > 0
+              ? `Creator bonus approved and paid: +${paid} SNOW GOLD for ${heroes} verified referred hero(es) at total level 20+.`
+              : "No unpaid verified creator bonuses (needs referred heroes at total level 20+ with cleared referrals)." };
+          }
+          if (args.action === "ad_spend_add") {
+            const amountMinor = args.amountMinor ?? 0;
+            if (amountMinor <= 0) return { ok: false, message: "Enter the actual ad spend amount." };
+            growth.adSpend.push({
+              id: newGrowthId("ad"), campaign: (args.campaign ?? "Campaign").slice(0, 80),
+              amountMinor, currency: (args.currency ?? "USD").toUpperCase().slice(0, 8),
+              at: Date.now(), note: (args.notes ?? "").slice(0, 200), recordedBy: account.id,
+            });
+            await saveGrowth(db, growth);
+            await audit(db, account.id, "admin_ad_spend_add",
+              `${args.campaign ?? "Campaign"} ${(amountMinor / 100).toFixed(2)} ${(args.currency ?? "USD").toUpperCase()}`);
+            return { ok: true, message: "Ad spend recorded. Acquisition cost now computes from real spend and registrations." };
+          }
+          if (args.action === "ad_spend_delete") {
+            const before = growth.adSpend.length;
+            growth.adSpend = growth.adSpend.filter((a) => a.id !== args.expenseId);
+            if (growth.adSpend.length === before) return { ok: false, message: "Ad spend record not found." };
+            await saveGrowth(db, growth);
+            await audit(db, account.id, "admin_ad_spend_delete", args.expenseId ?? "");
+            return { ok: true, message: "Ad spend record deleted." };
+          }
+          if (args.action === "social_draft_generate") {
+            const kind = (args.draftKind ?? "weekly_update");
+            if (!(SOCIAL_DRAFT_KINDS as readonly string[]).includes(kind)) {
+              return { ok: false, message: "Unknown draft kind." };
+            }
+            const accountRows = await db.select().from(schema.accounts);
+            const charRows = await db.select().from(schema.characters);
+            const guildRows = await db.select().from(schema.guilds);
+            const online = await onlineMap(db);
+            const claimRows = await db.select().from(schema.rewardClaims);
+            const kindCounts = new Map<string, number>();
+            for (const c of claimRows) {
+              if (Date.now() - c.createdAt.getTime() < 7 * 24 * 3600_000) {
+                kindCounts.set(c.kind, (kindCounts.get(c.kind) ?? 0) + 1);
+              }
+            }
+            const topKind = [...kindCounts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
+            const bossRows = await db.select().from(schema.bossEncounters)
+              .orderBy(desc(schema.bossEncounters.id)).limit(10);
+            const activeBoss = bossRows.find((b) => b.status === "active" && b.endsAt.getTime() > Date.now());
+            const text = socialDraftText(kind, {
+              registeredAccounts: accountRows.length,
+              heroes: charRows.length,
+              onlineNow: online.size,
+              active7d: accountRows.filter((a) => a.lastLoginAt
+                && Date.now() - a.lastLoginAt.getTime() < 7 * 24 * 3600_000).length,
+              newAccounts7d: accountRows.filter((a) =>
+                Date.now() - a.createdAt.getTime() < 7 * 24 * 3600_000).length,
+              guilds: guildRows.length,
+              betaMode: await betaMode(db),
+              topEventName: topKind ? `heroes claimed ${kindCounts.get(topKind)} ${topKind.replace(/_/g, " ")} rewards this week` : null,
+              bossName: activeBoss
+                ? COOP_BOSSES.find((b) => b.id === activeBoss.bossId)?.name ?? null : null,
+              weeklyChallengeNames: weeklyChallengesFor(isoWeekKey(Date.now())).map((c) => c.name),
+            });
+            growth.socialDrafts.push({
+              id: newGrowthId("draft"), kind, text,
+              createdBy: account.id, createdAt: Date.now(), status: "draft",
+            });
+            await saveGrowth(db, growth);
+            await audit(db, account.id, "admin_social_draft_generate", kind);
+            return { ok: true, message: "Social draft generated from real kingdom data. It is NOT posted anywhere — copy it only after owner approval." };
+          }
+          if (args.action === "social_draft_update") {
+            const draft = growth.socialDrafts.find((d) => d.id === args.draftId);
+            if (!draft) return { ok: false, message: "Draft not found." };
+            draft.status = args.draftStatus ?? draft.status;
+            await saveGrowth(db, growth);
+            await audit(db, account.id, "admin_social_draft_update", `${draft.id} -> ${draft.status}`);
+            return { ok: true, message: draft.status === "approved"
+              ? "Draft approved by staff. Post it manually through your own channels — the game never publishes externally."
+              : `Draft marked ${draft.status}.` };
+          }
+        }
 
         if (args.action === "overview" || args.action === "player_detail" || args.action === "integrity_check") {
           if (args.action === "player_detail" && args.targetAccountId) {
