@@ -137,3 +137,13 @@ audit-logged. Player account recovery uses one-time recovery codes
 (PBKDF2-hashed, rotated on use). Automated restore/import is not yet built;
 see PHASE3-REPORT.md unresolved issues. Full Phase 3 delivery report,
 security test evidence and unresolved-issues list: PHASE3-REPORT.md.
+
+# Data Plan — Premium Phase 1 visual transformation (2026-12-12)
+Client-only: no schema, migration, server-action or settings change, and no
+player-data write. Renderer (WorldCanvas), interface presentation (App) and
+theme tokens only; all artwork procedural Canvas/CSS with local system font
+stacks — no external assets or hosts. Graphics quality preference is stored
+on-device in localStorage (`ck-graphics-quality`), never on the server.
+Admin backup could not be created by the builder (staff session required;
+owner holds the Super Admin credentials) — owner to create/verify and record
+the checksum. Full detail: PREMIUM-PHASE1-REPORT.md.

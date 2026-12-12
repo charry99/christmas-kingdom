@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, setSessionToken } from "./api";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
-import { WorldCanvas } from "./WorldCanvas";
+import { WorldCanvas, type GraphicsQuality } from "./WorldCanvas";
 import {
 HAIRS, OUTFITS, PETS, RARITY_COLOR, SKILLS, SKILL_ICON, isBlocked, zoneAt,
 levelForXp, xpForLevel, type CharState, type CommunityGoalState, type CoopBossDef, type GameState, type MpState, type PlayerSummary, type TierDef,
@@ -58,6 +58,21 @@ export function App() {
   const [target, setTarget] = useState<{ x: number; y: number } | null>(null);
   const [snowOn, setSnowOn] = useState(true);
   const [soundOn, setSoundOn] = useState(true);
+  const [quality, setQualityState] = useState<GraphicsQuality>(() => {
+    try {
+      const saved = localStorage.getItem("ck-graphics-quality");
+      if (saved === "high" || saved === "balanced" || saved === "low") return saved;
+    } catch { /* storage unavailable */ }
+    const nav = navigator as Navigator & { deviceMemory?: number };
+    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return "low";
+    if ((nav.deviceMemory ?? 8) <= 2 || (navigator.hardwareConcurrency ?? 8) <= 2) return "low";
+    if ((nav.deviceMemory ?? 8) <= 4 || window.innerWidth < 480) return "balanced";
+    return "high";
+  });
+  const setQuality = useCallback((q: GraphicsQuality) => {
+    setQualityState(q);
+    try { localStorage.setItem("ck-graphics-quality", q); } catch { /* session only */ }
+  }, []);
   const [admin, setAdmin] = useState<AdminData | null>(null);
   const pendingRef = useRef<(() => void) | null>(null);
   const soundRef = useRef(soundOn);
@@ -223,13 +238,20 @@ export function App() {
   }, [ch, panel, target, goTo]);
 
   if (query.isPending) {
-    return <div className="flex h-dvh items-center justify-center bg-[#0b2e2a] text-white">🎄 Loading Christmas Kingdom…</div>;
+    return (
+      <div className="flex h-dvh flex-col items-center justify-center gap-3 bg-[#071a24] text-white">
+        <span className="ck-loading-star text-5xl" aria-hidden>✦</span>
+        <p className="ck-gold-text font-serif text-2xl font-black">Christmas Kingdom</p>
+        <p className="text-sm font-semibold tracking-[0.3em] text-emerald-100/80">ETERNAL WINTER</p>
+        <p className="text-sm text-white/70">Raising the aurora…</p>
+      </div>
+    );
   }
   if (query.error || !state) {
     return (
-      <div className="flex h-dvh flex-col items-center justify-center gap-3 bg-[#0b2e2a] p-6 text-center text-white">
+      <div className="flex h-dvh flex-col items-center justify-center gap-3 bg-[#071a24] p-6 text-center text-white">
         <p>Could not load the kingdom.</p>
-        <button className="rounded-full bg-[#d63a2f] px-5 py-2 font-semibold" onClick={() => void query.refetch()}>Retry</button>
+        <button className="ck-btn-primary rounded-full px-5 py-2 font-semibold" onClick={() => void query.refetch()}>Retry</button>
       </div>
     );
   }
@@ -257,22 +279,22 @@ export function App() {
     + (mp?.guildInvites.length ?? 0);
 
   return (
-    <div className="flex h-dvh flex-col overflow-hidden bg-[#0b2e2a] text-white">
-      <header className="z-20 flex items-center gap-2 bg-gradient-to-b from-black/55 to-transparent px-3 pb-1 pt-safe">
+    <div className="flex h-dvh flex-col overflow-hidden bg-[#071a24] text-white">
+      <header className="z-20 flex items-center gap-2 bg-gradient-to-b from-[#04141f]/85 via-[#04141f]/45 to-transparent px-3 pb-1 pt-safe">
         <div className="min-w-0 flex-1 pt-2">
           <div className="flex items-center gap-2">
             <span className="text-xl" aria-hidden>{PETS[ch.pet] ?? "🎅"}</span>
-            <span className="truncate font-serif text-lg font-bold">{ch.name}</span>
-            <span className="shrink-0 rounded-full bg-[#f2b63c] px-2 py-0.5 text-xs font-bold text-[#3a2403]">Lv {totalLevel}</span>
+            <span className="ck-gold-text truncate font-serif text-lg font-black">{ch.name}</span>
+            <span className="shrink-0 rounded-full border border-amber-100/70 bg-gradient-to-b from-[#ffe9a8] to-[#d99a16] px-2 py-0.5 text-xs font-black text-[#3a2403] shadow">Lv {totalLevel}</span>
           </div>
           <div className="mt-1 flex items-center gap-2">
             <span className="text-xs">❤️</span>
-            <div className="h-3 w-28 overflow-hidden rounded-full bg-black/50" role="progressbar" aria-label="Health" aria-valuenow={ch.hp} aria-valuemax={ch.maxHp}>
+            <div className="ck-hud-bar h-3 w-28 overflow-hidden rounded-full bg-black/55" role="progressbar" aria-label="Health" aria-valuenow={ch.hp} aria-valuemax={ch.maxHp}>
               <div className="h-full rounded-full bg-gradient-to-r from-red-500 to-rose-400 transition-all" style={{ width: `${(ch.hp / ch.maxHp) * 100}%` }} />
             </div>
             <span className="text-xs font-semibold">{ch.hp}/{ch.maxHp}</span>
             <span className="text-xs">⚡</span>
-            <div className="h-3 w-16 overflow-hidden rounded-full bg-black/50" role="progressbar" aria-label="Energy" aria-valuenow={ch.energy} aria-valuemax={ch.maxEnergy}>
+            <div className="ck-hud-bar h-3 w-16 overflow-hidden rounded-full bg-black/55" role="progressbar" aria-label="Energy" aria-valuenow={ch.energy} aria-valuemax={ch.maxEnergy}>
               <div className="h-full rounded-full bg-gradient-to-r from-amber-400 to-yellow-300 transition-all" style={{ width: `${(ch.energy / ch.maxEnergy) * 100}%` }} />
             </div>
             <span className="text-xs font-semibold">{ch.energy}</span>
@@ -280,11 +302,11 @@ export function App() {
           </div>
         </div>
         <div className="flex shrink-0 flex-col items-end gap-1 pt-2">
-          <span className="rounded-full bg-black/45 px-3 py-1 text-sm font-bold text-amber-300">🪙 {ch.gold.toLocaleString()} <span className="text-[10px] font-semibold text-amber-100/80">SNOW GOLD</span></span>
+          <span className="ck-chip rounded-full px-3 py-1 text-sm font-black text-amber-300">🪙 {ch.gold.toLocaleString()} <span className="text-[10px] font-semibold text-amber-100/80">SNOW GOLD</span></span>
           <span className="text-xs text-emerald-100/90">📍 {world?.name}{(() => { const z = zoneAt(cat.zones, ch.world, target?.x ?? ch.x, target?.y ?? ch.y); return z ? ` · ${z.icon} ${z.name}` : ""; })()}</span>
           <button aria-label="Open people panel — online players, friends, party and guild"
             onClick={() => setPanel("people")}
-            className="rounded-full bg-black/45 px-2.5 py-0.5 text-xs font-bold text-emerald-200">
+            className="ck-chip rounded-full px-2.5 py-0.5 text-xs font-bold text-emerald-200">
             🟢 {mp ? `${mp.onlineCount} online` : "connecting…"}
             {pendingSocial > 0 ? ` · ${pendingSocial} invite${pendingSocial > 1 ? "s" : ""}!` : ""}
           </button>
@@ -317,11 +339,13 @@ export function App() {
 
       <main className="relative min-h-0 flex-1">
         <WorldCanvas state={displayState} character={ch} target={target ?? { x: ch.x, y: ch.y }}
-          snowOn={snowOn} onTileClick={onTileClick} onArrive={onArrive} />
+          snowOn={snowOn} quality={quality}
+          bossFx={(() => { const b = mp?.bosses?.find((x) => x.world === ch.world && x.status === "active") ?? (mp?.boss?.world === ch.world && mp.boss.status === "active" ? mp.boss : null); return b ? { world: b.world, hp: b.hp, maxHp: b.maxHp, name: b.name } : null; })()}
+          onTileClick={onTileClick} onArrive={onArrive} />
 
         <div className="pointer-events-none absolute left-3 top-2 flex max-w-[70%] flex-col gap-2">
           {activeQuestDef && activeQuest && (
-            <button className="pointer-events-auto rounded-2xl bg-black/55 px-3 py-2 text-left backdrop-blur"
+            <button className="ck-chip pointer-events-auto rounded-2xl px-3 py-2 text-left"
               onClick={() => setPanel("quests")} aria-label={`Quest tracker: ${activeQuestDef.name}`}>
               <span className="text-xs font-bold text-amber-300">📜 {activeQuestDef.name}</span>
               <span className="block text-xs text-white/90">
@@ -330,11 +354,11 @@ export function App() {
             </button>
           )}
           {dailyReady && (
-            <button className="pointer-events-auto animate-pulse rounded-full bg-[#d63a2f] px-4 py-2 text-sm font-bold shadow-lg"
+            <button className="ck-btn-primary pointer-events-auto animate-pulse rounded-full px-4 py-2 text-sm font-black"
               onClick={() => void run(api.dailyClaim({}))}>🎁 Claim daily gift</button>
           )}
           {(ch.inventory.lost_present ?? 0) > 0 && ch.world === "village" && (
-            <button className="pointer-events-auto rounded-full bg-[#1e8a4c] px-4 py-2 text-sm font-bold shadow-lg"
+            <button className="pointer-events-auto rounded-full border border-emerald-200/50 bg-gradient-to-b from-[#22a35a] to-[#14532d] px-4 py-2 text-sm font-black shadow-lg"
               onClick={() => void run(api.eventAction({ action: "deliver_present" }))}>
               🎅 Deliver present to Santa ({ch.inventory.lost_present})
             </button>
@@ -350,7 +374,7 @@ export function App() {
         {mp?.party && (
           <div className="absolute left-3 bottom-3 z-10 flex flex-col gap-1" aria-label="Party members">
             {mp.party.members.map((m) => (
-              <span key={m.accountId} className="rounded-full bg-black/55 px-2.5 py-1 text-[11px] font-semibold backdrop-blur">
+              <span key={m.accountId} className="ck-chip rounded-full px-2.5 py-1 text-[11px] font-semibold">
                 {m.leader ? "👑" : "🎄"} {m.name} · Lv {m.totalLevel} · {m.online ? "🟢" : "⚪"} {cat.worlds.find((w) => w.id === m.world)?.name ?? m.world}
               </span>
             ))}
@@ -362,11 +386,11 @@ export function App() {
         ))}
 
         {ch.battle && battleMonster && (
-          <div className="absolute inset-x-3 bottom-3 z-20 rounded-3xl border-2 border-red-400/60 bg-[#1a0f14]/95 p-4 shadow-2xl backdrop-blur sm:left-auto sm:w-96">
+          <div className="ck-panel absolute inset-x-3 bottom-3 z-20 rounded-3xl !border-red-400/60 p-4 sm:left-auto sm:w-96">
             <div className="flex items-center gap-3">
               <span className="text-4xl" aria-hidden>{battleMonster.icon}</span>
               <div className="flex-1">
-                <p className="font-serif text-lg font-bold">{battleMonster.name}{battleMonster.boss ? " 👑 BOSS" : ""}</p>
+                <p className="font-serif text-lg font-black text-red-100">{battleMonster.name}{battleMonster.boss ? " 👑 BOSS" : ""}</p>
                 <div className="mt-1 h-3 overflow-hidden rounded-full bg-black/60">
                   <div className="h-full bg-gradient-to-r from-red-600 to-orange-400 transition-all" style={{ width: `${Math.max(0, (ch.battle.hp / battleMonster.hp) * 100)}%` }} />
                 </div>
@@ -374,7 +398,7 @@ export function App() {
               </div>
             </div>
             <div className="mt-3 flex gap-2">
-              <button className="flex-1 rounded-full bg-[#d63a2f] py-3 font-bold" onClick={() => void run(api.attack({}))}>⚔️ Attack</button>
+              <button className="ck-btn-primary flex-1 rounded-full py-3 font-black" onClick={() => void run(api.attack({}))}>⚔️ Attack</button>
               <button className="rounded-full bg-white/15 px-4 py-3 font-semibold" onClick={() => {
                 const food = Object.keys(ch.inventory).find((i) => cat.items[i]?.heal);
                 if (food) void run(api.useItem({ item: food }));
@@ -387,7 +411,7 @@ export function App() {
 
         <div className="pointer-events-none absolute inset-x-3 bottom-3 z-30 flex flex-col items-center gap-2" aria-live="polite">
           {toasts.map((t) => (
-            <div key={t.id} className={`max-w-md rounded-2xl px-4 py-2.5 text-center text-sm font-semibold shadow-xl ${t.ok ? "bg-[#123f2e]/95 text-emerald-50" : "bg-[#5b1a1a]/95 text-red-50"}`}>
+            <div key={t.id} className={`ck-toast max-w-md rounded-2xl px-4 py-2.5 text-center text-sm font-semibold ${t.ok ? "bg-[#123f2e]/95 text-emerald-50" : "bg-[#5b1a1a]/95 text-red-50"}`}>
               {t.text}
             </div>
           ))}
@@ -395,22 +419,22 @@ export function App() {
 
         {panel && (
           <section aria-label={`${panel} panel`}
-            className="absolute inset-x-0 bottom-0 top-10 z-40 flex flex-col rounded-t-3xl bg-[#0e2a26]/95 shadow-2xl backdrop-blur sm:bottom-3 sm:left-auto sm:right-3 sm:top-3 sm:w-[430px] sm:rounded-3xl">
+            className="ck-panel absolute inset-x-0 bottom-0 top-10 z-40 flex flex-col rounded-t-3xl sm:bottom-3 sm:left-auto sm:right-3 sm:top-3 sm:w-[430px] sm:rounded-3xl">
             <div className="flex items-center justify-between px-4 pb-2 pt-3">
-              <h2 className="font-serif text-xl font-bold">{PANEL_TITLES[panel]}</h2>
+              <h2 className="ck-gold-text font-serif text-xl font-black">{PANEL_TITLES[panel]}</h2>
               <button aria-label="Close panel" className="rounded-full bg-white/10 px-3 py-1.5 font-bold" onClick={() => setPanel(null)}>✕</button>
             </div>
             <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-6">
               <Panels panel={panel} state={displayState} ch={ch} run={run} toast={toast}
                 setPanel={setPanel} snowOn={snowOn} setSnowOn={setSnowOn}
-                soundOn={soundOn} setSoundOn={setSoundOn} admin={admin} setAdmin={setAdmin}
+                soundOn={soundOn} setSoundOn={setSoundOn} quality={quality} setQuality={setQuality} admin={admin} setAdmin={setAdmin}
                 mp={mp} pmTarget={pmTarget} setPmTarget={setPmTarget} />
             </div>
           </section>
         )}
       </main>
 
-      <nav aria-label="Game menu" className="z-20 grid grid-cols-8 gap-0.5 bg-[#081f1c] px-1.5 pb-safe pt-1.5">
+      <nav aria-label="Game menu" className="ck-nav z-20 grid grid-cols-8 gap-0.5 px-1.5 pb-safe pt-1.5">
         {([
           ["bag", "🎒", "Bag"], ["quests", "📜", "Quests"], ["craft", "🔨", "Craft"],
           ["shop", "🛒", "Shop"], ["events", "🎄", "Events"], ["chat", "💬", "Chat"],
@@ -418,7 +442,7 @@ export function App() {
         ] as [Panel, string, string][]).map(([p, icon, label]) => (
           <button key={label} aria-label={`Open ${label}`} aria-pressed={panel === p}
             onClick={() => setPanel(panel === p ? null : p)}
-            className={`flex flex-col items-center rounded-2xl py-1.5 text-[11px] font-semibold ${panel === p ? "bg-[#d63a2f] text-white" : "text-emerald-50/85"}`}>
+            className={`ck-nav-btn flex flex-col items-center rounded-2xl py-1.5 text-[11px] font-semibold ${panel === p ? "ck-nav-active text-white" : "text-emerald-50/85"}`}>
             <span className="relative text-xl leading-6" aria-hidden>{icon}
               {p === "people" && pendingSocial > 0 && (
                 <span className="absolute -right-3 -top-1 rounded-full bg-amber-400 px-1 text-[10px] font-black text-black">{pendingSocial}</span>
@@ -433,7 +457,7 @@ export function App() {
 
 function HudButton({ label, icon, onClick }: { label: string; icon: string; onClick: () => void }) {
   return (
-    <button aria-label={label} onClick={onClick} className="rounded-full bg-black/50 px-3 py-2 text-lg backdrop-blur">
+    <button aria-label={label} onClick={onClick} className="ck-chip rounded-full px-3 py-2 text-lg">
       <span aria-hidden>{icon}</span>
     </button>
   );
@@ -606,26 +630,28 @@ function AuthScreen({ state }: { state: GameState }) {
     } finally { setBusy(false); }
   };
 
-  const inputCls = "mt-1 w-full rounded-2xl border border-white/20 bg-black/30 px-4 py-3 text-white placeholder:text-white/40";
+  const inputCls = "ck-input mt-1 w-full rounded-2xl border border-white/20 bg-black/35 px-4 py-3 text-white placeholder:text-white/40";
   return (
-    <div className="relative flex h-dvh flex-col overflow-hidden bg-[#0b2e2a] text-white">
+    <div className="relative flex h-dvh flex-col overflow-hidden bg-[#071a24] text-white">
       <div className="relative min-h-0 flex-1">
-        <WorldCanvas state={state} character={preview} target={{ x: 7, y: 7 }} snowOn onTileClick={() => {}} onArrive={() => {}} />
+        <WorldCanvas state={state} character={preview} target={{ x: 7, y: 7 }} snowOn quality="balanced" onTileClick={() => {}} onArrive={() => {}} />
         <div className="pointer-events-none absolute inset-x-0 top-0 bg-gradient-to-b from-emerald-950/85 via-emerald-950/55 to-transparent px-4 pb-8 pt-safe text-center">
-          <h1 className="pt-4 font-serif text-3xl font-black drop-shadow-[0_2px_8px_rgba(0,0,0,0.7)] sm:text-4xl">🎄 Christmas Kingdom</h1>
+          <p className="pt-4 text-[11px] font-black tracking-[0.42em] text-emerald-100/85" aria-hidden>✦ ✦ ✦</p>
+          <h1 className="ck-gold-text font-serif text-4xl font-black sm:text-5xl">Christmas Kingdom</h1>
+          <p className="mt-0.5 text-xs font-black tracking-[0.38em] text-emerald-50 drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]">ETERNAL WINTER</p>
           <p className="mx-auto mt-1 max-w-sm text-sm font-medium text-emerald-50 drop-shadow-[0_1px_4px_rgba(0,0,0,0.8)]">
             Six snowy worlds, gathering, crafting, quests, monsters and the Ice Dragon — your hero is saved on the server.
           </p>
         </div>
       </div>
-      <div className="z-10 max-h-[68%] overflow-y-auto rounded-t-3xl bg-[#0e2a26] px-5 pb-safe pt-4 shadow-2xl">
+      <div className="ck-sheet z-10 max-h-[68%] overflow-y-auto rounded-t-3xl px-5 pb-safe pt-4">
         {issuedCode ? (
           <div className="pb-4">
-            <h2 className="font-serif text-xl font-bold">🔑 Save your recovery code</h2>
+            <h2 className="ck-gold-text font-serif text-2xl font-black">🔑 Save your recovery code</h2>
             {notice && <p className="mt-1 text-sm text-emerald-100/90">{notice}</p>}
             <p className="mt-3 rounded-2xl bg-black/40 px-4 py-4 text-center font-mono text-2xl font-black tracking-widest text-amber-300">{issuedCode}</p>
             <p className="mt-2 text-sm text-white/70">This code resets your password if you forget it. It is shown only once — store it somewhere safe.</p>
-            <button className="mt-4 w-full rounded-full bg-[#d63a2f] py-3.5 text-lg font-black"
+            <button className="ck-btn-primary mt-4 w-full rounded-full py-3.5 text-lg font-black"
               onClick={() => { setIssuedCode(null); if (pendingState) { applyState(pendingState); setPendingState(null); } }}>
               I saved it — enter the kingdom
             </button>
@@ -636,7 +662,7 @@ function AuthScreen({ state }: { state: GameState }) {
               {([["login", "Log in"], ["register", "Register"], ["recover", "Recover"]] as const).map(([m, label]) => (
                 <button key={m} type="button" aria-pressed={mode === m}
                   onClick={() => { setMode(m); setError(""); }}
-                  className={`rounded-full py-2 text-sm font-bold ${mode === m ? "bg-[#d63a2f]" : "bg-white/10"}`}>{label}</button>
+                  className={`rounded-full py-2 text-sm font-bold ${mode === m ? "ck-btn-primary" : "bg-white/10"}`}>{label}</button>
               ))}
             </div>
             {mode === "register" && beta?.mode === "invite" && (
@@ -698,7 +724,7 @@ function AuthScreen({ state }: { state: GameState }) {
             )}
             {error && <p className="mt-2 text-sm font-semibold text-red-300">{error}</p>}
             {notice && <p className="mt-2 text-sm text-emerald-200">{notice}</p>}
-            <button type="submit" disabled={busy} className="mt-5 w-full rounded-full bg-[#d63a2f] py-3.5 text-lg font-black shadow-lg disabled:opacity-50">
+            <button type="submit" disabled={busy} className="ck-btn-primary mt-5 w-full rounded-full py-3.5 text-lg font-black">
               {busy ? "Please wait…" : mode === "login" ? "🎅 Log in & play" : mode === "register" ? "🎄 Create account" : "🔑 Reset password"}
             </button>
             <p className="mt-2 text-center text-xs text-white/60">
@@ -734,27 +760,29 @@ function CreateCharacter({ state, run }: { state: GameState; run: RunFn }) {
   }), [name, outfit, hair, pet]);
 
   return (
-    <div className="relative flex h-dvh flex-col overflow-hidden bg-[#0b2e2a] text-white">
+    <div className="relative flex h-dvh flex-col overflow-hidden bg-[#071a24] text-white">
       <div className="relative min-h-0 flex-1">
-        <WorldCanvas state={state} character={preview} target={{ x: 7, y: 7 }} snowOn onTileClick={() => {}} onArrive={() => {}} />
+        <WorldCanvas state={state} character={preview} target={{ x: 7, y: 7 }} snowOn quality="balanced" onTileClick={() => {}} onArrive={() => {}} />
         <div className="pointer-events-none absolute inset-x-0 top-0 bg-gradient-to-b from-emerald-950/85 via-emerald-950/55 to-transparent px-4 pb-8 pt-safe text-center">
-          <h1 className="pt-4 font-serif text-3xl font-black drop-shadow-[0_2px_8px_rgba(0,0,0,0.7)] sm:text-4xl">🎄 Christmas Kingdom</h1>
+          <p className="pt-4 text-[11px] font-black tracking-[0.42em] text-emerald-100/85" aria-hidden>✦ ✦ ✦</p>
+          <h1 className="ck-gold-text font-serif text-4xl font-black sm:text-5xl">Christmas Kingdom</h1>
+          <p className="mt-0.5 text-xs font-black tracking-[0.38em] text-emerald-50 drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]">ETERNAL WINTER</p>
           <p className="mx-auto mt-1 max-w-sm text-sm font-medium text-emerald-50 drop-shadow-[0_1px_4px_rgba(0,0,0,0.8)]">
             A playable Christmas RPG: six snowy worlds, gathering, crafting, quests, monsters and the Ice Dragon.
           </p>
         </div>
       </div>
-      <form className="z-10 max-h-[62%] overflow-y-auto rounded-t-3xl bg-[#0e2a26] px-5 pb-safe pt-4 shadow-2xl"
+      <form className="ck-sheet z-10 max-h-[62%] overflow-y-auto rounded-t-3xl px-5 pb-safe pt-4"
         onSubmit={(e) => {
           e.preventDefault();
           if (name.trim().length < 2) { setError("Give your hero a name (at least 2 characters)."); return; }
           void run(api.createCharacter({ name: name.trim(), outfit, hair, pet }));
         }}>
-        <h2 className="font-serif text-xl font-bold">Create your hero</h2>
+        <h2 className="ck-gold-text font-serif text-2xl font-black">Create your hero</h2>
         <label className="mt-3 block text-sm font-semibold" htmlFor="hero-name">Character name</label>
         <input id="hero-name" {...FIELDS.createCharacter.name} value={name} placeholder="e.g. SnowyPrasad"
           onChange={(e) => { setName(e.target.value); setError(""); }}
-          className="mt-1 w-full rounded-2xl border border-white/20 bg-black/30 px-4 py-3 text-white placeholder:text-white/40" />
+          className="ck-input mt-1 w-full rounded-2xl border border-white/20 bg-black/35 px-4 py-3 text-white placeholder:text-white/40" />
         {error && <p className="mt-1 text-sm text-red-300">{error}</p>}
         <p className="mt-4 text-sm font-semibold">Outfit colour</p>
         <div className="mt-1.5 flex gap-2">
@@ -779,7 +807,7 @@ function CreateCharacter({ state, run }: { state: GameState; run: RunFn }) {
             </button>
           ))}
         </div>
-        <button type="submit" className="mt-5 w-full rounded-full bg-[#d63a2f] py-3.5 text-lg font-black shadow-lg">
+        <button type="submit" className="ck-btn-primary mt-5 w-full rounded-full py-3.5 text-lg font-black">
           🎅 Enter Christmas Village
         </button>
         <p className="mt-2 pb-2 text-center text-xs text-white/60">Free to play · SNOW GOLD is in-game coin only, never cash or crypto</p>
@@ -794,6 +822,7 @@ export interface PanelProps {
   setPanel: (p: Panel) => void;
   snowOn: boolean; setSnowOn: (b: boolean) => void;
   soundOn: boolean; setSoundOn: (b: boolean) => void;
+  quality?: GraphicsQuality; setQuality?: (q: GraphicsQuality) => void;
   admin: AdminData | null; setAdmin: (a: AdminData | null) => void;
   mp: MpState | null;
   pmTarget: PlayerSummary | null; setPmTarget: (p: PlayerSummary | null) => void;
@@ -3673,6 +3702,7 @@ function SupportSection({ state, run }: PanelProps) {
 
 function MorePanel(props: PanelProps) {
   const { ch, run, setPanel, snowOn, setSnowOn, soundOn, setSoundOn } = props;
+  const quality = props.quality ?? "balanced";
   const [outfit, setOutfit] = useState(ch.outfit);
   const [hair, setHair] = useState(ch.hair);
   const [pet, setPet] = useState(ch.pet);
@@ -3692,6 +3722,22 @@ function MorePanel(props: PanelProps) {
         <button aria-pressed={soundOn} onClick={() => setSoundOn(!soundOn)} className="flex-1 rounded-full bg-white/10 py-2.5 font-bold">
           🔊 Sound {soundOn ? "on" : "off"}
         </button>
+      </div>
+      <div className="rounded-2xl bg-white/10 p-3">
+        <h3 className="font-serif font-bold">✦ Graphics quality</h3>
+        <p className="mt-1 text-sm text-white/75">
+          High adds denser snowfall, aurora ribbons, magical glow and finer terrain detail.
+          Low keeps the kingdom smooth on older phones. Your choice is saved on this device.
+        </p>
+        <div className="mt-2 grid grid-cols-3 gap-1.5" role="group" aria-label="Graphics quality">
+          {([["high", "✦ High"], ["balanced", "Balanced"], ["low", "Low · smooth"]] as [GraphicsQuality, string][]).map(([q, label]) => (
+            <button key={q} type="button" aria-pressed={quality === q} aria-label={`Graphics quality ${label}`}
+              onClick={() => props.setQuality?.(q)}
+              className={`rounded-full py-2.5 text-sm font-bold ${quality === q ? "ck-btn-primary" : "bg-white/10"}`}>
+              {label}
+            </button>
+          ))}
+        </div>
       </div>
       <ProfileSection {...props} />
       <SupportSection {...props} />

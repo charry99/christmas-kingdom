@@ -1,9 +1,6 @@
-/* Web-font slot: uncomment the line below and put your font there. A web-font
-   @import must come before the Tailwind import — an @import placed after any
-   other rule is a build error, and it is reported against a line number in the
-   expanded Tailwind output, far past the end of this file, so the message
-   cannot point you at the mistake. */
-/* @import url('https://fonts.googleapis.com/css2?family=Your+Font:wght@400..700&display=swap'); */
+/* Christmas Kingdom: Eternal Winter — Premium Phase 1 visual layer.
+   Palette: deep emerald night, rich gold, crimson, icy blue. Typography uses
+   local system stacks only (no external font hosts). */
 @import "tailwindcss";
 @import "tailwindcss-safe-area";
 
@@ -26,18 +23,25 @@
   --text-4xl--line-height: 40px;
   --text-5xl: 48px;
   --text-5xl--line-height: 52px;
+  --font-serif: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, "Times New Roman", serif;
+  --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
 }
 
 :root {
-  color-scheme: light dark;
-  --bg: #f2f2f7;
-  --surface: #ffffff;
-  --text: #1c1c1e;
-  --dim: #6b7280;
-  --border: #e5e7eb;
-  --accent: #0f766e;
+  color-scheme: dark;
+  --bg: #071a24;
+  --surface: #0e2a26;
+  --text: #f4fbf7;
+  --dim: #a7c4b8;
+  --border: rgba(242, 182, 60, 0.28);
+  --accent: #d63a2f;
   --on-accent: #ffffff;
-  --radius: 12px;
+  --gold: #f2b63c;
+  --gold-bright: #ffe9a8;
+  --emerald: #14532d;
+  --crimson: #b91c1c;
+  --ice: #7dd3fc;
+  --radius: 16px;
   --space-surface: var(--surface);
   --space-surface-alt: var(--surface);
   --space-muted: var(--dim);
@@ -45,21 +49,96 @@
   --space-accent: var(--accent);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #0f0f0f;
-    --surface: #1a1a1a;
-    --text: #f0f0f0;
-    --dim: #9ca3af;
-    --border: #2d2d2d;
-    --accent: #2dd4bf;
-    --on-accent: #042f2e;
-  }
-}
-
-/* Phone tap targets: at least 32px tall. */
 @layer base {
   button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
     min-height: 2rem;
   }
+  body { font-family: var(--font-sans); background: var(--bg); }
+  ::selection { background: rgba(242, 182, 60, 0.45); color: #1a1206; }
+  * { scrollbar-width: thin; scrollbar-color: rgba(242, 182, 60, 0.45) transparent; }
+  *::-webkit-scrollbar { width: 6px; height: 6px; }
+  *::-webkit-scrollbar-thumb { background: rgba(242, 182, 60, 0.4); border-radius: 999px; }
+  input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-visible {
+    outline: 2px solid rgba(242, 182, 60, 0.85);
+    outline-offset: 1px;
+  }
+}
+
+.ck-gold-text {
+  background: linear-gradient(100deg, #fff3cf 0%, #f2b63c 38%, #fff7d6 55%, #d99a16 78%, #ffe9a8 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 2px 10px rgba(0, 0, 0, 0.65));
+}
+.ck-panel {
+  background:
+    linear-gradient(180deg, rgba(242, 182, 60, 0.10), rgba(242, 182, 60, 0) 90px),
+    linear-gradient(165deg, rgba(16, 58, 50, 0.97), rgba(7, 32, 40, 0.97));
+  border: 1px solid rgba(242, 182, 60, 0.34);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 233, 168, 0.22);
+  animation: ck-panel-in 0.32s cubic-bezier(0.22, 1.2, 0.36, 1) both;
+}
+.ck-sheet {
+  background:
+    linear-gradient(180deg, rgba(242, 182, 60, 0.10), rgba(242, 182, 60, 0) 90px),
+    linear-gradient(165deg, rgba(13, 48, 44, 0.98), rgba(6, 28, 36, 0.98));
+  border-top: 1px solid rgba(242, 182, 60, 0.38);
+  box-shadow: 0 -18px 50px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 233, 168, 0.2);
+}
+.ck-btn-primary {
+  background: linear-gradient(180deg, #e2483a, #b91c1c 55%, #8f1616);
+  border: 1px solid rgba(255, 214, 110, 0.55);
+  box-shadow: 0 10px 26px rgba(185, 28, 28, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+  transition: transform 0.14s ease, filter 0.14s ease, box-shadow 0.14s ease;
+}
+.ck-btn-primary:hover { filter: brightness(1.08); }
+.ck-btn-primary:active { transform: translateY(1px) scale(0.99); }
+.ck-btn-primary:disabled { opacity: 0.55; transform: none; }
+.ck-chip {
+  background: linear-gradient(180deg, rgba(10, 42, 38, 0.78), rgba(6, 26, 32, 0.78));
+  border: 1px solid rgba(242, 182, 60, 0.32);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  backdrop-filter: blur(8px);
+}
+.ck-hud-bar { box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(242, 182, 60, 0.22); }
+.ck-toast {
+  animation: ck-toast-in 0.3s cubic-bezier(0.22, 1.25, 0.36, 1) both;
+  border: 1px solid rgba(242, 182, 60, 0.35);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.5);
+}
+.ck-nav {
+  background: linear-gradient(180deg, rgba(13, 48, 44, 0.96), rgba(5, 24, 30, 0.98));
+  border-top: 1px solid rgba(242, 182, 60, 0.3);
+  box-shadow: 0 -12px 34px rgba(0, 0, 0, 0.45);
+}
+.ck-nav-btn { transition: background 0.16s ease, color 0.16s ease, transform 0.16s ease; }
+.ck-nav-btn:active { transform: scale(0.96); }
+.ck-nav-active {
+  background: linear-gradient(180deg, #e2483a, #a11a1a);
+  border: 1px solid rgba(255, 214, 110, 0.55);
+  box-shadow: 0 8px 20px rgba(185, 28, 28, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.3);
+}
+.ck-input { transition: border-color 0.16s ease, box-shadow 0.16s ease, background 0.16s ease; }
+.ck-input:focus {
+  border-color: rgba(242, 182, 60, 0.75) !important;
+  box-shadow: 0 0 0 3px rgba(242, 182, 60, 0.18);
+  outline: none;
+}
+.ck-loading-star { display: inline-block; animation: ck-twinkle 1.15s ease-in-out infinite; }
+@keyframes ck-panel-in {
+  from { opacity: 0; transform: translateY(18px) scale(0.99); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes ck-toast-in {
+  from { opacity: 0; transform: translateY(12px) scale(0.97); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes ck-twinkle {
+  0%, 100% { opacity: 0.35; transform: scale(0.85) rotate(0deg); }
+  50% { opacity: 1; transform: scale(1.18) rotate(18deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ck-panel, .ck-toast, .ck-loading-star { animation: none; }
+  .ck-btn-primary, .ck-nav-btn, .ck-input { transition: none; }
 }
