@@ -20,6 +20,68 @@ export function xpForLevel(level: number): number {
   return 50 * (level - 1) * (level - 1);
 }
 
+// ---- Audit Fix Batch 1: movement speed budget (pure, unit-checkable) ----
+// Client walk speed is 3.1 tiles/s, run 4.4 tiles/s (WorldCanvas). The server
+// budget refills slightly faster than run speed so normal click-to-move at
+// the 2s heartbeat never starves, but banked movement is capped at the burst
+// size: idling cannot bank a full-map teleport, and sustained movement can
+// never exceed the refill rate. Position advances only by the allowed step
+// (clamped toward the target), so far clicks still work over successive syncs.
+export const MOVE_SPEED_TILES_PER_SEC = 4.8;
+export const MOVE_BURST_TILES = 10;
+export function movementStep(budget: number, elapsedSec: number, dist: number):
+  { step: number; budgetAfter: number; clamped: boolean } {
+  const available = Math.min(MOVE_BURST_TILES,
+    Math.max(0, Number.isFinite(budget) ? budget : MOVE_BURST_TILES)
+    + Math.max(0, elapsedSec) * MOVE_SPEED_TILES_PER_SEC);
+  const step = Math.min(Math.max(0, dist), available);
+  return { step, budgetAfter: available - step, clamped: step < dist - 1e-9 };
+}
+
+// ---- Audit Fix Batch 1: arena/trial/contest farming caps (pure helpers) ----
+// Per-hero daily caps (UTC day, matching the daily gift) plus cooldowns
+// between rewarded completions. Caps bind gold/medals/XP only; ratings,
+// counters and personal bests still count. Stored in CharState.rewardCaps
+// (JSON state, backward compatible — no schema migration).
+export const REWARD_DAILY_CAPS = { arena_win: 10, arena_played: 10, trial: 5, contest: 3 } as const;
+export const REWARD_COOLDOWNS_MS = { arena_win: 45_000, arena_played: 45_000, trial: 5 * 60_000, contest: 15 * 60_000 } as const;
+export type RewardKind = keyof typeof REWARD_DAILY_CAPS;
+export function utcDayKey(now: number): string { return new Date(now).toISOString().slice(0, 10); }
+export function dailyRewardCount(caps: Record<string, number>, kind: RewardKind, now: number): number {
+  return caps[`${kind}:${utcDayKey(now)}`] ?? 0;
+}
+export function rewardCooldownRemainingMs(caps: Record<string, number>, kind: RewardKind, now: number): number {
+  const last = caps[`${kind}_last_at`] ?? 0;
+  return Math.max(0, last + REWARD_COOLDOWNS_MS[kind] - now);
+}
+export function rewardCapReached(caps: Record<string, number>, kind: RewardKind, now: number): boolean {
+  return dailyRewardCount(caps, kind, now) >= REWARD_DAILY_CAPS[kind];
+}
+export function recordDailyReward(caps: Record<string, number>, kind: RewardKind, now: number): void {
+  const key = `${kind}:${utcDayKey(now)}`;
+  caps[key] = (caps[key] ?? 0) + 1;
+  caps[`${kind}_last_at`] = now;
+}
+
+// ---- Audit Fix Batch 1: reserved / impersonation usernames (pure) ----
+const RESERVED_USERNAME_WORDS = new Set([
+  "admin", "administrator", "moderator", "mod", "staff", "support", "system",
+  "owner", "superadmin", "gameadmin", "gamemaster", "gm", "christmaskingdom",
+  "ckofficial", "official", "developer", "devteam", "santa", "santaclaus",
+  "frostqueen", "prasad", "prasadreddy", "nimmakayala", "nimmakayalaprasad",
+  "root", "security", "helpdesk", "kingdomstaff", "kingdomadmin",
+]);
+export function reservedUsernameProblem(username: string): string | null {
+  const parts = username.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  const joined = parts.join("");
+  const stripped = joined.replace(/\d+$/, "");
+  const hit = RESERVED_USERNAME_WORDS.has(joined) || RESERVED_USERNAME_WORDS.has(stripped)
+    || parts.some((part) => RESERVED_USERNAME_WORDS.has(part.replace(/\d+$/, "")))
+    || [...RESERVED_USERNAME_WORDS].some((word) =>
+      joined.startsWith(word) && /^\d/.test(joined.slice(word.length)));
+  return hit ? "That name is reserved for kingdom staff and cannot be registered." : null;
+}
+
 export interface ItemDef {
   id: string; name: string; icon: string; rarity: string;
   sell: number; desc: string; slot?: string; power?: number; heal?: number;
@@ -506,6 +568,8 @@ export interface CharState {
   lastDaily: string; dailyStreak: number;
   createdAt: number;
   energy: number; maxEnergy: number; lastEnergyAt: number; lastMoveAt: number;
+  moveBudget: number; // Audit Fix Batch 1: server movement token bucket (tiles)
+  rewardCaps: Record<string, number>; // Audit Fix Batch 1: arena/trial/contest daily caps + cooldowns
   claimedAchievements: string[];
   // Phase 5 world expansion state
   discoveredWorlds: string[];
@@ -541,6 +605,7 @@ export function newCharacter(name: string, outfit: string, hair: string, pet: st
     eventClaims: {}, nodeReadyAt: {}, battle: null,
     lastDaily: "", dailyStreak: 0, createdAt: Date.now(),
     energy: 100, maxEnergy: 100, lastEnergyAt: Date.now(), lastMoveAt: Date.now(),
+    moveBudget: MOVE_BURST_TILES, rewardCaps: {},
     claimedAchievements: [],
     discoveredWorlds: ["village"], discoveredZones: ["festival_square"],
     workshopLevel: 0, delivery: null, deliveryCooldownUntil: 0, dungeon: null, dungeonCooldownUntil: 0,
@@ -586,6 +651,15 @@ export function normalizeCharacter(raw: Partial<CharState> & { name: string }): 
   st.energy = Math.min(st.maxEnergy, Math.max(0, Math.floor(st.energy ?? st.maxEnergy)));
   st.lastEnergyAt = st.lastEnergyAt || Date.now();
   st.lastMoveAt = st.lastMoveAt || Date.now();
+  st.moveBudget = Number.isFinite(st.moveBudget)
+    ? Math.max(0, Math.min(MOVE_BURST_TILES, st.moveBudget)) : MOVE_BURST_TILES;
+  st.rewardCaps = st.rewardCaps && typeof st.rewardCaps === "object"
+    ? Object.fromEntries(Object.entries(st.rewardCaps).filter(([k, v]) => {
+        if (!Number.isFinite(v) || v < 0) return false;
+        const dated = /:(\d{4}-\d{2}-\d{2})$/.exec(k);
+        // Prune dated cap counters older than yesterday (UTC).
+        return !dated || (dated[1] ?? "") >= utcDayKey(Date.now() - 86400000);
+      })) : {};
   st.claimedAchievements = Array.isArray(st.claimedAchievements) ? st.claimedAchievements : [];
   st.doneQuests = Array.isArray(st.doneQuests) ? [...new Set(st.doneQuests)] : [];
   for (const bag of [st.inventory, st.bank]) {
@@ -624,7 +698,9 @@ export function normalizeCharacter(raw: Partial<CharState> & { name: string }): 
   st.dungeonCooldownUntil = st.dungeonCooldownUntil || 0;
   st.trial = st.trial && st.trial.checkpoint >= 0 && st.trial.checkpoint < TRIAL_CHECKPOINTS.length ? st.trial : null;
   st.bestTrialMs = Math.max(0, Math.floor(st.bestTrialMs || 0));
-  st.contest = st.contest && st.contest.endsAt > Date.now() ? st.contest : null;
+  // Contest stays claimable for 2h after it ends (previously normalize
+  // dropped it at endsAt, making the prize unclaimable).
+  st.contest = st.contest && st.contest.endsAt > Date.now() - 2 * 3600_000 ? st.contest : null;
   st.questCooldowns = st.questCooldowns ?? {};
   st.arenaRating = Math.max(100, Math.min(3000, Math.floor(st.arenaRating || 1000)));
   // Phase 6 fields: legacy heroes start with no cosmetics/badges (nothing invented).

@@ -11,7 +11,9 @@ import {
   ITEMS, MONSTERS, NODES, NPCS, PROJECT_GOAL, PROJECT_NAMES, QUESTS, RECIPES, SEASON_EVENTS,
   SHOP, SNOWBALL_TIERS, TRIAL_CHECKPOINTS, TWELVE_DAYS,
   WORKSHOP_UPGRADES, WORLDS, ZONES,
-  attackPower, isBlocked, levelForXp, newCharacter, normalizeCharacter, totalLevel,
+  MOVE_BURST_TILES, REWARD_DAILY_CAPS, attackPower, isBlocked,
+  levelForXp, movementStep, newCharacter, normalizeCharacter, recordDailyReward,
+  reservedUsernameProblem, rewardCapReached, rewardCooldownRemainingMs, totalLevel,
   zoneAt, zoneRequirementMet,
   type CharState, type ZoneDef, type QuestDef, type CosmeticDef,
 } from "./game";
@@ -30,7 +32,7 @@ const auth = {
 };
 type Db = ReturnType<Ctx["db"]>;
 type Account = typeof schema.accounts.$inferSelect;
-type Outcome = { ok: boolean; message: string; sessionToken?: string | null; recoveryCode?: string | null; noState?: boolean; mp?: unknown; accountDeleted?: boolean };
+type Outcome = { ok: boolean; message: string; sessionToken?: string | null; recoveryCode?: string | null; noState?: boolean; mp?: unknown; accountDeleted?: boolean; adminDenied?: boolean };
 
 // ---- serialization: one mutation at a time prevents read-modify-write races
 // (simultaneous gather/claim/buy calls cannot duplicate rewards or items).
@@ -147,9 +149,16 @@ async function loadChar(db: Db, accountId: number): Promise<{ id: number; versio
   return { id: row.id, version: row.version, st };
 }
 async function saveChar(db: Db, char: { id: number; version: number; st: CharState }) {
-  await db.update(schema.characters)
+  // Audit Fix Batch 1: a 0-row update (version conflict / hero deleted or
+  // reset mid-action) must fail loudly instead of silently dropping the save
+  // while ledger rows from the same action persist.
+  const updated = await db.update(schema.characters)
     .set({ state: JSON.stringify(char.st), name: char.st.name, version: char.version + 1, updatedAt: new Date() })
-    .where(and(eq(schema.characters.id, char.id), eq(schema.characters.version, char.version)));
+    .where(and(eq(schema.characters.id, char.id), eq(schema.characters.version, char.version)))
+    .returning({ id: schema.characters.id });
+  if (updated.length !== 1) {
+    throw new Error("Your hero changed while saving (save conflict). Please retry — nothing was overwritten.");
+  }
   char.version += 1;
 }
 function applyEnergy(st: CharState) {
@@ -274,7 +283,9 @@ const ALL_STAFF: StaffRole[] = [...STAFF_ROLES];
 const PERMISSIONS: Record<string, StaffRole[]> = {
   overview: ALL_STAFF,
   players_view: ALL_STAFF,
-  player_detail: ALL_STAFF,
+  // Audit Fix Batch 1: player detail (inventory/claims/history) is limited
+  // to moderation/support roles; ledger rows inside it need economy_view.
+  player_detail: ["game_admin", "moderator", "support_agent"],
   moderate: ["game_admin", "moderator"],
   suspend: ["game_admin", "moderator"],
   reset_character: ["game_admin"],
@@ -304,6 +315,18 @@ function can(role: StaffRole | null, permission: string): boolean {
 }
 function permissionsOf(role: StaffRole | null): string[] {
   return Object.keys(PERMISSIONS).filter((perm) => can(role, perm));
+}
+// Audit Fix Batch 1: cross-staff rank checks — a lower role can never act on
+// (mute/suspend/reset/grant/inspect) a higher-ranked staff account.
+const STAFF_RANK: Record<StaffRole, number> = {
+  super_admin: 100, game_admin: 80, economy_manager: 60,
+  event_manager: 60, moderator: 50, support_agent: 40,
+};
+function rankOfRole(role: StaffRole | null): number {
+  return role ? STAFF_RANK[role] : 0;
+}
+function outranks(actor: Account, target: Account): boolean {
+  return rankOfRole(staffRole(actor)) > rankOfRole(staffRole(target));
 }
 
 // ---- Phase 7 world configuration (settings-backed, applied in gameplay) ----
@@ -374,6 +397,11 @@ const normalizeInvite = (code: string) => code.replace(/[^A-Za-z0-9]/g, "").toUp
 const RESERVED_NAMES = new Set([
   "santa", "santa claus", "admin", "administrator", "moderator", "system",
   "christmas kingdom", "support", "staff", "frost queen", "merry the merchant",
+  // Audit Fix Batch 1: staff / owner / project impersonation names.
+  "owner", "super admin", "game admin", "game master", "official",
+  "christmas kingdom official", "kingdom staff", "kingdom admin",
+  "developer", "dev team", "prasad", "prasad reddy", "nimmakayala prasad",
+  "security", "helpdesk", "root",
 ]);
 function nameProblem(name: string): string | null {
   const trimmed = name.trim();
@@ -381,7 +409,8 @@ function nameProblem(name: string): string | null {
     return "Names use letters, numbers, spaces, apostrophes and hyphens only.";
   }
   const lower = trimmed.toLowerCase();
-  if (RESERVED_NAMES.has(lower) || NPCS.some((n) => n.name.toLowerCase() === lower)) {
+  if (RESERVED_NAMES.has(lower) || NPCS.some((n) => n.name.toLowerCase() === lower)
+    || reservedUsernameProblem(lower.replace(/[\s'\-]+/g, "_")) !== null) {
     return "That name is reserved for a kingdom character. Pick another.";
   }
   return null;
@@ -1062,7 +1091,11 @@ async function fullState(ctx: Ctx, account: Account | null) {
     myPurchases: myPurchases.map((pp) => ({ id: pp.id, cosmeticId: pp.cosmeticId, priceGold: pp.priceGold, status: pp.status, at: pp.createdAt.toISOString() })),
     activeSponsors,
     revenue: await (async () => {
-      const payments = await db.select().from(schema.sponsorPayments);
+      // Audit Fix Batch 1: orphaned payments (sponsor deleted before this
+      // fix) never count toward verified revenue.
+      const sponsorIdSet = new Set((await db.select().from(schema.sponsorships)).map((sp) => sp.id));
+      const payments = (await db.select().from(schema.sponsorPayments))
+        .filter((pp) => sponsorIdSet.has(pp.sponsorId));
       const byCurrency: Record<string, number> = {};
       for (const pp of payments) byCurrency[pp.currency] = (byCurrency[pp.currency] ?? 0) + pp.amountMinor;
       const totals = Object.entries(byCurrency).map(([currency, minor]) => ({ currency, amount: minor / 100 }));
@@ -1122,6 +1155,7 @@ async function respond(ctx: Ctx, account: Account | null, out: Outcome) {
     sessionToken: out.sessionToken ?? null,
     recoveryCode: out.recoveryCode ?? null,
     mp: out.mp ?? null,
+    adminDenied: out.adminDenied ?? false,
   };
 }
 
@@ -1221,6 +1255,37 @@ async function integrityReport(db: Db) {
   checks.push({ check: "Guild members belong to accounts", ok: orphanMembers.length === 0, detail: `${orphanMembers.length} orphan membership(s)` });
   const supers = accountRows.filter((a) => staffRole(a) === "super_admin");
   checks.push({ check: "At least one Super Admin", ok: supers.length >= 1, detail: `${supers.length} Super Admin account(s)` });
+  // Audit Fix Batch 1 (read-only): ledger-versus-balance reconciliation.
+  // Every SNOW GOLD movement goes through gainGold(), so each hero's ledger
+  // sum (and last balanceAfter) must equal the stored balance. A mismatch
+  // means a partial write (e.g. ledger row without the character save).
+  const ledgerRows = await db.select().from(schema.ledger);
+  const ledgerByChar = new Map<number, { sum: number; lastBalance: number | null; lastId: number }>();
+  for (const l of ledgerRows) {
+    if (l.characterId === null) continue;
+    const entry = ledgerByChar.get(l.characterId) ?? { sum: 0, lastBalance: null, lastId: 0 };
+    entry.sum += l.amount;
+    if (l.id > entry.lastId) { entry.lastId = l.id; entry.lastBalance = l.balanceAfter; }
+    ledgerByChar.set(l.characterId, entry);
+  }
+  const mismatched = charRows.filter((c) => {
+    const gold = normalizeCharacter(JSON.parse(c.state) as CharState).gold;
+    const entry = ledgerByChar.get(c.id);
+    if (!entry) return gold !== 0;
+    return entry.sum !== gold || (entry.lastBalance !== null && entry.lastBalance !== gold);
+  });
+  checks.push({ check: "Ledger reconciles with SNOW GOLD balances", ok: mismatched.length === 0,
+    detail: mismatched.length === 0
+      ? `${charRows.length} hero balance(s) match their ledger sum and last balance-after`
+      : `${mismatched.length} hero(es) do not reconcile (character ids: ${mismatched.map((c) => c.id).join(", ")}) — investigate before granting or reversing currency` });
+  const sponsorRows = await db.select().from(schema.sponsorships);
+  const sponsorIds = new Set(sponsorRows.map((sp) => sp.id));
+  const paymentRows = await db.select().from(schema.sponsorPayments);
+  const orphanPayments = paymentRows.filter((pp) => !sponsorIds.has(pp.sponsorId));
+  checks.push({ check: "Sponsor payments belong to sponsors", ok: orphanPayments.length === 0,
+    detail: orphanPayments.length === 0
+      ? `${paymentRows.length} payment(s), none orphaned`
+      : `${orphanPayments.length} orphaned payment(s) excluded from verified revenue totals` });
   return { at: new Date().toISOString(), checks, healthy: checks.every((c) => c.ok) };
 }
 
@@ -1335,8 +1400,8 @@ async function buildReport(db: Db, type: string): Promise<{ slug: string; title:
         }) };
     }
     return { slug: "verified-revenue", title: "Verified revenue report",
-      note: "Only staff-recorded verified sponsorship payments. No payment provider is connected; player purchases are SNOW GOLD only, so other real-money revenue is $0.",
-      rows: paymentRows.map((pp) => ({
+      note: "Only staff-recorded verified sponsorship payments for existing sponsors (orphaned payments excluded). No payment provider is connected; player purchases are SNOW GOLD only, so other real-money revenue is $0.",
+      rows: paymentRows.filter((pp) => sponsorRows.some((sp) => sp.id === pp.sponsorId)).map((pp) => ({
         sponsor: sponsorRows.find((sp) => sp.id === pp.sponsorId)?.brand ?? `#${pp.sponsorId}`,
         amount: (pp.amountMinor / 100).toFixed(2), currency: pp.currency, reference: pp.reference,
         verifiedByAccountId: pp.verifiedBy, at: pp.createdAt.toISOString() })) };
@@ -1442,7 +1507,8 @@ async function adminOverview(
     suspicious.push({ accountId: null, signal: "Repeated marketplace pair", detail: `Accounts ${pair} traded ${n} times — possible wash trading, review.` });
   }
   const revenueByCurrency: Record<string, number> = {};
-  for (const pp of paymentRows) revenueByCurrency[pp.currency] = (revenueByCurrency[pp.currency] ?? 0) + pp.amountMinor;
+  const validPayments = paymentRows.filter((pp) => sponsorRows.some((sp) => sp.id === pp.sponsorId));
+  for (const pp of validPayments) revenueByCurrency[pp.currency] = (revenueByCurrency[pp.currency] ?? 0) + pp.amountMinor;
   const worldPopulation = WORLDS.map((w) => ({
     world: w.id, name: w.name, icon: w.id,
     online: [...online.values()].filter((pr) => pr.world === w.id).length,
@@ -1471,7 +1537,7 @@ async function adminOverview(
       marketFeesBurned: completedMarket.reduce((s, t) => s + t.fee, 0),
       marketSales: completedMarket.length,
       verifiedRevenue: Object.entries(revenueByCurrency).map(([currency, minor]) => ({ currency, amount: minor / 100 })),
-      realMoneyNote: paymentRows.length === 0
+      realMoneyNote: validPayments.length === 0
         ? "Real-money revenue $0 — no payment provider connected, no verified sponsorship payments recorded."
         : "Verified revenue = staff-recorded sponsorship payments only. No payment provider is connected.",
       openReports: reportRows.filter((r) => r.status === "open").length,
@@ -1515,7 +1581,8 @@ async function adminOverview(
         const mute = muteRows.find((m) => m.accountId === a.id && m.mutedUntil.getTime() > now);
         return {
           accountId: a.id, username: a.username, role: staffRole(a) ?? a.role, disabled: a.disabled === 1,
-          hero: hero?.st.name ?? null, gold: hero?.st.gold ?? null,
+          hero: hero?.st.name ?? null,
+          gold: can(role, "economy_view") ? hero?.st.gold ?? null : null,
           totalLevel: hero ? totalLevel(hero.st) : null, quests: hero?.st.doneQuests.length ?? null,
           world: online.get(a.id)?.world ?? hero?.st.world ?? null, online: online.has(a.id),
           openReports: reportRows.filter((r) => r.reportedId === a.id && r.status === "open").length,
@@ -1528,7 +1595,11 @@ async function adminOverview(
   } else data.players = [];
   if (args.action === "player_detail" && args.targetAccountId && can(role, "player_detail")) {
     const target = accountRows.find((a) => a.id === args.targetAccountId);
-    if (target) {
+    // Audit Fix Batch 1: lower staff cannot inspect higher-ranked staff.
+    if (target && rankOfRole(staffRole(target)) > rankOfRole(role)) {
+      data.playerDetail = null;
+      data.playerDetailRestricted = "That account outranks your staff role; detail is restricted.";
+    } else if (target) {
       const hero = heroOf(target.id);
       const st = hero?.st ?? null;
       const guild = await guildOf(db, target.id);
@@ -1551,12 +1622,20 @@ async function adminOverview(
           claimedAchievements: st.claimedAchievements, counters: st.counters,
           discoveredZones: st.discoveredZones.length, arenaRating: st.arenaRating,
         } : null,
-        ledger: ledgerRows.filter((l) => l.accountId === target.id).slice(0, 50)
-          .map((l) => ({ id: l.id, kind: l.kind, amount: l.amount, note: l.note, balanceAfter: l.balanceAfter, at: l.createdAt.toISOString() })),
-        claims: claimRows.filter((c) => c.accountId === target.id).slice(0, 50)
-          .map((c) => ({ id: c.id, key: c.claimKey, kind: c.kind, detail: c.detail, gold: c.gold, at: c.createdAt.toISOString() })),
-        purchases: purchaseRows.filter((pp) => pp.accountId === target.id).slice(0, 20)
-          .map((pp) => ({ id: pp.id, cosmeticId: pp.cosmeticId, priceGold: pp.priceGold, status: pp.status, at: pp.createdAt.toISOString() })),
+        // Audit Fix Batch 1: financial history needs economy_view.
+        ledgerRestricted: !can(role, "economy_view"),
+        ledger: can(role, "economy_view")
+          ? ledgerRows.filter((l) => l.accountId === target.id).slice(0, 50)
+            .map((l) => ({ id: l.id, kind: l.kind, amount: l.amount, note: l.note, balanceAfter: l.balanceAfter, at: l.createdAt.toISOString() }))
+          : [],
+        claims: can(role, "economy_view")
+          ? claimRows.filter((c) => c.accountId === target.id).slice(0, 50)
+            .map((c) => ({ id: c.id, key: c.claimKey, kind: c.kind, detail: c.detail, gold: c.gold, at: c.createdAt.toISOString() }))
+          : [],
+        purchases: can(role, "economy_view")
+          ? purchaseRows.filter((pp) => pp.accountId === target.id).slice(0, 20)
+            .map((pp) => ({ id: pp.id, cosmeticId: pp.cosmeticId, priceGold: pp.priceGold, status: pp.status, at: pp.createdAt.toISOString() }))
+          : [],
         reportsAgainst: reportRows.filter((r) => r.reportedId === target.id)
           .map((r) => ({ id: r.id, reporter: nameOf(r.reporterId), reason: r.reason, detail: r.detail, status: r.status, at: r.createdAt.toISOString() })),
         reportsMade: reportRows.filter((r) => r.reporterId === target.id).length,
@@ -1778,6 +1857,13 @@ async function adminOverview(
   return data;
 }
 
+// Audit Fix Batch 1: brief in-memory cache for the unauthenticated getState
+// response (login/status screen). Authenticated state is never cached.
+// Status changes (maintenance, announcement, online count) reflect within
+// the TTL; login itself does not use this path.
+let anonStateCache: { at: number; state: unknown } | null = null;
+const ANON_STATE_TTL_MS = 5_000;
+
 export const Actions = {
   getState: defineAction({
     description: "Loads the kingdom; returns your character and account only with a valid session.",
@@ -1786,6 +1872,20 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const account = await resolveSession(db, args.sessionToken);
+      if (!account) {
+        const now = Date.now();
+        if (anonStateCache && now - anonStateCache.at < ANON_STATE_TTL_MS) {
+          return { ok: true, message: "", state: anonStateCache.state, sessionToken: null, recoveryCode: null };
+        }
+        if (rateLimited("getState:anon", 240, 60_000) && anonStateCache) {
+          // Flood protection: serve the last status snapshot instead of
+          // recomputing the full catalog; login/status display keep working.
+          return { ok: true, message: "", state: anonStateCache.state, sessionToken: null, recoveryCode: null };
+        }
+        const state = await fullState(ctx, null);
+        anonStateCache = { at: now, state };
+        return { ok: true, message: "", state, sessionToken: null, recoveryCode: null };
+      }
       return { ok: true, message: "", state: await fullState(ctx, account), sessionToken: null, recoveryCode: null };
     },
   }),
@@ -1808,6 +1908,11 @@ export const Actions = {
       }
       if (args.acceptTerms !== true) {
         return respond(ctx, null, { ok: false, message: "Please read and accept the Terms of Service, Privacy Policy and Community Rules to join the beta." });
+      }
+      const reserved = reservedUsernameProblem(args.username);
+      if (reserved) {
+        await securityEvent(db, null, "register_reserved_name", `Reserved username rejected: "${args.username.toLowerCase()}"`);
+        return respond(ctx, null, { ok: false, message: reserved });
       }
       const mode = await betaMode(db);
       if (mode === "closed") {
@@ -2019,6 +2124,21 @@ export const Actions = {
           await audit(db, account.id, "regenerate_recovery", account.username);
           return { ok: true, message: "New recovery code issued — the old one no longer works. Save it now.", recoveryCode: code };
         }
+        // Audit Fix Batch 1: a Super Admin can never delete their own
+        // account. This guarantees the kingdom can never be left with zero
+        // Super Admins and first-registrant setup mode can never re-arm
+        // while accounts exist. Another Super Admin must demote first.
+        if (staffRole(account) === "super_admin") {
+          const supers = (await db.select().from(schema.accounts))
+            .filter((a) => staffRole(a) === "super_admin");
+          await audit(db, account.id, "delete_account_blocked",
+            `${account.username} (Super Admin, ${supers.length} total) tried to delete their own account`);
+          await securityEvent(db, account.id, "delete_account_blocked",
+            `Super Admin ${account.username} self-deletion blocked`);
+          return { ok: false, message: supers.length <= 1
+            ? "You are the kingdom's Super Admin — this account cannot be deleted. Deleting it would leave the kingdom with no Super Admin."
+            : "Super Admin accounts cannot delete themselves. Ask another Super Admin to demote this account first, then delete it as a player." };
+        }
         // delete_account — Phase 8: remove every dependent row and hand over
         // guild/party leadership, so no orphans or leaderless groups remain.
         // Ledger/claims/audit rows are retained for economy integrity with a
@@ -2142,15 +2262,25 @@ export const Actions = {
         if (isBlocked(st.world, args.x, args.y)) {
           return { ok: false, message: "That spot is blocked.", noState: true };
         }
-        const dist = Math.hypot(args.x - st.x, args.y - st.y);
-        const elapsed = (Date.now() - st.lastMoveAt) / 1000;
-        if (dist > 4 + elapsed * 9) {
-          await audit(db, account.id, "move_rejected", `${st.name} dist ${dist.toFixed(1)} in ${elapsed.toFixed(1)}s`);
-          return { ok: false, message: "Movement too fast — position resynced.", noState: true };
-        }
         const zoneError = zoneEntryError(st, args.x, args.y);
         if (zoneError) return { ok: false, message: zoneError, noState: true };
-        st.x = args.x; st.y = args.y; st.lastMoveAt = Date.now();
+        // Audit Fix Batch 1: server speed budget (token bucket). The hero
+        // advances toward the target only as far as the budget allows;
+        // successive syncs continue the journey. Idle time banks at most
+        // MOVE_BURST_TILES, so full-map teleport is impossible.
+        const now = Date.now();
+        const dist = Math.hypot(args.x - st.x, args.y - st.y);
+        const elapsed = (now - st.lastMoveAt) / 1000;
+        const step = movementStep(st.moveBudget, elapsed, dist);
+        if (dist > 0.01 && step.step <= 0.01) {
+          return { ok: true, message: "", noState: true };
+        }
+        const nx = dist > 0 ? st.x + (args.x - st.x) * (step.step / dist) : st.x;
+        const ny = dist > 0 ? st.y + (args.y - st.y) * (step.step / dist) : st.y;
+        if (isBlocked(st.world, nx, ny) || zoneEntryError(st, nx, ny)) {
+          return { ok: true, message: "", noState: true };
+        }
+        st.x = nx; st.y = ny; st.lastMoveAt = now; st.moveBudget = step.budgetAfter;
         const discovered = discoverZone(st);
         await saveChar(db, char);
         return { ok: true, message: discovered.trim(), noState: !discovered };
@@ -2180,7 +2310,7 @@ export const Actions = {
         };
         const spawn = SPAWN[world.id] ?? [7, 7];
         char.st.world = world.id; char.st.x = spawn[0]; char.st.y = spawn[1]; char.st.battle = null;
-        char.st.lastMoveAt = Date.now();
+        char.st.lastMoveAt = Date.now(); char.st.moveBudget = MOVE_BURST_TILES;
         bump(char.st, "travel");
         gainXp(char.st, "exploration", firstVisit ? 30 : 5);
         if (firstVisit) char.st.discoveredWorlds.push(world.id);
@@ -2893,16 +3023,17 @@ export const Actions = {
           && !zoneEntryError(char.st, args.x, args.y)) {
           const dist = Math.hypot(args.x - char.st.x, args.y - char.st.y);
           const elapsed = (now - char.st.lastMoveAt) / 1000;
-          if (dist <= 4 + elapsed * 9) {
-            px = args.x; py = args.y;
-            if (dist > 0.01) {
+          const step = movementStep(char.st.moveBudget, elapsed, dist);
+          if (dist > 0.01 && step.step > 0.01) {
+            const nx = char.st.x + (args.x - char.st.x) * (step.step / dist);
+            const ny = char.st.y + (args.y - char.st.y) * (step.step / dist);
+            if (!isBlocked(char.st.world, nx, ny) && !zoneEntryError(char.st, nx, ny)) {
+              px = nx; py = ny;
               char.st.x = px; char.st.y = py; char.st.lastMoveAt = now;
+              char.st.moveBudget = step.budgetAfter;
               notice = discoverZone(char.st).trim();
               await saveChar(db, char);
             }
-          } else {
-            await audit(db, account.id, "sync_move_rejected",
-              `${char.st.name} dist ${dist.toFixed(1)} in ${elapsed.toFixed(1)}s`);
           }
         }
         const values = {
@@ -3716,9 +3847,20 @@ export const Actions = {
               .where(eq(schema.arenaMatches.id, myMatch.id));
             bump(st, "arena_win"); bump(st, "snowball_win");
             st.arenaRating = Math.min(3000, st.arenaRating + 12);
-            await gainGold(db, account.id, char.id, st, 60, "Snowball duel forfeit win");
+            // Audit Fix Batch 1: daily arena reward cap + cooldown.
+            const nowMs = Date.now();
+            const capped = rewardCapReached(st.rewardCaps, "arena_win", nowMs);
+            const cooling = rewardCooldownRemainingMs(st.rewardCaps, "arena_win", nowMs);
+            if (!capped && cooling === 0) {
+              recordDailyReward(st.rewardCaps, "arena_win", nowMs);
+              await gainGold(db, account.id, char.id, st, 60, "Snowball duel forfeit win");
+            }
             await saveChar(db, char);
-            return { ok: true, message: "🏆 Opponent forfeited. +60 SNOW GOLD, rating +12." };
+            return { ok: true, message: capped
+              ? `🏆 Opponent forfeited. Rating +12. Daily arena reward cap reached (${REWARD_DAILY_CAPS.arena_win} rewarded wins/day) — gold rewards resume tomorrow (UTC).`
+              : cooling > 0
+                ? `🏆 Opponent forfeited. Rating +12. Arena reward cooldown — gold rewards resume in ${Math.ceil(cooling / 1000)}s.`
+                : "🏆 Opponent forfeited. +60 SNOW GOLD, rating +12." };
           }
           // throw
           if (!args.choice) return { ok: false, message: "Pick a throw: high, low or curve." };
@@ -3762,37 +3904,68 @@ export const Actions = {
             aChoice: null, bChoice: null, aScore, bScore, round,
             status: "complete", winnerId, rewarded: 1, updatedAt: new Date(),
           }).where(eq(schema.arenaMatches.id, myMatch.id));
+          // Audit Fix Batch 1: per-hero daily caps + cooldowns on arena
+          // gold/medal/XP. Ratings and win counters always count.
+          let myRewardNote = "";
           for (const pid of [myMatch.aId, myMatch.bId]) {
             const hero = await loadChar(db, pid);
             if (!hero) continue;
             bump(hero.st, "arena_match");
+            const nowMs = Date.now();
+            const kind = winnerId === pid ? "arena_win" : "arena_played";
+            const capped = rewardCapReached(hero.st.rewardCaps, kind, nowMs);
+            const cooling = rewardCooldownRemainingMs(hero.st.rewardCaps, kind, nowMs);
+            const rewarded = !capped && cooling === 0;
+            if (rewarded) recordDailyReward(hero.st.rewardCaps, kind, nowMs);
+            if (pid === account.id && !rewarded) {
+              myRewardNote = capped
+                ? ` Daily arena reward cap reached (${REWARD_DAILY_CAPS[kind]} rewarded ${kind === "arena_win" ? "wins" : "matches"}/day) — gold/medal/XP resume tomorrow (UTC); rating and record still count.`
+                : ` Arena reward cooldown — gold/medal/XP resume in ${Math.ceil(cooling / 1000)}s; rating and record still count.`;
+            }
             if (winnerId === pid) {
               bump(hero.st, "arena_win"); bump(hero.st, "snowball_win");
               hero.st.arenaRating = Math.min(3000, hero.st.arenaRating + 16);
-              give(hero.st, "arena_medal");
-              gainXp(hero.st, "combat", 90);
-              await gainGold(db, pid, hero.id, hero.st, 90, "Snowball duel win");
+              if (rewarded) {
+                give(hero.st, "arena_medal");
+                gainXp(hero.st, "combat", 90);
+                await gainGold(db, pid, hero.id, hero.st, 90, "Snowball duel win");
+              }
             } else if (winnerId === null) {
-              gainXp(hero.st, "combat", 40);
-              await gainGold(db, pid, hero.id, hero.st, 30, "Snowball duel draw");
+              if (rewarded) {
+                gainXp(hero.st, "combat", 40);
+                await gainGold(db, pid, hero.id, hero.st, 30, "Snowball duel draw");
+              }
             } else {
               hero.st.arenaRating = Math.max(100, hero.st.arenaRating - 12);
-              gainXp(hero.st, "combat", 40);
-              await gainGold(db, pid, hero.id, hero.st, 20, "Snowball duel played");
+              if (rewarded) {
+                gainXp(hero.st, "combat", 40);
+                await gainGold(db, pid, hero.id, hero.st, 20, "Snowball duel played");
+              }
             }
             await saveChar(db, hero);
           }
           await audit(db, account.id, "arena_match_complete",
             `${myMatch.aName} ${aScore}-${bScore} ${myMatch.bName}`);
           const iWon = winnerId === account.id;
-          return { ok: true, message: `☃️ Final: ${myMatch.aName} ${aScore} – ${bScore} ${myMatch.bName}. ${winnerId === null ? "A draw! +30 SNOW GOLD." : iWon ? "🏆 YOU WIN! +90 SNOW GOLD, Arena Champion Medal, rating +16." : "Defeat — +20 SNOW GOLD for playing, rating −12. Queue again!"}` };
+          const baseMsg = winnerId === null
+            ? (myRewardNote ? "A draw!" : "A draw! +30 SNOW GOLD.")
+            : iWon
+              ? (myRewardNote ? "🏆 YOU WIN! Rating +16." : "🏆 YOU WIN! +90 SNOW GOLD, Arena Champion Medal, rating +16.")
+              : (myRewardNote ? "Defeat — rating −12. Queue again!" : "Defeat — +20 SNOW GOLD for playing, rating −12. Queue again!");
+          return { ok: true, message: `☃️ Final: ${myMatch.aName} ${aScore} – ${bScore} ${myMatch.bName}. ${baseMsg}${myRewardNote}` };
         }
         if (args.action === "trial_start") {
           if (st.world !== "arena") return { ok: false, message: "The time-trial course is in the Christmas Arena." };
           st.trial = { startedAt: Date.now(), checkpoint: 0 };
           await saveChar(db, char);
           const [cx, cy] = TRIAL_CHECKPOINTS[0] ?? [12, 1];
-          return { ok: true, message: `⏱️ Trial started! Run to checkpoint 1 at (${cx}, ${cy}) in the trial course, then tap “Checkpoint” in the Arena panel. 4 checkpoints, server clock.` };
+          const nowMs = Date.now();
+          const capNote = rewardCapReached(st.rewardCaps, "trial", nowMs)
+            ? ` Note: daily trial reward cap reached (${REWARD_DAILY_CAPS.trial} rewarded trials/day) — this run counts for your best time only; gold/XP resume tomorrow (UTC).`
+            : rewardCooldownRemainingMs(st.rewardCaps, "trial", nowMs) > 0
+              ? ` Note: trial reward cooldown (${Math.ceil(rewardCooldownRemainingMs(st.rewardCaps, "trial", nowMs) / 60000)} min left) — this run counts for your best time only.`
+              : "";
+          return { ok: true, message: `⏱️ Trial started! Run to checkpoint 1 at (${cx}, ${cy}) in the trial course, then tap “Checkpoint” in the Arena panel. 4 checkpoints, server clock.${capNote}` };
         }
         if (args.action === "trial_abandon") {
           st.trial = null;
@@ -3819,9 +3992,21 @@ export const Actions = {
           const isBest = st.bestTrialMs === 0 || elapsedMs < st.bestTrialMs;
           if (isBest) st.bestTrialMs = elapsedMs;
           const gold = isBest ? 120 : 60;
-          let msg = `⏱️ Trial complete in ${(elapsedMs / 1000).toFixed(1)}s${isBest ? " — NEW PERSONAL BEST!" : ` (best ${(st.bestTrialMs / 1000).toFixed(1)}s)`} +${gold} SNOW GOLD, +60 exploration XP.`;
-          msg += gainXp(st, "exploration", 60);
-          await gainGold(db, account.id, char.id, st, gold, "Arena time trial");
+          // Audit Fix Batch 1: daily trial reward cap + 5-minute cooldown.
+          const nowMs = Date.now();
+          const capped = rewardCapReached(st.rewardCaps, "trial", nowMs);
+          const cooling = rewardCooldownRemainingMs(st.rewardCaps, "trial", nowMs);
+          let msg = `⏱️ Trial complete in ${(elapsedMs / 1000).toFixed(1)}s${isBest ? " — NEW PERSONAL BEST!" : ` (best ${(st.bestTrialMs / 1000).toFixed(1)}s)`}`;
+          if (!capped && cooling === 0) {
+            recordDailyReward(st.rewardCaps, "trial", nowMs);
+            msg += ` +${gold} SNOW GOLD, +60 exploration XP.`;
+            msg += gainXp(st, "exploration", 60);
+            await gainGold(db, account.id, char.id, st, gold, "Arena time trial");
+          } else {
+            msg += capped
+              ? ` Daily trial reward cap reached (${REWARD_DAILY_CAPS.trial} rewarded trials/day) — time recorded, gold/XP resume tomorrow (UTC).`
+              : ` Trial reward cooldown — time recorded, gold/XP resume in ${Math.ceil(cooling / 60000)} min.`;
+          }
           await audit(db, account.id, "trial_done", `${(elapsedMs / 1000).toFixed(1)}s`);
           await saveChar(db, char);
           return { ok: true, message: msg };
@@ -3829,6 +4014,15 @@ export const Actions = {
         if (args.action === "contest_start") {
           if (st.world !== "arena") return { ok: false, message: "Skill competitions start at the Christmas Arena." };
           if (st.contest) return { ok: false, message: "A skill competition is already running for you — claim it when it ends." };
+          // Audit Fix Batch 1: daily contest cap + cooldown between prizes.
+          const nowMs = Date.now();
+          if (rewardCapReached(st.rewardCaps, "contest", nowMs)) {
+            return { ok: false, message: `Daily skill-competition cap reached (${REWARD_DAILY_CAPS.contest} rewarded contests/day). New contests open tomorrow (UTC).` };
+          }
+          const cooling = rewardCooldownRemainingMs(st.rewardCaps, "contest", nowMs);
+          if (cooling > 0) {
+            return { ok: false, message: `Skill-competition cooldown — your next contest opens in ${Math.ceil(cooling / 60000)} min.` };
+          }
           st.contest = { counter: "gather_total", baseline: st.counters.gather_total ?? 0, endsAt: Date.now() + 3 * 60_000 };
           await saveChar(db, char);
           return { ok: true, message: "🏅 Skill competition started: gather as much as you can anywhere in 3 minutes, then claim your prize in the Arena panel." };
@@ -3844,9 +4038,23 @@ export const Actions = {
         st.contest = null;
         bump(st, "contest_done");
         const gold = Math.min(200, score * 8);
-        let msg = `🏅 Skill competition finished: ${score} gathered! +${gold} SNOW GOLD.`;
-        msg += gainXp(st, "exploration", 30 + score * 2);
-        await gainGold(db, account.id, char.id, st, gold, "Arena skill competition");
+        // Audit Fix Batch 1: daily contest reward cap + cooldown (checked
+        // again at claim time so a contest started before the cap cannot
+        // pay past it).
+        const nowMs = Date.now();
+        const capped = rewardCapReached(st.rewardCaps, "contest", nowMs);
+        const cooling = rewardCooldownRemainingMs(st.rewardCaps, "contest", nowMs);
+        let msg = `🏅 Skill competition finished: ${score} gathered!`;
+        if (!capped && cooling === 0) {
+          recordDailyReward(st.rewardCaps, "contest", nowMs);
+          msg += ` +${gold} SNOW GOLD.`;
+          msg += gainXp(st, "exploration", 30 + score * 2);
+          await gainGold(db, account.id, char.id, st, gold, "Arena skill competition");
+        } else {
+          msg += capped
+            ? ` Daily skill-competition cap reached (${REWARD_DAILY_CAPS.contest} rewarded contests/day) — gathered items are yours, prize gold/XP resume tomorrow (UTC).`
+            : ` Skill-competition reward cooldown — gathered items are yours, prize gold/XP resume in ${Math.ceil(cooling / 60000)} min.`;
+        }
         await saveChar(db, char);
         return { ok: true, message: msg };
       });
@@ -3884,7 +4092,7 @@ export const Actions = {
         if (!m) { st.dungeon = null; await saveChar(db, char); return { ok: false, message: "Dungeon state reset." }; }
         if (st.hp <= 5) return { ok: false, message: "You are too hurt for the dungeon. Eat food or rest at the village inn." };
         st.battle = { monsterId: m.id, hp: m.hp };
-        st.x = m.x; st.y = Math.min(13, m.y + 1); st.lastMoveAt = Date.now();
+        st.x = m.x; st.y = Math.min(13, m.y + 1); st.lastMoveAt = Date.now(); st.moveBudget = MOVE_BURST_TILES;
         const discovered = discoverZone(st);
         await saveChar(db, char);
         await audit(db, account.id, "dungeon_stage", `${st.name} stage ${st.dungeon.stage + 1}: ${m.name}`);
@@ -4401,12 +4609,14 @@ export const Actions = {
         if (!can(role, permission)) {
           await audit(db, account.id, "admin_denied", `${account.username} (${role ?? "player"}) tried ${args.action} without ${permission}`);
           await securityEvent(db, account.id, "admin_denied", `${account.username} (${role ?? "player"}) tried ${args.action}`);
-          return { ok: false, message: `Your role (${role ?? "player"}) cannot do that. This attempt was logged.` };
+          return { ok: false, adminDenied: true, message: `Your role (${role ?? "player"}) cannot do that. This attempt was logged.` };
         }
         const needsConfirm = DESTRUCTIVE.has(args.action)
           || (args.action === "set_disabled" && args.disabled === true)
           || (args.action === "set_role")
           || (args.action === "grant_gold" && (args.amount ?? 0) > 1000)
+          || (args.action === "grant_item" && ((args.amount ?? 1) > 5
+            || (ITEMS[args.item ?? ""]?.sell ?? 0) * (args.amount ?? 1) > 1000))
           || (args.action === "maintenance_toggle" && args.enabled === true)
           || (args.action === "beta_set_mode" && args.betaMode === "open");
         if (needsConfirm && args.confirm !== "CONFIRM") {
@@ -4419,6 +4629,12 @@ export const Actions = {
         };
 
         if (args.action === "overview" || args.action === "player_detail" || args.action === "integrity_check") {
+          if (args.action === "player_detail" && args.targetAccountId) {
+            const detailTarget = await targetAccount();
+            await audit(db, account.id, "admin_player_detail",
+              `${account.username} (${role}) inspected ${detailTarget?.username ?? `#${args.targetAccountId}`}`,
+              args.targetAccountId);
+          }
           if (args.action === "integrity_check") {
             extra = { integrity: await integrityReport(db) };
             await audit(db, account.id, "admin_integrity_check", account.username);
@@ -4541,7 +4757,7 @@ export const Actions = {
           if (needed && !can(role, needed)) {
             await audit(db, account.id, "admin_denied", `${account.username} (${role}) tried export ${reportType} without ${needed}`);
             await securityEvent(db, account.id, "admin_denied", `${account.username} (${role}) tried export ${reportType}`);
-            return { ok: false, message: `Your role (${role}) cannot export the ${reportType.replace(/_/g, " ")} report. This attempt was logged.` };
+            return { ok: false, adminDenied: true, message: `Your role (${role}) cannot export the ${reportType.replace(/_/g, " ")} report. This attempt was logged.` };
           }
           const report = await buildReport(db, reportType);
           const format = args.format ?? "json";
@@ -4763,6 +4979,11 @@ export const Actions = {
           const sponsor = rows[0];
           if (!sponsor) return { ok: false, message: "Sponsorship record not found." };
           if (args.action === "sponsor_delete") {
+            const existingPayments = await db.select().from(schema.sponsorPayments)
+              .where(eq(schema.sponsorPayments.sponsorId, sponsor.id));
+            if (existingPayments.length > 0) {
+              return { ok: false, message: `Cannot delete ${sponsor.brand}: ${existingPayments.length} verified payment(s) are recorded against it. Mark the sponsorship ended instead, so revenue history stays intact.` };
+            }
             await db.delete(schema.sponsorships).where(eq(schema.sponsorships.id, sponsor.id));
             await audit(db, account.id, "admin_sponsor_delete", sponsor.brand);
             return { ok: true, message: `Sponsorship record deleted: ${sponsor.brand}.` };
@@ -4770,6 +4991,13 @@ export const Actions = {
           if (args.action === "sponsor_payment_add") {
             if (!args.amountMinor || !args.reference) {
               return { ok: false, message: "Record only verified payments: amount and a payment reference are required." };
+            }
+            const refNorm = args.reference.trim().toLowerCase();
+            const allPayments = await db.select().from(schema.sponsorPayments);
+            if (allPayments.some((pp) => pp.reference.trim().toLowerCase() === refNorm)) {
+              await audit(db, account.id, "admin_sponsor_payment_duplicate",
+                `${sponsor.brand} duplicate reference rejected: ${args.reference}`);
+              return { ok: false, message: `A payment with reference "${args.reference}" is already recorded. Duplicate references are rejected so revenue cannot be double-counted.` };
             }
             await db.insert(schema.sponsorPayments).values({
               sponsorId: sponsor.id, amountMinor: args.amountMinor,
@@ -4901,6 +5129,17 @@ export const Actions = {
         // Player-targeted actions.
         const target = await targetAccount();
         if (!target) return { ok: false, message: "Player account not found." };
+        // Audit Fix Batch 1: cross-staff rank check — lower roles cannot
+        // mute, suspend, reset, grant to, or note higher-ranked staff.
+        if (target.id !== account.id && !outranks(account, target)
+          && staffRole(target) !== null
+          && !(args.action === "set_role" && role === "super_admin")) {
+          await audit(db, account.id, "admin_denied",
+            `${account.username} (${role}) tried ${args.action} on higher/equal-rank staff ${target.username} (${staffRole(target)})`, target.id);
+          await securityEvent(db, account.id, "admin_denied",
+            `${account.username} (${role}) tried ${args.action} on ${target.username} (${staffRole(target)})`);
+          return { ok: false, adminDenied: true, message: `${target.username} holds a staff role (${(staffRole(target) ?? "").replace(/_/g, " ")}) that outranks or equals yours. This attempt was logged.` };
+        }
         if (args.action === "note_add") {
           if (!args.notes) return { ok: false, message: "Write the staff note first." };
           await audit(db, account.id, "staff_note", args.notes, target.id);
@@ -4976,10 +5215,20 @@ export const Actions = {
         }
         if (args.action === "grant_item") {
           if (!args.item || !ITEMS[args.item]) return { ok: false, message: "Unknown item." };
-          give(char.st, args.item, 1);
+          // Audit Fix Batch 1: reason required, per-grant cap, confirmation
+          // for large grants (enforced above), full audit trail.
+          if (!args.notes?.trim()) {
+            return { ok: false, message: "Item grants require a recorded reason (strict authorization + audit)." };
+          }
+          const qty = args.amount ?? 1;
+          if (!Number.isInteger(qty) || qty < 1 || qty > 25) {
+            return { ok: false, message: "Grant quantity must be 1–25 items per grant." };
+          }
+          give(char.st, args.item, qty);
           await saveChar(db, char);
-          await audit(db, account.id, "admin_grant_item", `${ITEMS[args.item]?.name} to ${target.username}${args.notes ? `: ${args.notes}` : ""}`, target.id);
-          return { ok: true, message: `Granted ${ITEMS[args.item]?.icon} ${ITEMS[args.item]?.name} to ${char.st.name}.` };
+          await audit(db, account.id, "admin_grant_item",
+            `${qty}x ${ITEMS[args.item]?.name} to ${target.username}: ${args.notes.trim()}`, target.id);
+          return { ok: true, message: `Granted ${qty}× ${ITEMS[args.item]?.icon} ${ITEMS[args.item]?.name} to ${char.st.name} (reason recorded in audit).` };
         }
         return { ok: false, message: "Unknown admin action." };
       });
@@ -4988,7 +5237,14 @@ export const Actions = {
       const account = await resolveSession(db, args.sessionToken);
       const role = account ? staffRole(account) : null;
       let adminData: unknown = null;
-      if (account && role) {
+      // Audit Fix Batch 1: a denied admin action returns NO command-center
+      // overview, even for staff whose role lacks that one permission.
+      const denied = (out as { adminDenied?: boolean }).adminDenied === true
+        // Idempotent replay of a denied request loses the flag; the stored
+        // denial message still identifies it.
+        || ((out as { ok?: boolean }).ok === false
+          && /cannot do that|cannot export|outranks or equals/.test((out as { message?: string }).message ?? ""));
+      if (account && role && !denied) {
         adminData = await adminOverview(db, account, role, args, extra);
       }
       return { ...out, admin: adminData };

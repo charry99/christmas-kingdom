@@ -172,7 +172,13 @@ export function App() {
     if (soundRef.current) beep(ok);
   }, []);
 
-  const run: RunFn = useCallback(async (p) => {
+  const runInFlight = useRef(new WeakMap<Promise<RunResult>, Promise<RunResult | null>>());
+  const run: RunFn = useCallback((p) => {
+    // Audit Fix Batch 1: double-taps coalesce in api.ts to one promise;
+    // handle that promise once so toasts/state updates never duplicate.
+    const existing = runInFlight.current.get(p);
+    if (existing) return existing;
+    const handled = (async (): Promise<RunResult | null> => {
     try {
       const r = await p;
       if (r.sessionToken) setSessionToken(r.sessionToken);
@@ -185,6 +191,9 @@ export function App() {
       toast(e instanceof Error ? e.message : "Something went wrong.", false);
       return null;
     }
+    })();
+    runInFlight.current.set(p, handled);
+    return handled;
   }, [queryClient, toast]);
 
   const lastNotice = useRef<string>("");
@@ -820,7 +829,7 @@ function CharacterSelect({ state, ch, run, snowOn, quality, onEnter }: {
             <Icon name="tree" size={20} /> Enter {worldName}
           </button>
           <button className="mt-2.5 flex w-full items-center justify-center gap-2 rounded-full bg-white/10 py-2.5 font-bold"
-            onClick={() => { setSessionToken(null); void run(api.logout({})); }}>
+            onClick={() => { void run(api.logout({})).finally(() => setSessionToken(null)); }}>
             <Icon name="logout" size={17} /> Log out
           </button>
         </div>
@@ -3349,6 +3358,7 @@ function ArenaPanel(props: PanelProps) {
       <p className="ck-card rounded-2xl p-3 text-sm text-white/80">
          Free entry · fair matchmaking by rating · <b>no gambling, no paid entry, ever.</b>
         Your rating: <b className="text-amber-300">{ch.arenaRating}</b> · Duel wins {ch.counters.arena_win ?? 0} ·
+        <span className="block text-xs text-white/60">Fair-play caps: 10 rewarded duel wins, 5 rewarded trials and 3 rewarded contests per day (UTC), with short reward cooldowns. Ratings, records and best times always count.</span>
         Snowball wins {ch.counters.snowball_win ?? 0}
         {ch.bestTrialMs > 0 ? ` · Best trial ${(ch.bestTrialMs / 1000).toFixed(1)}s` : ""}
       </p>
@@ -3749,7 +3759,7 @@ function AdminPanel({ state, run, admin, setAdmin, toast }: PanelProps) {
                 <span className="text-xs text-white/60">@{pl.username} · {ROLE_LABELS[pl.role] ?? pl.role}{pl.disabled ? " · SUSPENDED" : ""}{pl.mutedUntil ? " · MUTED" : ""}{pl.openReports > 0 ? ` ·  ${pl.openReports} open report(s)` : ""}</span>
               </p>
               <p className="text-xs text-white/65">
-                {pl.totalLevel !== null ? `Total Lv ${pl.totalLevel} · SNOW GOLD ${pl.gold} · quests ${pl.quests} · ${pl.world ?? ""} · ` : ""}
+                {pl.totalLevel !== null ? `Total Lv ${pl.totalLevel} · ${pl.gold !== null && pl.gold !== undefined ? `SNOW GOLD ${pl.gold} · ` : ""}quests ${pl.quests} · ${pl.world ?? ""} · ` : ""}
                 joined {new Date(pl.createdAt).toLocaleDateString()}
                 {pl.lastLoginAt ? ` · last login ${new Date(pl.lastLoginAt).toLocaleString()}` : ""}
               </p>
@@ -3791,10 +3801,11 @@ function AdminPanel({ state, run, admin, setAdmin, toast }: PanelProps) {
                     <p key={i} className="text-rose-200"> {sItem.signal} — {sItem.detail}</p>
                   ))}
                   <p className="mt-2 font-bold">Recent transactions</p>
+                  {detail.ledgerRestricted && <p className="text-white/55">Financial history is restricted to Economy Manager / Game Administrator / Super Admin roles.</p>}
                   {(detail.ledger ?? []).slice(0, 8).map((l: AnyRec) => (
                     <p key={l.id} className="text-white/75">{l.amount >= 0 ? "+" : ""}{l.amount} SNOW GOLD {l.note} <span className="text-white/45">({new Date(l.at).toLocaleString()})</span></p>
                   ))}
-                  {(detail.ledger ?? []).length === 0 && <p className="text-white/55">No transactions yet.</p>}
+                  {!detail.ledgerRestricted && (detail.ledger ?? []).length === 0 && <p className="text-white/55">No transactions yet.</p>}
                   <p className="mt-2 font-bold">Reward claims</p>
                   {(detail.claims ?? []).slice(0, 8).map((c: AnyRec) => (
                     <p key={c.id} className="text-white/75">{c.kind}: {c.detail} (+{c.gold} SNOW GOLD)</p>
@@ -3821,8 +3832,8 @@ function AdminPanel({ state, run, admin, setAdmin, toast }: PanelProps) {
                       <div className="flex flex-wrap gap-1.5">
                         <ConfirmBtn label={`Grant ${grantAmount || 0} SNOW GOLD`} ariaLabel={`Grant SNOW GOLD to ${pl.username}`}
                           onConfirm={() => void act({ action: "grant_gold", targetAccountId: pl.accountId, amount: Number(grantAmount), notes: grantReason.trim(), confirm: "CONFIRM" })} />
-                        <button aria-label={`Grant gift box to ${pl.username}`} className={smallBtn}
-                          onClick={() => void act({ action: "grant_item", targetAccountId: pl.accountId, item: "gift_box" })}>Grant  gift</button>
+                        <ConfirmBtn label="Grant gift" ariaLabel={`Grant gift box to ${pl.username}`}
+                          onConfirm={() => void act({ action: "grant_item", targetAccountId: pl.accountId, item: "gift_box", amount: 1, notes: grantReason.trim(), confirm: "CONFIRM" })} />
                       </div>
                     </div>
                   )}
@@ -4928,7 +4939,7 @@ function ProfileSection({ state, ch, run, onCharacterSelect }: PanelProps) {
           <Icon name="people" size={17} className="text-amber-300" /> Character select
         </button>
         <button className="ck-btn-primary flex items-center justify-center gap-2 rounded-full py-2.5 font-bold"
-          onClick={() => { setSessionToken(null); void run(api.logout({})); }}>
+          onClick={() => { void run(api.logout({})).finally(() => setSessionToken(null)); }}>
           <Icon name="logout" size={17} /> Log out
         </button>
       </div>
@@ -4947,7 +4958,7 @@ function ProfileSection({ state, ch, run, onCharacterSelect }: PanelProps) {
           const r = await run(api.accountAction({ action: "regenerate_recovery", currentPassword }));
           if (r?.recoveryCode) setIssuedCode(r.recoveryCode);
         }}>New recovery code</button>
-        <button className={smallBtn} onClick={() => { setSessionToken(null); void run(api.accountAction({ action: "logout_all" })); }}>
+        <button className={smallBtn} onClick={() => { void run(api.accountAction({ action: "logout_all" })).finally(() => setSessionToken(null)); }}>
           Sign out everywhere
         </button>
       </div>
@@ -4963,7 +4974,7 @@ function ProfileSection({ state, ch, run, onCharacterSelect }: PanelProps) {
         ) : (
           <div className="flex flex-wrap gap-1.5">
             <button className="rounded-full bg-red-600 px-3.5 py-1.5 text-xs font-bold"
-              onClick={() => { setSessionToken(null); void run(api.accountAction({ action: "delete_account", currentPassword })); }}>
+              onClick={() => { void run(api.accountAction({ action: "delete_account", currentPassword })).then((r) => { if (r?.ok) setSessionToken(null); }); }}>
               Yes, delete account + hero
             </button>
             <button className={smallBtn} onClick={() => setConfirmDelete(false)}>Keep my account</button>

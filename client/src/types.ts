@@ -26,6 +26,7 @@ export interface CharState {
   battle: { monsterId: string; hp: number } | null;
   lastDaily: string; dailyStreak: number; createdAt: number;
   energy: number; maxEnergy: number; lastEnergyAt: number; lastMoveAt: number;
+  moveBudget?: number; rewardCaps?: Record<string, number>;
   claimedAchievements: string[];
   discoveredWorlds: string[]; discoveredZones: string[]; workshopLevel: number;
   delivery: { item: string; qty: number; destWorld: string; reward: number; expiresAt: number } | null;

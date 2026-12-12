@@ -1,3 +1,13 @@
+# Data Plan — Audit Fix Batch 1 (2026-12-12)
+Code-only security/integrity fixes; NO schema migration, no player-data
+rewrite, invite-only beta and $0 revenue unchanged. New per-hero state
+inside the existing character JSON: `moveBudget` (movement token bucket,
+burst 10 tiles, refill 4.8/s) and `rewardCaps` (arena/trial/contest daily
+caps + cooldown timestamps, UTC day); legacy heroes normalize with
+defaults. Unauthenticated getState cached 5s in memory + rate-limited.
+Sponsor payment reversal/status remains gated on verified backup +
+migration. Full detail + QA evidence: AUDIT-FIX-BATCH1-REPORT.md.
+
 # Data Plan — Premium Phase 2 interface (2026-12-12)
 Client-only: no schema, migration, server-action, settings, or player-data
 change, and no economy/reward/quest/combat/admin-permission change. New
