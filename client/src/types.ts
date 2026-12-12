@@ -248,7 +248,9 @@ export interface SeasonMissionState {
 export interface CommercialCatalog {
   paymentsEnabled: boolean; paymentsNote: string;
   membershipPlans: RealMoneyProduct[]; seasonPassProduct: RealMoneyProduct;
-  supporterPacks: RealMoneyProduct[]; products: RealMoneyProduct[];
+  supporterPacks: RealMoneyProduct[]; collectionProducts?: RealMoneyProduct[];
+  storeCollections?: { id: string; name: string; icon: string; desc: string; cosmeticIds: string[]; availability: string }[];
+  products: RealMoneyProduct[];
   season: {
     id: string; name: string; desc: string;
     missions: { id: string; name: string; desc: string; counter: string; target: number; points: number }[];
@@ -275,6 +277,8 @@ export interface CommercialState {
   };
   appearanceSlots: { name: string; outfit: string; hair: string; pet: string }[];
   appearanceSlotLimit: number;
+  purchaseHistory?: { id: string; productId: string; productName: string; category: string; amountMinor: number; currency: string; refundedMinor: number; status: string; at: string; paidAt: string | null }[];
+  purchaseHistoryNote?: string;
   goals: {
     totalLevel: number;
     nextUnlocks: { label: string; detail: string; remaining: number }[];

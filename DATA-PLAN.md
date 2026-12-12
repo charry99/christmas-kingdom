@@ -304,3 +304,20 @@ support_tickets + live-ops meta) and staff-approved event proposals
 verified rows for staff only. Docs: AI-GAME-MASTER-ARCHITECTURE.md,
 AI-NPC-SYSTEM-REPORT.md, AI-EVENT-ENGINE-REPORT.md, AI-SECURITY-REPORT.md,
 AI-GAME-MASTER-QA.md.
+
+# Data Plan — Public Launch & Revenue Operations (2026-12-12, Beta 0.15.0)
+No new external data sources and no network calls. New pure module
+`server/src/launchops.ts`: store collections, payment ledger (orders +
+webhook events), revenue breakdown by category/currency, owner-approval
+checklist, launch-readiness evaluation, acquisition funnel. Persisted state:
+bounded settings JSON `payment_ledger` and `owner_approval` — no schema
+migration while the verified admin backup is pending. Payments remain
+disabled (`PAYMENTS_ENABLED=false`, no provider, no keys, prices null);
+ledger entry points reject in production and are unit-tested in isolation
+only. Revenue figures derive from verified records (ledger orders, sponsor
+payments, recorded expenses); SNOW GOLD excluded. Payment-provider research
+is indicative published-terms comparison, not live quotes — owner must
+confirm fees in writing. Docs: PUBLIC-LAUNCH-PLAN.md,
+PAYMENT-PROVIDER-RESEARCH.md, COMMERCIAL-STORE-REPORT.md,
+REVENUE-OPERATIONS-GUIDE.md, INDIA-COMPLIANCE-CHECKLIST.md,
+PRODUCTION-SECURITY-REPORT.md, FINAL-LAUNCH-READINESS.md.

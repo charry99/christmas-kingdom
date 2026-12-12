@@ -1080,6 +1080,14 @@ export const COSMETICS: CosmeticDef[] = [
   { id: "cos_pet_snow_fox", name: "Snow Fox Companion", icon: "🦊", category: "pet", price: 0, petKind: "fox", earnable: "Eternal Winter Season 1 premium track, tier 4", desc: "Season reward companion appearance. Purely cosmetic." },
   { id: "cos_mount_season_s1", name: "Eternal Winter Sleigh", icon: "🌠", category: "mount", price: 0, earnable: "Eternal Winter Season 1 premium track, tier 8", desc: "Season reward mount appearance. No speed advantage." },
   { id: "cos_supporter_outfit", name: "Founder Supporter Outfit", icon: "⭐", category: "outfit", price: 0, outfitColor: "purple", earnable: "Founder Supporter Pack (not yet on sale)", desc: "Supporter outfit. Recognition only, no stats." },
+  // ---- Public launch store expansion (Beta 0.15.0, SNOW GOLD only) ----
+  { id: "cos_outfit_gilded", name: "Gilded Celebration Outfit", icon: "✨", category: "outfit", price: 2000, outfitColor: "gold", desc: "Premium gold celebration outfit with crimson sash. Purely cosmetic." },
+  { id: "cos_pet_aurora_owl", name: "Aurora Owl Companion", icon: "🦉", category: "pet", price: 1100, petKind: "owl", desc: "A snowy owl with aurora-tipped feathers. Purely cosmetic." },
+  { id: "cos_mount_crystal", name: "Crystal Sleigh Appearance", icon: "💎", category: "mount", price: 2800, desc: "A crystal-and-silver sleigh look for your hero card. No speed advantage." },
+  { id: "cos_bundle_aurora", name: "Aurora Nights Bundle", icon: "🌌", category: "bundle", price: 3200,
+    contains: ["cos_outfit_aurora", "cos_weapon_aurora", "cos_char_halo"], desc: "Aurora Night Outfit + Aurora Weapon Skin + Snowflake Halo (3,900 SNOW GOLD separately)." },
+  { id: "cos_bundle_companions", name: "Companion Bundle", icon: "🦊", category: "bundle", price: 1700,
+    contains: ["cos_pet_fox", "cos_pet_cat", "cos_pet_penguin"], desc: "Arctic Fox + Hearth Cat + Festive Penguin (2,100 SNOW GOLD separately)." },
   ...(EXPANSION_COSMETICS as CosmeticDef[]),
 ];
 

@@ -28,7 +28,7 @@ export const PAYMENTS_DISABLED_MESSAGE =
   "Payments are not enabled yet. Christmas Kingdom is free to play, and no real-money purchases are on sale. Nothing was charged.";
 
 // ------------------------------------------------------------- products
-export type ProductKind = "membership" | "season_pass" | "supporter_pack";
+export type ProductKind = "membership" | "season_pass" | "supporter_pack" | "cosmetic_bundle";
 export interface RealMoneyProduct {
   id: string;
   kind: ProductKind;
@@ -113,8 +113,61 @@ export const SUPPORTER_PACKS: RealMoneyProduct[] = [
   },
 ];
 
+// Cosmetic collection bundles (Beta 0.15.0). Same hard rules: cosmetic
+// only, fixed contents listed in advance, no random loot boxes, price null
+// until the owner sets it, not on sale while payments are disabled. Every
+// granted cosmetic is also earnable/purchasable with SNOW GOLD in-game, so
+// real money is never the only path.
+export const COLLECTION_PRODUCTS: RealMoneyProduct[] = [
+  {
+    id: "bundle_aurora_nights", kind: "cosmetic_bundle",
+    name: "Aurora Nights Collection Bundle",
+    desc: "Aurora Night outfit, aurora weapon skin and snowflake halo in one fixed bundle.",
+    priceMinor: null, currency: "INR",
+    priceLabel: "Price to be announced by the owner — not yet on sale",
+    periodDays: null, cosmeticOnly: true,
+    benefits: [
+      "Aurora Night Outfit + Aurora Weapon Skin + Snowflake Halo",
+      "Also available individually for SNOW GOLD earned in-game",
+      "No stats, XP or competitive advantage",
+    ],
+    grantsCosmetics: ["cos_outfit_aurora", "cos_weapon_aurora", "cos_char_halo"],
+    grantsBadge: null,
+  },
+  {
+    id: "bundle_companions", kind: "cosmetic_bundle",
+    name: "Companion Collection Bundle",
+    desc: "Arctic fox, hearth cat and festive penguin companions in one fixed bundle.",
+    priceMinor: null, currency: "INR",
+    priceLabel: "Price to be announced by the owner — not yet on sale",
+    periodDays: null, cosmeticOnly: true,
+    benefits: [
+      "Arctic Fox + Hearth Cat + Festive Penguin companions",
+      "Also available individually for SNOW GOLD earned in-game",
+      "Companions are appearance only — no stats",
+    ],
+    grantsCosmetics: ["cos_pet_fox", "cos_pet_cat", "cos_pet_penguin"],
+    grantsBadge: null,
+  },
+  {
+    id: "bundle_gilded_celebration", kind: "cosmetic_bundle",
+    name: "Gilded Celebration Bundle",
+    desc: "Gilded Celebration outfit, crystal sleigh appearance and aurora owl companion.",
+    priceMinor: null, currency: "INR",
+    priceLabel: "Price to be announced by the owner — not yet on sale",
+    periodDays: null, cosmeticOnly: true,
+    benefits: [
+      "Gilded Celebration Outfit + Crystal Sleigh Appearance + Aurora Owl Companion",
+      "Also available individually for SNOW GOLD earned in-game",
+      "Mount appearance only — no speed advantage",
+    ],
+    grantsCosmetics: ["cos_outfit_gilded", "cos_mount_crystal", "cos_pet_aurora_owl"],
+    grantsBadge: null,
+  },
+];
+
 export const PRODUCT_CATALOG: RealMoneyProduct[] = [
-  ...MEMBERSHIP_PLANS, SEASON_PASS_PRODUCT, ...SUPPORTER_PACKS,
+  ...MEMBERSHIP_PLANS, SEASON_PASS_PRODUCT, ...SUPPORTER_PACKS, ...COLLECTION_PRODUCTS,
 ];
 export function productById(id: string): RealMoneyProduct | null {
   return PRODUCT_CATALOG.find((p) => p.id === id) ?? null;

@@ -18,7 +18,7 @@ import {
   type CharState, type ZoneDef, type QuestDef, type CosmeticDef,
 } from "./game";
 import {
-  MEMBERSHIP_PLANS, ONBOARDING_STEPS, PAYMENTS_DISABLED_MESSAGE, PAYMENTS_ENABLED,
+  COLLECTION_PRODUCTS, MEMBERSHIP_PLANS, ONBOARDING_STEPS, PAYMENTS_DISABLED_MESSAGE, PAYMENTS_ENABLED,
   PRODUCT_CATALOG, REVENUE_DEFINITIONS, SEASON, SEASON_PASS_PRODUCT, SUPPORTER_PACKS,
   appearanceSlotLimit, cancelMembership, createOrderDraft, encodeSponsorMeta,
   grantMembership, handlePaymentWebhook, isMember, membershipStatus, netProfitByCurrency,
@@ -73,6 +73,12 @@ import {
   pruneReleaseGateState, summarizeFeedback,
   type ReleaseGateState,
 } from "./releasegate";
+import {
+  OWNER_APPROVAL_ITEMS, REVENUE_CATEGORY_LABELS, STORE_COLLECTIONS,
+  acquisitionFunnel, evaluateLaunchReadiness, ownerApprovalComplete,
+  parseOwnerApproval, parsePaymentLedger, purchaseHistory, revenueBreakdown,
+  type OwnerApprovalId,
+} from "./launchops";
 
 const result = z.object({
   ok: z.boolean(),
@@ -391,6 +397,9 @@ const PERMISSIONS: Record<string, StaffRole[]> = {
   release_gate_view: ALL_STAFF,
   release_gate_manage: ["game_admin"],
   feedback_manage: ["game_admin", "moderator", "support_agent"],
+  // Public launch owner-approval checklist: Super Admin (owner) only.
+  // Recording approval never enables payments by itself.
+  launch_approve: [],
 };
 function can(role: StaffRole | null, permission: string): boolean {
   if (!role) return false;
@@ -433,8 +442,16 @@ async function worldConfig(db: Db): Promise<WorldConfig> {
 // required), "open" (public beta), "closed" (no new accounts). The Super
 // Admin switches modes in the command center; public registration never
 // opens by itself.
-export const BETA_VERSION = "Beta 0.14.0 · Global Beta validation";
+export const BETA_VERSION = "Beta 0.15.0 · Public launch & revenue operations";
 export const RELEASE_NOTES = [
+  { version: "Public launch & revenue operations · Beta 0.15.0", date: "2026-12-12", notes: [
+    "Store collections: Eternal Winter, Aurora Nights, Companion, Festive Classics and Founder & Member collections, plus a Gilded Celebration outfit, Aurora Owl companion, Crystal Sleigh appearance and two new SNOW GOLD bundles. Cosmetic only — no pay-to-win, no loot boxes.",
+    "Kingdom Plus now lists cosmetic collection bundles with clear benefits, your real-money purchase history (empty — nothing is on sale), and how refunds will work once payments exist.",
+    "Owner Business dashboard: revenue split by category (cosmetic / membership / season pass / sponsorship), gross, refunds, payment fees, operating expenses and net profit per currency — SNOW GOLD always separate. Verified records only; real-money revenue is $0.",
+    "Launch readiness panel: controlled-launch and payments-launch verdicts from real records, the owner-approval checklist (legal, tax, provider, prices, refund policy, sign-off), and the acquisition funnel from visitors to paying customers.",
+    "Payment architecture completed and tested (order ledger, signed-webhook validation, idempotency, refunds, purchase history) but NOT activated: no provider is connected, no prices are set, and nothing can be charged until the owner approves legal/tax arrangements and a provider.",
+    "Registration stays invite-only until the release gate passes (verified backup + restore test, 10 real human testers). Existing accounts, heroes and SNOW GOLD are untouched.",
+  ] },
   { version: "Global Beta validation · Beta 0.14.0", date: "2026-12-12", notes: [
     "Release freeze: no new gameplay systems. This update adds validation, player feedback and an honest release gate.",
     "Player feedback (Settings → Player feedback): rate gameplay satisfaction, visual quality and performance, report bugs, request features, or tell us about a purchase experience. You can delete your own feedback; staff see aggregates and triage entries, never your password or recovery code.",
@@ -651,6 +668,13 @@ async function loadExpenses(db: Db): Promise<OperatingExpense[]> {
 }
 async function saveExpenses(db: Db, expenses: OperatingExpense[]) {
   await setSetting(db, "commercial_expenses", JSON.stringify(expenses.slice(0, 200)));
+}
+// ---- Public launch & revenue ops helpers (Beta 0.15.0, settings JSON) ----
+async function loadPaymentLedger(db: Db) {
+  return parsePaymentLedger(await getSetting(db, "payment_ledger"));
+}
+async function loadOwnerApproval(db: Db) {
+  return parseOwnerApproval(await getSetting(db, "owner_approval"));
 }
 function grantProductCosmetics(st: CharState, productId: string): string {
   const product = productById(productId);
@@ -1710,6 +1734,8 @@ async function fullState(ctx: Ctx, account: Account | null) {
       membershipPlans: MEMBERSHIP_PLANS,
       seasonPassProduct: SEASON_PASS_PRODUCT,
       supporterPacks: SUPPORTER_PACKS,
+      collectionProducts: COLLECTION_PRODUCTS,
+      storeCollections: STORE_COLLECTIONS,
       products: PRODUCT_CATALOG,
       season: SEASON,
       onboardingSteps: ONBOARDING_STEPS,
@@ -1898,6 +1924,7 @@ async function fullState(ctx: Ctx, account: Account | null) {
     .where(eq(schema.rewardClaims.accountId, account.id)).orderBy(desc(schema.rewardClaims.id)).limit(30));
   const myPurchases = (await db.select().from(schema.purchases)
     .where(eq(schema.purchases.accountId, account.id)).orderBy(desc(schema.purchases.id)).limit(30));
+  const paymentLedger = await loadPaymentLedger(db);
   // Commercial launch: a sponsor is shown only with an approved agreement
   // flag, active status, and inside its campaign window. Never otherwise.
   const activeSponsors = (await db.select().from(schema.sponsorships))
@@ -2166,6 +2193,10 @@ async function fullState(ctx: Ctx, account: Account | null) {
         },
         appearanceSlots: st.commercial.appearanceSlots,
         appearanceSlotLimit: appearanceSlotLimit(st.commercial.membership, now),
+        purchaseHistory: purchaseHistory(paymentLedger, account.id),
+        purchaseHistoryNote: PAYMENTS_ENABLED
+          ? "Real-money orders on this account. SNOW GOLD cosmetic purchases are listed separately in the Shop."
+          : "No real-money purchases: payments are not enabled and nothing is on sale. SNOW GOLD cosmetic purchases are listed separately in the Shop.",
         goals: {
           totalLevel: totalLvl,
           nextUnlocks: [
@@ -2849,6 +2880,80 @@ async function adminOverview(
         definitions: REVENUE_DEFINITIONS,
       },
       expenses: expenses.map((e) => ({ ...e, amount: e.amountMinor / 100 })),
+      // ---- Public launch & revenue operations (Beta 0.15.0) ----
+      revenue: await (async () => {
+        const ledger = await loadPaymentLedger(db);
+        const breakdown = revenueBreakdown(ledger,
+          validPayments.map((pp) => ({ currency: pp.currency, amountMinor: pp.amountMinor })), expenses);
+        return {
+          categoryLabels: REVENUE_CATEGORY_LABELS,
+          breakdown: breakdown.map((r) => ({
+            currency: r.currency,
+            byCategory: Object.fromEntries(Object.entries(r.byCategory)
+              .map(([k, v]) => [k, v / 100])),
+            gross: r.grossMinor / 100, refunds: r.refundsMinor / 100,
+            fees: r.feesMinor / 100, expenses: r.expensesMinor / 100,
+            net: r.netMinor / 100,
+            ordersPaid: r.ordersPaid, ordersRefunded: r.ordersRefunded,
+          })),
+          ledgerOrders: ledger.orders.length,
+          ledgerEvents: ledger.events.length,
+          note: ledger.orders.length === 0
+            ? "No real-money orders exist: payments are disabled, no provider is connected, and nothing is on sale. Cosmetic, membership and season-pass revenue are $0; sponsorship revenue counts only verified recorded payments. SNOW GOLD sales are reported separately above and never added here."
+            : "Gross by category from verified paid orders plus verified sponsorship payments; refunds/fees from the payment ledger; net = gross − refunds − fees − expenses per currency.",
+        };
+      })(),
+      launchReadiness: await (async () => {
+        const backupRows = await db.select().from(schema.backupRecords);
+        const gate = await loadReleaseGate(db);
+        const approval = await loadOwnerApproval(db);
+        const openTickets = (await db.select().from(schema.supportTickets))
+          .filter((t) => t.status === "open" || t.status === "in_progress").length;
+        const readiness = evaluateLaunchReadiness({
+          betaMode: await betaMode(db),
+          maintenanceAvailable: true,
+          verifiedBackup: backupRows.some((b) => b.verified === 1),
+          restoreTested: backupRows.some((b) => b.verified === 1 && b.restoreTestedAt !== null),
+          humanTestersAttested: gate.attestations.human_testers?.done
+            ? gate.attestations.human_testers.count ?? 0 : 0,
+          paymentsEnabled: PAYMENTS_ENABLED,
+          ownerApproval: approval,
+          pricesSet: PRODUCT_CATALOG.every((p) => p.priceMinor !== null),
+          supportOpen: openTickets,
+          registeredAccounts: accountRows.length,
+        });
+        const launch = await loadLaunch(db);
+        const growth = await loadGrowth(db);
+        const ledger = await loadPaymentLedger(db);
+        const payingCustomers = new Set(ledger.orders
+          .filter((o) => o.status === "paid" || o.status === "partially_refunded" || o.status === "refunded")
+          .map((o) => o.accountId)).size;
+        return {
+          ...readiness,
+          ownerApproval: {
+            items: OWNER_APPROVAL_ITEMS.map((def) => ({
+              id: def.id, label: def.label,
+              done: approval.items[def.id]?.done === true,
+              by: approval.items[def.id]?.by ?? null,
+              at: approval.items[def.id]?.at
+                ? new Date(approval.items[def.id]?.at as number).toISOString() : null,
+              note: approval.items[def.id]?.note ?? "",
+            })),
+            complete: ownerApprovalComplete(approval),
+            canManage: can(role, "launch_approve"),
+            note: "Super Admin (owner) only. Recording approval never enables payments by itself — connecting a provider is a separate, explicit step after legal/tax review.",
+          },
+          funnel: acquisitionFunnel({
+            visitors: launch.visitors.total,
+            inviteRequests: growth.inviteRequests.length,
+            registrations: accountRows.length,
+            heroes: charRows.length,
+            tutorialCompleted: parsed.filter((pp) => pp.st.commercial.onboarding.completedAt !== null).length,
+            payingCustomers,
+          }),
+          funnelNote: "Real counted records only. Invite-only registration caps conversion by design; paying customers stay 0 while payments are disabled.",
+        };
+      })(),
     };
   }
   if (can(role, "players_view")) {
@@ -8123,7 +8228,7 @@ export const Actions = {
         "beta_set_mode", "beta_invite_create", "beta_invite_revoke", "beta_announcement", "ticket_reply",
         "membership_grant", "membership_revoke", "membership_cancel_admin",
         "season_premium_grant", "season_premium_revoke",
-        "expense_add", "expense_delete",
+        "expense_add", "expense_delete", "launch_approval_update",
         "announcement_create", "announcement_update", "announcement_delete",
         "invite_request_update", "referral_review",
         "creator_review", "creator_payout_approve",
@@ -8197,6 +8302,9 @@ export const Actions = {
       campaignType: z.enum(["seasonal_event", "brand_placement", "community_competition", "cosmetic_collection", "general"]).optional(),
       placement: z.string().trim().max(80).optional(),
       expenseId: z.string().max(60).optional(),
+      approvalItem: z.enum(["legal_review", "tax_review", "business_setup", "provider_selected",
+        "prices_set", "refund_policy", "owner_signoff"]).optional(),
+      approvalDone: z.boolean().optional(),
       expenseCategory: z.string().trim().max(60).optional(),
       announcementId: z.string().max(60).optional(),
       title: z.string().trim().max(120).optional(),
@@ -8262,6 +8370,7 @@ export const Actions = {
         membership_cancel_admin: "commercial_manage",
         season_premium_grant: "commercial_manage", season_premium_revoke: "commercial_manage",
         expense_add: "commercial_manage", expense_delete: "commercial_manage",
+        launch_approval_update: "launch_approve",
         announcement_create: "growth_manage", announcement_update: "growth_manage",
         announcement_delete: "growth_manage", invite_request_update: "growth_manage",
         referral_review: "referral_review",
@@ -9461,6 +9570,29 @@ export const Actions = {
           await saveExpenses(db, next);
           await audit(db, account.id, "admin_expense_delete", args.expenseId ?? "");
           return { ok: true, message: "Operating expense deleted. Net profit updates in the Business tab." };
+        }
+        if (args.action === "launch_approval_update") {
+          // Owner-approval checklist (Super Admin only via launch_approve).
+          // Recording an item never enables payments: connecting a provider
+          // remains a separate explicit step after legal/tax review.
+          const itemId = args.approvalItem as OwnerApprovalId | undefined;
+          const def = OWNER_APPROVAL_ITEMS.find((d) => d.id === itemId);
+          if (!def || !itemId) return { ok: false, message: "Choose an owner-approval checklist item." };
+          const approval = await loadOwnerApproval(db);
+          const done = args.approvalDone === true;
+          approval.items[itemId] = {
+            done, by: account.id, at: Date.now(),
+            note: (args.notes ?? "").slice(0, 300),
+          };
+          await setSetting(db, "owner_approval", JSON.stringify(approval));
+          await audit(db, account.id, "admin_launch_approval",
+            `${itemId} ${done ? "recorded complete" : "reopened"}`);
+          await securityEvent(db, account.id, "launch_approval",
+            `Owner approval item ${itemId} ${done ? "completed" : "reopened"} by ${account.username}. Payments remain disabled.`);
+          const complete = ownerApprovalComplete(approval);
+          return { ok: true, message: complete
+            ? "Owner-approval checklist complete. Payments are still DISABLED — connecting a provider is a separate explicit step with verified configuration."
+            : `Owner approval recorded: ${def.label} ${done ? "complete" : "reopened"}. Payments remain disabled.` };
         }
         if (args.action === "beta_set_mode") {
           if (!args.betaMode) return { ok: false, message: "Choose a beta mode: invite, open or closed." };

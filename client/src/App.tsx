@@ -6232,6 +6232,80 @@ function AdminPanel({ state, run, admin, setAdmin, toast }: PanelProps) {
                   </p>
                 </div>
 
+                <div className="ck-card rounded-2xl p-3">
+                  <p className="font-bold">Revenue by category (real money, per currency)</p>
+                  {(biz.revenue?.breakdown ?? []).length === 0 ? (
+                    <p className="mt-1 text-sm text-white/80">
+                      Cosmetic sales <b>$0</b> · Membership <b>$0</b> · Season pass <b>$0</b> · Sponsorship <b>$0</b> ·
+                      Gross <b>$0</b> · Refunds <b>$0</b> · Fees <b>$0</b> · Net <b>$0</b>
+                    </p>
+                  ) : (biz.revenue.breakdown as AnyRec[]).map((r) => (
+                    <div key={r.currency} className="mt-1 text-sm text-white/85">
+                      <p><b>{r.currency}</b> · {Object.entries(r.byCategory as AnyRec)
+                        .map(([k, v]) => `${biz.revenue.categoryLabels?.[k] ?? k} ${money(Number(v), r.currency)}`).join(" · ")}</p>
+                      <p className="text-xs text-white/70">
+                        Gross {money(r.gross, r.currency)} · Refunds {money(r.refunds, r.currency)} ·
+                        Fees {money(r.fees, r.currency)} · Expenses {money(r.expenses, r.currency)} ·
+                        <b className={r.net >= 0 ? "text-emerald-300" : "text-rose-300"}> Net {money(r.net, r.currency)}</b>
+                        {" "}· {r.ordersPaid} paid order(s), {r.ordersRefunded} with refunds
+                      </p>
+                    </div>
+                  ))}
+                  <p className="mt-1 text-xs text-white/60">{biz.revenue?.note}</p>
+                  <p className="text-xs text-white/60">
+                    Payment ledger: {biz.revenue?.ledgerOrders ?? 0} order(s), {biz.revenue?.ledgerEvents ?? 0} verified webhook event(s).
+                    SNOW GOLD cosmetic sales stay separate and are never added to real-money revenue.
+                  </p>
+                </div>
+
+                {biz.launchReadiness && (
+                  <div className="ck-card rounded-2xl p-3 flex flex-col gap-2">
+                    <p className="font-bold">Public launch readiness</p>
+                    <p className="text-sm text-white/85">{biz.launchReadiness.summary}</p>
+                    <div className="flex flex-wrap gap-1.5">
+                      <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-black ${biz.launchReadiness.controlledLaunch === "READY" ? "bg-emerald-500 text-white" : biz.launchReadiness.controlledLaunch === "CONDITIONAL" ? "bg-amber-400 text-black" : "bg-red-600 text-white"}`}>
+                        CONTROLLED LAUNCH: {biz.launchReadiness.controlledLaunch}
+                      </span>
+                      <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-black ${biz.launchReadiness.paymentsLaunch === "READY" ? "bg-emerald-500 text-white" : "bg-red-600 text-white"}`}>
+                        PAYMENTS LAUNCH: {biz.launchReadiness.paymentsLaunch}
+                      </span>
+                    </div>
+                    {(biz.launchReadiness.items as AnyRec[]).map((item) => (
+                      <p key={item.id} className="border-b border-white/10 py-1 text-xs text-white/80">
+                        <b className={item.status === "ready" ? "text-emerald-300" : item.status === "blocked" ? "text-rose-300" : "text-amber-200"}>
+                          {item.status.replace(/_/g, " ").toUpperCase()}
+                        </b>{" "}<b>{item.label}</b> — {item.evidence}
+                      </p>
+                    ))}
+
+                    <p className="mt-1 font-bold">Owner approval checklist (payments gate)</p>
+                    <p className="text-xs text-white/60">{biz.launchReadiness.ownerApproval?.note}</p>
+                    {(biz.launchReadiness.ownerApproval?.items ?? []).map((item: AnyRec) => (
+                      <div key={item.id} className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 py-1 text-xs text-white/85">
+                        <span className="min-w-0 flex-1">
+                          {item.done ? "✅" : "⬜"} {item.label}
+                          {item.done && item.at ? <span className="text-white/55"> · {new Date(item.at).toLocaleDateString()}{item.note ? ` · ${item.note}` : ""}</span> : null}
+                        </span>
+                        {biz.launchReadiness.ownerApproval?.canManage && (
+                          <button aria-label={`${item.done ? "Reopen" : "Record complete"}: ${item.label}`} className={smallBtn}
+                            onClick={() => void act({ action: "launch_approval_update", approvalItem: item.id, approvalDone: !item.done })}>
+                            {item.done ? "Reopen" : "Record complete"}
+                          </button>
+                        )}
+                      </div>
+                    ))}
+
+                    <p className="mt-1 font-bold">Acquisition funnel (real counted records)</p>
+                    <div className="grid grid-cols-3 gap-2">
+                      {(biz.launchReadiness.funnel as AnyRec[]).map((step) => (
+                        <Stat key={step.id} label={step.label} value={step.count}
+                          sub={step.conversionPct === null || step.conversionPct === undefined ? "—" : `${step.conversionPct}% of previous step`} />
+                      ))}
+                    </div>
+                    <p className="text-xs text-white/60">{biz.launchReadiness.funnelNote}</p>
+                  </div>
+                )}
+
                 {can("commercial_manage") && (
                   <div className="ck-card rounded-2xl p-3 flex flex-col gap-2">
                     <p className="font-bold">Record operating expense</p>
@@ -7268,6 +7342,50 @@ function KingdomPlusPanel({ state, ch, run, setPanel }: PanelProps) {
           {cat.membershipPlans.map((plan) => productCard(plan,
             com.membership.active && com.membership.planId === plan.id ? "ACTIVE" : null))}
           {cat.supporterPacks.map((pack) => productCard(pack, null))}
+          {(cat.collectionProducts ?? []).map((pack) => productCard(pack, null))}
+
+          <div className="ck-card rounded-3xl p-4">
+            <p className="flex items-center gap-2 font-serif text-lg font-black">
+              <Icon name="gift" size={20} className="text-amber-300" /> Seasonal collections
+            </p>
+            <p className="mt-1 text-sm text-white/75">
+              Fixed contents, listed in advance — no random loot boxes, ever. SNOW GOLD items are in
+              Shop → Cosmetics; earnable and membership items say exactly how they are obtained.
+            </p>
+            <div className="mt-2 flex flex-col gap-2">
+              {(cat.storeCollections ?? []).map((col) => (
+                <div key={col.id} className="rounded-2xl bg-black/25 p-3">
+                  <p className="font-bold">{col.icon} {col.name}</p>
+                  <p className="mt-0.5 text-sm text-white/75">{col.desc}</p>
+                  <p className="mt-1 text-xs text-white/60">
+                    {col.cosmeticIds.map((id) => state.catalog.cosmetics.find((c) => c.id === id)?.name ?? id).join(" · ")}
+                  </p>
+                  <p className="mt-1 text-xs font-bold text-amber-200">{col.availability}</p>
+                </div>
+              ))}
+            </div>
+            <button className={`${smallBtn} mt-3`} onClick={() => setPanel("cosmetics")}>Open cosmetic store (SNOW GOLD)</button>
+          </div>
+
+          <div className="ck-card rounded-3xl p-4">
+            <p className="flex items-center gap-2 font-serif text-lg font-black">
+              <Icon name="scroll" size={20} className="text-amber-300" /> Purchase history & refunds
+            </p>
+            <p className="mt-1 text-sm text-white/75">{com.purchaseHistoryNote}</p>
+            {(com.purchaseHistory ?? []).map((order) => (
+              <p key={order.id} className="mt-1.5 flex flex-wrap justify-between gap-2 border-b border-white/10 py-1 text-sm text-white/85">
+                <span><b>{order.productName}</b> · {order.status.replace(/_/g, " ")}</span>
+                <span>{(order.amountMinor / 100).toFixed(2)} {order.currency}
+                  {order.refundedMinor > 0 ? ` · refunded ${(order.refundedMinor / 100).toFixed(2)}` : ""}
+                  {" · "}{new Date(order.at).toLocaleDateString()}</span>
+              </p>
+            ))}
+            <p className="mt-2 text-xs text-white/60">
+              When payments exist, every order will appear here with its status; refunds return to the
+              original payment method and are shown on the order. Card details are never stored by the game.
+              Until then, support can reverse SNOW GOLD cosmetic purchases — open a ticket in Settings.
+            </p>
+          </div>
 
           <div className="ck-card rounded-3xl p-4">
             <p className="flex items-center gap-2 font-serif text-lg font-black">
