@@ -196,7 +196,7 @@ export const SEASON = {
     { id: "s1_quests", name: "Questing Hero", desc: "Complete quests", counter: "quest_done", target: 15, points: 150 },
     { id: "s1_gather", name: "Kingdom Gatherer", desc: "Gather wood, fish, crops and ore", counter: "gather_total", target: 60, points: 120 },
     { id: "s1_craft", name: "Workshop Hands", desc: "Craft toys and gifts", counter: "craft_toy", target: 12, points: 120 },
-    { id: "s1_explore", name: "Winter Explorer", desc: "Discover zones across the six regions", counter: "explore_zone", target: 18, points: 180 },
+    { id: "s1_explore", name: "Winter Explorer", desc: "Discover zones across the fourteen worlds", counter: "explore_zone", target: 18, points: 180 },
     { id: "s1_community", name: "Community Spirit", desc: "Contribute decorations to the community tree", counter: "contribute_decoration", target: 10, points: 100 },
     { id: "s1_arena", name: "Fair Competitor", desc: "Win snowball battles (free entry, capped daily)", counter: "snowball_win", target: 8, points: 80 },
     { id: "s1_boss", name: "Dragon Ally", desc: "Land cooperative boss hits", counter: "coop_boss_hit", target: 20, points: 100 },

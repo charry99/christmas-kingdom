@@ -61,6 +61,15 @@ const THEMES: Record<string, Theme> = {
   workshop: { skyTop: "#241126", skyMid: "#4a1f2e", skyLow: "#7c3f21", groundA: "#fff6e6", groundB: "#ffe7c2", path: "#c0392b", cliff: "#a87a5a", cliffDark: "#6e4a33", accent: "#fbbf24", aurora: ["#fbbf24", "#f472b6", "#34d399"], pine: "#166534", pineDark: "#0b3d24", water: "#fda4af", fog: "#fde68a" },
   ice: { skyTop: "#06182e", skyMid: "#0e2f52", skyLow: "#1e5a7a", groundA: "#eaf7ff", groundB: "#c2e4f9", path: "#a8d4f0", cliff: "#8fc3e8", cliffDark: "#4f83ad", accent: "#7dd3fc", aurora: ["#22d3ee", "#34d399", "#c084fc"], pine: "#155e63", pineDark: "#0a363b", water: "#38bdf8", fog: "#bae6fd" },
   arena: { skyTop: "#160a2e", skyMid: "#2c1450", skyLow: "#4c1d6e", groundA: "#f6efff", groundB: "#e0d0fb", path: "#c4a8e8", cliff: "#8b76b8", cliffDark: "#55457a", accent: "#f0abfc", aurora: ["#e879f9", "#818cf8", "#22d3ee"], pine: "#2e1065", pineDark: "#1b083e", water: "#c084fc", fog: "#e9d5ff" },
+  // Kingdom 2.0 worlds
+  frostfall_capital: { skyTop: "#1a1408", skyMid: "#3d2c10", skyLow: "#6e4f1c", groundA: "#fdf6e3", groundB: "#f0dfae", path: "#b91c1c", cliff: "#a8895a", cliffDark: "#6e5636", accent: "#f2b63c", aurora: ["#fbbf24", "#f472b6", "#38bdf8"], pine: "#166534", pineDark: "#0b3d24", water: "#7dd3fc", fog: "#fde68a" },
+  enchanted_forest: { skyTop: "#02180f", skyMid: "#06382a", skyLow: "#0f5c3a", groundA: "#eafff2", groundB: "#bdeecb", path: "#8a6d3b", cliff: "#4d8a68", cliffDark: "#2c5c42", accent: "#fde68a", aurora: ["#4ade80", "#fde68a", "#2dd4bf"], pine: "#0f5132", pineDark: "#062e1c", water: "#5eead4", fog: "#bbf7d0" },
+  aurora_highlands: { skyTop: "#050a2e", skyMid: "#12245e", skyLow: "#1e4a7a", groundA: "#eef2ff", groundB: "#c3d2fb", path: "#93a5c9", cliff: "#6b7fae", cliffDark: "#3d4c74", accent: "#34d399", aurora: ["#34d399", "#22d3ee", "#e879f9"], pine: "#134e4a", pineDark: "#082f2c", water: "#67e8f9", fog: "#bfdbfe" },
+  crystal_caverns: { skyTop: "#120826", skyMid: "#2a1450", skyLow: "#43247a", groundA: "#f3e8ff", groundB: "#ddc2fb", path: "#a78bfa", cliff: "#7c5cb8", cliffDark: "#4a3474", accent: "#e879f9", aurora: ["#e879f9", "#818cf8", "#22d3ee"], pine: "#3b1470", pineDark: "#220a44", water: "#c084fc", fog: "#e9d5ff" },
+  ancient_snow_temple: { skyTop: "#1c1206", skyMid: "#42300f", skyLow: "#7a5a1e", groundA: "#fff7e6", groundB: "#ffe3ae", path: "#c9a86a", cliff: "#a8895a", cliffDark: "#6e5636", accent: "#fbbf24", aurora: ["#fbbf24", "#f472b6", "#a78bfa"], pine: "#365314", pineDark: "#1a2e08", water: "#fcd34d", fog: "#fde68a" },
+  winterfall_citadel: { skyTop: "#1c0606", skyMid: "#451010", skyLow: "#7a1e1e", groundA: "#fff0f0", groundB: "#f5c6c6", path: "#8a8f98", cliff: "#7a6a6a", cliffDark: "#4a3d3d", accent: "#ef4444", aurora: ["#ef4444", "#f97316", "#a78bfa"], pine: "#3f3f46", pineDark: "#1c1c21", water: "#fca5a5", fog: "#fecaca" },
+  frozen_dragon_sanctuary: { skyTop: "#041a2e", skyMid: "#0a3452", skyLow: "#14607a", groundA: "#e8f8ff", groundB: "#b5e3f9", path: "#8fc3e8", cliff: "#5b8ab0", cliffDark: "#33546e", accent: "#38bdf8", aurora: ["#38bdf8", "#34d399", "#818cf8"], pine: "#0f4c5c", pineDark: "#072e38", water: "#0ea5e9", fog: "#bae6fd" },
+  celestial_ice_palace: { skyTop: "#060d2e", skyMid: "#14245e", skyLow: "#2a4a8a", groundA: "#f0f7ff", groundB: "#c9defb", path: "#d6b25e", cliff: "#7a94c4", cliffDark: "#46587e", accent: "#ffe9a8", aurora: ["#ffe9a8", "#7dd3fc", "#e879f9"], pine: "#1e3a5f", pineDark: "#0f1f38", water: "#93c5fd", fog: "#dbeafe" },
 };
 const QUALITY = {
   high: { snow: 240, ambient: 90, dpr: 2, glow: true, detail: 2, aurora: 3 },
@@ -150,9 +159,11 @@ export function WorldCanvas({ state, character, target, snowOn, quality = "balan
   }, [target]);
 
   const worldRef = useRef(character.world);
+  const fadeStartRef = useRef(0);
   useEffect(() => {
     if (worldRef.current !== character.world) {
       worldRef.current = character.world;
+      fadeStartRef.current = performance.now();
       posRef.current = { x: character.x, y: character.y };
       camRef.current.x = character.x; camRef.current.y = character.y;
       petPosRef.current = { x: character.x + 0.6, y: character.y + 0.4 };
@@ -204,6 +215,11 @@ export function WorldCanvas({ state, character, target, snowOn, quality = "balan
     const draw = (now: number) => {
       const dt = clamp((now - last) / 1000, 0.001, 0.05);
       last = now;
+      // Performance: skip rendering entirely while the tab/app is hidden.
+      if (typeof document !== "undefined" && document.hidden) {
+        raf = requestAnimationFrame(draw);
+        return;
+      }
       const parent = canvas.parentElement;
       if (parent) {
         const w = parent.clientWidth, h = parent.clientHeight;
@@ -275,8 +291,15 @@ export function WorldCanvas({ state, character, target, snowOn, quality = "balan
       const night = 1 - daylight;
       // ---- weather rotation: aurora clear / snowfall / blizzard / mist ----
       const weatherIdx = Math.floor(now / 90000) % 4;
-      const targetSnow = !snow ? 0 : weatherIdx === 0 ? 0.25 : weatherIdx === 1 ? 0.65 : weatherIdx === 2 ? 1 : 0.4;
-      const targetMist = weatherIdx === 3 ? 0.85 : weatherIdx === 2 ? 0.45 : 0.22;
+      // Kingdom 2.0 per-world weather bias (caverns: no snow; enchanted
+      // forest: misty; highlands/palace: aurora-clear).
+      const snowBias = world.id === "crystal_caverns" ? 0
+        : world.id === "aurora_highlands" || world.id === "celestial_ice_palace" ? 0.45
+        : world.id === "frozen_dragon_sanctuary" ? 1.15 : 1;
+      const mistBias = world.id === "enchanted_forest" || world.id === "crystal_caverns" ? 1.5
+        : world.id === "aurora_highlands" ? 0.5 : 1;
+      const targetSnow = (!snow ? 0 : weatherIdx === 0 ? 0.25 : weatherIdx === 1 ? 0.65 : weatherIdx === 2 ? 1 : 0.4) * snowBias;
+      const targetMist = Math.min(1, (weatherIdx === 3 ? 0.85 : weatherIdx === 2 ? 0.45 : 0.22) * mistBias);
       snowIntensity = lerp(snowIntensity, targetSnow, dt * 0.25);
       mistIntensity = lerp(mistIntensity, targetMist, dt * 0.25);
 
@@ -816,6 +839,12 @@ export function WorldCanvas({ state, character, target, snowOn, quality = "balan
         c.fillStyle = `rgba(247,160,80,${dusk * 0.07})`;
         c.fillRect(0, 0, W, H);
       }
+      // Smooth travel transition: brief fade-in on world change.
+      const fadeT = (now - fadeStartRef.current) / 450;
+      if (fadeStartRef.current > 0 && fadeT < 1) {
+        c.fillStyle = `rgba(4,14,24,${0.85 * (1 - fadeT)})`;
+        c.fillRect(0, 0, W, H);
+      }
     };
 
     raf = requestAnimationFrame(draw);
@@ -851,6 +880,7 @@ export function WorldCanvas({ state, character, target, snowOn, quality = "balan
 
 const BOSS_ANCHOR: Record<string, [number, number]> = {
   arena: [10, 9], ice: [7, 3], mines: [7, 12],
+  frozen_dragon_sanctuary: [11, 9], celestial_ice_palace: [11, 9],
 };
 const DECOR: Record<string, [number, number, string][]> = {
   village: [[2, 2, "house"], [11, 2, "house"], [2, 11, "house"], [11, 11, "house"], [7, 1, "bigtree"], [1, 6, "tree"], [12, 8, "tree"], [5, 1, "house"], [9, 12, "tree"], [5, 12, "house"], [0, 0, "tree"], [13, 0, "tree"], [0, 13, "snowman"], [13, 6, "tree"]],
@@ -859,6 +889,14 @@ const DECOR: Record<string, [number, number, string][]> = {
   workshop: [[7, 1, "workshop"], [2, 2, "house"], [11, 11, "house"], [2, 11, "tree"], [0, 0, "candy"], [13, 0, "candy"], [0, 13, "gifts"], [13, 13, "tree"], [5, 0, "tree"], [9, 13, "gifts"]],
   ice: [[7, 1, "castle"], [1, 2, "pine"], [12, 2, "pine"], [6, 12, "pillar"], [12, 7, "pillar"], [1, 7, "pine"], [0, 0, "spire"], [13, 0, "spire"], [0, 13, "spire"], [13, 13, "spire"], [4, 1, "spire"], [10, 12, "pine"]],
   arena: [[1, 1, "pillar"], [12, 1, "pillar"], [1, 12, "pillar"], [12, 12, "pillar"], [7, 1, "bigtree"], [6, 11, "pillar"], [10, 6, "tree"], [0, 6, "banner"], [13, 6, "banner"], [3, 0, "snowman"], [10, 13, "snowman"]],
+  frostfall_capital: [[1, 1, "house"], [12, 1, "house"], [1, 12, "house"], [12, 12, "house"], [7, 1, "castle"], [0, 6, "banner"], [13, 6, "banner"], [4, 0, "pillar"], [9, 13, "pillar"], [6, 11, "bigtree"]],
+  enchanted_forest: [[1, 1, "tree"], [12, 1, "tree"], [1, 12, "tree"], [12, 12, "tree"], [7, 1, "bigtree"], [0, 5, "pine"], [5, 0, "pine"], [9, 13, "pine"], [13, 8, "pine"], [4, 9, "tree"]],
+  aurora_highlands: [[1, 1, "rock"], [12, 1, "rock"], [1, 12, "rock"], [12, 12, "rock"], [7, 1, "spire"], [0, 7, "pine"], [13, 4, "pine"], [5, 13, "rock"], [10, 0, "crystal"]],
+  crystal_caverns: [[1, 1, "crystal"], [12, 1, "crystal"], [1, 12, "crystal"], [12, 12, "crystal"], [7, 1, "spire"], [0, 6, "rock"], [13, 7, "rock"], [4, 0, "crystal"], [9, 13, "crystal"], [6, 6, "support"]],
+  ancient_snow_temple: [[1, 1, "pillar"], [12, 1, "pillar"], [1, 12, "pillar"], [12, 12, "pillar"], [7, 1, "castle"], [0, 7, "rock"], [13, 6, "pillar"], [4, 13, "tree"], [10, 0, "pillar"]],
+  winterfall_citadel: [[1, 1, "pillar"], [12, 1, "pillar"], [1, 12, "pillar"], [12, 12, "pillar"], [7, 1, "castle"], [0, 6, "banner"], [13, 6, "banner"], [5, 0, "rock"], [9, 13, "rock"]],
+  frozen_dragon_sanctuary: [[1, 1, "spire"], [12, 1, "spire"], [1, 12, "spire"], [12, 12, "spire"], [7, 1, "spire"], [0, 7, "pine"], [13, 5, "crystal"], [5, 13, "rock"], [10, 0, "pine"]],
+  celestial_ice_palace: [[1, 1, "pillar"], [12, 1, "pillar"], [1, 12, "pillar"], [12, 12, "pillar"], [7, 1, "castle"], [0, 6, "crystal"], [13, 6, "crystal"], [4, 0, "spire"], [9, 13, "spire"], [6, 11, "bigtree"]],
 };
 const LAMPS: Record<string, [number, number][]> = {
   village: [[6, 5], [8, 5], [6, 8], [8, 8], [3, 6], [10, 7]],
@@ -867,6 +905,10 @@ const LAMPS: Record<string, [number, number][]> = {
   workshop: [[5, 4], [9, 4], [6, 10], [9, 8]],
   ice: [[5, 3], [9, 3], [6, 8]],
   arena: [[4, 6], [9, 6], [6, 3]],
+  frostfall_capital: [[3, 6], [7, 8], [11, 6]], enchanted_forest: [[4, 6], [9, 7]],
+  aurora_highlands: [[4, 7], [10, 6]], crystal_caverns: [[3, 5], [7, 10], [11, 5]],
+  ancient_snow_temple: [[4, 6], [10, 7]], winterfall_citadel: [[3, 7], [11, 7]],
+  frozen_dragon_sanctuary: [[4, 8], [10, 6]], celestial_ice_palace: [[3, 6], [7, 9], [11, 6]],
 };
 function isPathTile(world: string, x: number, y: number) {
   if (world === "village") return x === 7 || y === 7 || (x >= 6 && x <= 8 && y >= 6 && y <= 8);
@@ -875,12 +917,15 @@ function isPathTile(world: string, x: number, y: number) {
   if (world === "workshop") return x === 7 || y === 6 || (x >= 5 && x <= 9 && y >= 5 && y <= 7);
   if (world === "ice") return x === 7 || (y === 3 && x >= 4 && x <= 10);
   if (world === "arena") return Math.hypot(x - 6.5, y - 6.5) < 2.2 || x === 6 || y === 6;
-  return false;
+  // Kingdom 2.0 worlds: a grand east-west avenue through the zone bands.
+  return y === 7 || x === 2;
 }
 function isWaterTile(world: string, x: number, y: number) {
   if (world === "ice") return x <= 2 && y >= 8 && y <= 12;
   if (world === "village") return x <= 2 && y >= 10 && y <= 12;
   if (world === "forest") return x >= 11 && y >= 11;
+  if (world === "frozen_dragon_sanctuary") return x <= 2 && y >= 9;
+  if (world === "enchanted_forest") return x >= 11 && y <= 2;
   return false;
 }
 function drawMountains(c: Ctx2D, W: number, H: number, par: number, base: number, color: string, alpha: number, salt: number) {
@@ -1746,12 +1791,48 @@ function drawHero(c: Ctx2D, x: number, y: number, ch: CharState, now: number, mo
     : outfitId === "snow_cape" || outfitId === "champion_cape" ? "#0ea5e9"
     : OUTFITS[ch.outfit] ?? "#d63a2f";
   const hat = outfitId === "elf_outfit" ? "elf" : outfitId === "frost_armor" ? "helmet" : "santa";
-  const cape = outfitId.includes("cape") ? (outfitId === "champion_cape" ? "#7c3aed" : "#e0f2fe") : undefined;
+  const ap = ch.expansion?.appearance;
+  const capeColors: Record<string, string> = { red: "#b91c1c", green: "#166534", blue: "#1d4ed8", purple: "#7c3aed", gold: "#d99a16" };
+  const cape = ap && ap.cape !== "none" ? capeColors[ap.cape]
+    : outfitId.includes("cape") ? (outfitId === "champion_cape" ? "#7c3aed" : "#e0f2fe") : undefined;
   if (glow && ch.equipment.weapon?.includes("aurora")) glowPool(c, x, y - 36, 52, "#c084fc", 0.22);
+  if (glow && ap && ap.aura !== "none") {
+    const auraColor = ap.aura === "gold" ? "#f2b63c" : ap.aura === "frost" ? "#7dd3fc"
+      : ap.aura === "aurora" ? "#34d399" : ap.aura === "crimson" ? "#ef4444" : "#ffe9a8";
+    glowPool(c, x, y - 30, 58, auraColor, 0.30 + 0.10 * Math.sin(now / 420));
+  }
   drawFigure(c, x, y, now, {
-    coat, trim: "#ffffff", skin: "#f2c79b", hair: HAIRS[ch.hair] ?? "#6b4226",
-    hat, armor: outfitId === "frost_armor",
+    coat, trim: "#ffffff", skin: ap?.skin ?? "#f2c79b", hair: HAIRS[ch.hair] ?? "#6b4226",
+    hat, armor: outfitId === "frost_armor" || outfitId === "dragonheart_armor",
   }, { moving, phase, facing, atkT, hitT, weapon: ch.equipment.weapon ?? ch.equipment.tool, cape });
+  // Kingdom 2.0 accessory + hair style accents.
+  if (ap) {
+    const hairColor = HAIRS[ch.hair] ?? "#6b4226";
+    if (ap.hairStyle === "spiky") {
+      poly(c, [[x - 9, y - 66], [x - 4, y - 80], [x, y - 67]], hairColor);
+      poly(c, [[x, y - 67], [x + 5, y - 81], [x + 9, y - 66]], hairColor);
+    } else if (ap.hairStyle === "long") {
+      c.fillStyle = hairColor;
+      c.beginPath(); c.roundRect(x - 13, y - 64, 6, 30, 3); c.fill();
+      c.beginPath(); c.roundRect(x + 7, y - 64, 6, 30, 3); c.fill();
+    } else if (ap.hairStyle === "bun") {
+      circ(c, x, y - 76, 6, hairColor);
+    }
+    if (ap.accessory === "scarf") {
+      c.fillStyle = "#b91c1c";
+      c.beginPath(); c.roundRect(x - 10, y - 52, 20, 7, 3); c.fill();
+      c.fillRect(x + 4, y - 46, 6, 14);
+    } else if (ap.accessory === "earmuffs") {
+      circ(c, x - 12, y - 62, 5.5, "#f472b6");
+      circ(c, x + 12, y - 62, 5.5, "#f472b6");
+    } else if (ap.accessory === "santa_hat") {
+      poly(c, [[x - 11, y - 70], [x + 11, y - 70], [x + 16, y - 88]], "#c62828");
+      circ(c, x + 16, y - 88, 4, "#ffffff");
+      c.fillStyle = "#ffffff"; c.fillRect(x - 11, y - 72, 22, 5);
+    } else if (ap.accessory === "star_pin") {
+      circ(c, x + 7, y - 44, 3.4, "#ffe9a8");
+    }
+  }
 }
 const NPC_STYLES: Record<string, FigureStyle> = {
   santa: { coat: "#c62828", trim: "#ffffff", skin: "#f2c79b", hair: "#ffffff", hat: "santa", beard: "#ffffff", accessory: "sack", scale: 1.14 },
@@ -1771,6 +1852,14 @@ const NPC_STYLES: Record<string, FigureStyle> = {
   dungeon_keeper: { coat: "#1e293b", trim: "#7dd3fc", skin: "#cbd5e1", hair: "#94a3b8", hat: "hood", accessory: "keys", scale: 1.06 },
   arena_ref: { coat: "#111827", trim: "#ffffff", skin: "#e8b48a", hair: "#222222", hat: "cap", accessory: "flag" },
   trial_keeper: { coat: "#0e7490", trim: "#a5f3fc", skin: "#f2c79b", hair: "#b84a1e", hat: "cap", accessory: "lamp" },
+  capital_herald: { coat: "#92400e", trim: "#f2b63c", skin: "#e8b48a", hair: "#3b2413", hat: "cap", accessory: "scroll" },
+  forest_keeper: { coat: "#14532d", trim: "#fde68a", skin: "#f2c79b", hair: "#e8c766", hat: "hood", accessory: "staff" },
+  highland_scout: { coat: "#155e75", trim: "#a5f3fc", skin: "#d99a68", hair: "#222222", hat: "hood", accessory: "bow" },
+  cavern_singer: { coat: "#6d28d9", trim: "#e9d5ff", skin: "#f7d7b5", hair: "#7c3aed", hat: "hood", accessory: "lamp" },
+  temple_scholar: { coat: "#854d0e", trim: "#fde68a", skin: "#e8b48a", hair: "#94a3b8", hat: "cap", beard: "#e2e8f0", accessory: "scroll" },
+  citadel_commander: { coat: "#7f1d1d", trim: "#fca5a5", skin: "#c98a5a", hair: "#222222", hat: "helmet", armor: true, accessory: "shield", scale: 1.08 },
+  dragon_keeper: { coat: "#0e7490", trim: "#bae6fd", skin: "#f2c79b", hair: "#0ea5e9", hat: "hood", accessory: "staff" },
+  palace_steward: { coat: "#1e3a8a", trim: "#ffe9a8", skin: "#f7d7b5", hair: "#e8c766", hat: "crown", gown: true, accessory: "scroll", scale: 1.06 },
 };
 function drawNpc(c: Ctx2D, id: string, role: string, x: number, y: number, now: number, glow: boolean) {
   if (id === "banker") { drawOwl(c, x, y, now, 1.35, true); return; }
@@ -1951,7 +2040,10 @@ function drawMonster(c: Ctx2D, id: string, x: number, y: number, now: number, bo
   };
   switch (id) {
     case "ice_dragon":
-    case "aurora_wyrm": {
+    case "aurora_wyrm":
+    case "ancient_frost_dragon":
+    case "frost_drake":
+    case "sanctum_whelp": {
       const aurora = id === "aurora_wyrm";
       const body = aurora ? "#6d28d9" : "#0e7490";
       const belly = aurora ? "#c4b5fd" : "#a5f3fc";
@@ -2019,7 +2111,9 @@ function drawMonster(c: Ctx2D, id: string, x: number, y: number, now: number, bo
       finish(66);
       break;
     }
-    case "ice_wolf": {
+    case "ice_wolf":
+    case "highland_yeti":
+    case "aurora_stag": {
       softShadow(c, x, y, 30, 0.3);
       const run = Math.sin(now / 240 + x) * 3;
       c.fillStyle = "#94a3b8";
@@ -2044,7 +2138,12 @@ function drawMonster(c: Ctx2D, id: string, x: number, y: number, now: number, bo
     }
     case "frost_golem":
     case "crystal_golem":
-    case "pine_golem": {
+    case "pine_golem":
+    case "elder_treant":
+    case "prism_golem":
+    case "siege_golem":
+    case "ancient_guardian":
+    case "heart_of_crystal": {
       const pine = id === "pine_golem";
       const crystal = id === "crystal_golem";
       softShadow(c, x, y, 34, 0.32);
@@ -2090,7 +2189,11 @@ function drawMonster(c: Ctx2D, id: string, x: number, y: number, now: number, bo
       finish(52);
       break;
     }
-    case "snow_imp": {
+    case "snow_imp":
+    case "capital_footpad":
+    case "thorn_sprite":
+    case "storm_sprite":
+    case "temple_acolyte": {
       softShadow(c, x, y, 18, 0.26);
       const hop = Math.abs(Math.sin(now / 330 + x)) * 7;
       ell(c, x, y - 18 - hop, 17, 15, "#ffffff");
@@ -2113,7 +2216,10 @@ function drawMonster(c: Ctx2D, id: string, x: number, y: number, now: number, bo
       finish(34);
       break;
     }
-    case "frost_sprite": {
+    case "frost_sprite":
+    case "hollow_queen":
+    case "aurora_archon":
+    case "celestial_warden": {
       if (glow) glowPool(c, x, y - 40, 56, "#a5f3fc", 0.4);
       const hover = Math.sin(now / 420 + x) * 6;
       const flap = Math.sin(now / 90 + x) * 0.55;
@@ -2260,7 +2366,14 @@ function drawMonster(c: Ctx2D, id: string, x: number, y: number, now: number, bo
     case "ice_warrior":
     case "ice_knight":
     case "frost_guard":
-    case "dungeon_warden": {
+    case "dungeon_warden":
+    case "keep_guard_captain":
+    case "frostfall_champion":
+    case "crystal_sentinel":
+    case "rune_keeper":
+    case "citadel_captain":
+    case "winterfall_warlord":
+    case "spire_sentinel": {
       const warden = id === "dungeon_warden";
       const guard = id === "frost_guard";
       const coat = warden ? "#1e293b" : guard ? "#14532d" : id === "ice_knight" ? "#1d4ed8" : "#0e7490";

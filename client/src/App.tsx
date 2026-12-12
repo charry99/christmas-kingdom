@@ -16,7 +16,7 @@ const isStaff = (role: string | undefined | null) => !!role && STAFF_ROLES.inclu
 
 export type Panel = "bag" | "quests" | "skills" | "craft" | "shop" | "events" | "map" | "chat" | "people" | "leaders" | "admin" | "more" | "workshop" | "arena"
   | "character" | "equipment" | "dungeon" | "boss" | "guild" | "friends" | "market" | "cosmetics" | "achievements" | "settings" | "plus"
-  | "growth" | "community" | null;
+  | "growth" | "community" | "expansion" | null;
 export interface AdminData {
   earned: number; spent: number; transactions: number; backup?: unknown; financial?: unknown;
   // Phase 7 command-center sections (permission-filtered on the server)
@@ -51,10 +51,11 @@ const PANEL_TITLES: Record<string, string> = {
   cosmetics: "Cosmetic Collection", achievements: "Achievements", settings: "Settings",
   workshop: "Santa's Workshop", arena: "Christmas Arena",
   craft: "Crafting & Cooking", shop: "Shop · Bank · Market", events: "Seasonal Events",
-  map: "World Map — Six Worlds", chat: "Kingdom Chat", people: "People & Social",
+  map: "World Map — Fourteen Worlds", chat: "Kingdom Chat", people: "People & Social",
   leaders: "Leaderboards", admin: "Admin Command Center", more: "Kingdom Menu",
   plus: "Kingdom Plus · Guide, Membership & Season Pass",
   growth: "Invite & Rewards", community: "Community Hub",
+  expansion: "Kingdom 2.0 — Classes, Dungeons & Endgame",
 };
 const PANEL_ICONS: Record<string, IconName> = {
   bag: "bag", quests: "scroll", skills: "chart", character: "user", equipment: "shield",
@@ -62,7 +63,7 @@ const PANEL_ICONS: Record<string, IconName> = {
   cosmetics: "bow", achievements: "medal", settings: "gear", workshop: "hammer",
   arena: "snowball", craft: "hammer", shop: "shop", events: "tree", map: "map",
   chat: "chat", people: "people", leaders: "trophy", admin: "wrench", more: "menu",
-  growth: "gift", community: "globe", plus: "crown",
+  growth: "gift", community: "globe", plus: "crown", expansion: "sparkle",
 };
 
 export function App() {
@@ -286,7 +287,7 @@ export function App() {
         b: "bag", i: "bag", c: "character", e: "equipment", k: "skills", q: "quests",
         m: "map", g: "guild", f: "friends", p: "people", t: "chat", l: "leaders",
         j: "achievements", u: "dungeon", y: "boss", v: "plus",
-        r: "growth", n: "community",
+        r: "growth", n: "community", x: "expansion",
       };
       if (shortcuts[k]) { e.preventDefault(); setPanel(panel === shortcuts[k] ? null : shortcuts[k]); return; }
       if (k === "1" || k === "2" || k === "3" || k === "4") {
@@ -667,7 +668,10 @@ export function App() {
                   <div className="h-full bg-gradient-to-r from-red-600 to-orange-400 transition-all" style={{ width: `${Math.max(0, (ch.battle.hp / battleMonster.hp) * 100)}%` }} />
                 </div>
                 <p className="mt-1 text-xs text-white/80">
-                  Monster HP {Math.max(0, ch.battle.hp)}/{battleMonster.hp} · Your HP {ch.hp}/{ch.maxHp} · Attack {6 + levelForXp(ch.skills.combat ?? 0) + Object.values(ch.equipment).reduce((sum, id) => sum + (cat.items[id]?.power ?? 0), 0)}
+                  Monster HP {Math.max(0, ch.battle.hp)} · Your HP {ch.hp}/{ch.maxHp} · Attack {attackPowerOf(state, ch)}
+                  {(ch.battle.combo ?? 0) > 0 ? ` · Combo ×${ch.battle.combo}${(ch.battle.combo ?? 0) >= 3 ? " (next basic = finisher!)" : ""}` : ""}
+                  {(ch.battle.shield ?? 0) > 0 ? ` · Shield ${ch.battle.shield}` : ""}
+                  {battleMonster.boss && ch.battle.hp < battleMonster.hp / 2 ? " · Boss enraged" : ""}
                 </p>
               </div>
             </div>
@@ -683,6 +687,36 @@ export function App() {
               </button>
               <button className="rounded-full bg-white/15 px-4 py-3 font-semibold" onClick={() => void run(api.flee({}))}>Flee</button>
             </div>
+            {(() => {
+              const myClass = cat.expansion?.classes.find((c) => c.id === ch.expansion?.classId);
+              if (!myClass) return (
+                <button className="mt-2 w-full rounded-full bg-white/10 py-2 text-xs font-bold text-amber-200"
+                  onClick={() => setPanel("expansion")}>
+                  Choose a class in Kingdom 2.0 to unlock battle abilities
+                </button>
+              );
+              const totalLvl = SKILLS.reduce((sum, k) => sum + levelForXp(ch.skills[k] ?? 0), 0);
+              return (
+                <div className="mt-2 flex gap-2">
+                  {myClass.abilities.map((a) => {
+                    const cd = Math.max(0, (ch.battle?.cooldowns?.[a.id] ?? 0) - (ch.battle?.turn ?? 0));
+                    const locked = totalLvl < a.unlockTotalLevel;
+                    return (
+                      <button key={a.id} disabled={locked || cd > 0}
+                        aria-label={`Use ability ${a.name}`}
+                        title={`${a.desc} ${a.energy} energy.`}
+                        onClick={() => void run(api.expansionAction({ action: "use_ability", targetId: a.id }))}
+                        className="flex-1 rounded-2xl bg-[#14532d]/80 px-2 py-2.5 text-xs font-black text-emerald-50 ring-1 ring-amber-300/40 disabled:opacity-40">
+                        {a.icon} {a.name}
+                        <span className="block font-semibold opacity-75">
+                          {locked ? `Lv ${a.unlockTotalLevel}` : cd > 0 ? `ready in ${cd}` : `${a.energy} energy`}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              );
+            })()}
           </div>
         )}
 
@@ -704,7 +738,7 @@ export function App() {
               </p>
               <h2 className="ck-gold-text mt-1 font-serif text-3xl font-black">Welcome, {ch.name}!</h2>
               <p className="mt-2 text-sm leading-relaxed text-white/85">
-                The Christmas star is dimming, and Santa needs heroes. Explore six regions, gather, craft,
+                The Christmas star is dimming, and Santa needs heroes. Explore fourteen worlds, choose a class, gather, craft,
                 quest, fight bosses with other heroes, and decorate the kingdom — the whole game is free to play.
               </p>
               <div className="mt-3 flex flex-col gap-1.5">
@@ -1422,7 +1456,7 @@ function LandingPage({ state, referral, setReferral, source, onAuth }: {
     ["What can I do in the game?",
       `${cat.worlds.length} regions and ${cat.zones.length} areas, ${cat.quests.length} quests, nine skills, gathering, crafting, a player marketplace, guilds, parties, ${cat.coopBosses.length} cooperative bosses, arena duels, seasonal events, daily gifts and weekly challenges — with real multiplayer presence and chat.`],
     ["Are character classes playable?",
-      "Not yet. Six classes (Frost Knight, Arcane Mage, Shadow Ranger, Winter Paladin, Beast Tamer, Crystal Assassin) are planned for Premium Phase 3. Today every hero progresses through the nine skills, equipment and cosmetics — we would rather say that plainly than advertise classes that do not exist."],
+      "Yes — Kingdom 2.0 added six playable classes: Frost Knight, Aurora Ranger, Starlight Mage, Workshop Engineer, Winter Druid and Snowball Duelist, each with two specializations, three abilities and a talent tree. Your first class choice is free and existing heroes keep everything."],
     ["What data do you collect?",
       "Only what the game needs: username, hashed password, hero progress, chat, and security logs. No advertising trackers and no third-party analytics — the landing page counts anonymous visits (one per browser session per day, hashed session key, no IP stored) so we can measure launch interest honestly. An invite request stores your contact only so we can send an invite."],
   ];
@@ -1521,7 +1555,7 @@ function LandingPage({ state, referral, setReferral, source, onAuth }: {
         )}
 
         <section id="regions" aria-labelledby="landing-regions" className="scroll-mt-16">
-          <h2 id="landing-regions" className="ck-gold-text font-serif text-3xl font-black">Six regions to explore</h2>
+          <h2 id="landing-regions" className="ck-gold-text font-serif text-3xl font-black">Fourteen worlds to explore</h2>
           <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-white/75">
             Every region is playable today with its own zones, gathering nodes, monsters and NPCs.
             Deeper regions unlock as your total level grows.
@@ -1588,12 +1622,13 @@ function LandingPage({ state, referral, setReferral, source, onAuth }: {
           </div>
           <div className="ck-card mt-3 rounded-3xl p-4">
             <h3 className="flex items-center gap-2 font-serif text-lg font-black text-amber-100">
-              <Icon name="shield" size={20} className="text-amber-300" /> Character classes — coming with Premium Phase 3
+              <Icon name="shield" size={20} className="text-amber-300" /> Six character classes — playable now in Kingdom 2.0
             </h3>
             <p className="mt-1.5 text-sm leading-relaxed text-white/80">
-              Frost Knight, Arcane Mage, Shadow Ranger, Winter Paladin, Beast Tamer and Crystal Assassin
-              are designed and planned, but <b>not playable yet</b>. Today your hero grows through the nine
-              skills, equipment and cosmetics. Existing heroes will keep everything when classes arrive.
+              Frost Knight, Aurora Ranger, Starlight Mage, Workshop Engineer, Winter Druid and Snowball
+              Duelist are <b>playable today</b> — each with two specializations, three class abilities and a
+              talent tree, on top of the nine skills. First class choice is free; existing heroes keep
+              everything they have earned.
             </p>
           </div>
         </section>
@@ -2077,6 +2112,7 @@ function Panels(props: PanelProps) {
     case "plus": return <KingdomPlusPanel {...props} />;
     case "growth": return <GrowthPanel {...props} />;
     case "community": return <CommunityPanel {...props} />;
+    case "expansion": return <ExpansionPanel {...props} />;
     case "more": return <MorePanel {...props} />;
     default: return null;
   }
@@ -3922,10 +3958,16 @@ function BossCard({ mp, run, compact = false, bossId, def }: { mp: MpState | nul
 
 const WORLD_ICON: Record<string, IconName> = {
   village: "home", forest: "tree", mines: "pick", workshop: "hammer", ice: "castle", arena: "snowball",
+  frostfall_capital: "bank", enchanted_forest: "leaf", aurora_highlands: "sparkle",
+  crystal_caverns: "gem", ancient_snow_temple: "book", winterfall_citadel: "flag",
+  frozen_dragon_sanctuary: "flame", celestial_ice_palace: "star",
 };
 const WORLD_POS: Record<string, [number, number]> = {
-  ice: [50, 8], mines: [14, 26], forest: [16, 62],
-  village: [48, 48], workshop: [82, 34], arena: [80, 72],
+  celestial_ice_palace: [50, 7], frozen_dragon_sanctuary: [78, 12], winterfall_citadel: [22, 12],
+  ice: [50, 22], ancient_snow_temple: [84, 30], crystal_caverns: [14, 32],
+  aurora_highlands: [68, 38], mines: [30, 44], enchanted_forest: [12, 58],
+  village: [46, 56], workshop: [82, 52], frostfall_capital: [62, 66],
+  forest: [24, 78], arena: [78, 84],
 };
 
 function MapPanel(props: PanelProps) {
@@ -3952,7 +3994,7 @@ function MapPanel(props: PanelProps) {
         <span className="flex items-center gap-1.5"><span className="ck-pulse-dot h-2 w-2 rounded-full bg-emerald-400" aria-hidden /> {(mp?.players ?? []).filter((pl) => pl.online).length} online in the kingdom</span>
       </div>
       <div className="relative h-72 overflow-hidden rounded-3xl bg-gradient-to-b from-[#123a5e] via-[#0e2a4a] to-[#0b2e2a]"
-        role="group" aria-label="Interactive world map of the six regions">
+        role="group" aria-label="Interactive world map of the fourteen regions">
         <span className="absolute left-3 top-2 text-xs font-bold text-sky-200/70" aria-hidden>Aurora North</span>
         <span className="absolute bottom-2 right-3 text-xs font-bold text-emerald-200/60" aria-hidden>Festival South</span>
         {cat.worlds.map((w) => {
@@ -4042,7 +4084,7 @@ function MapPanel(props: PanelProps) {
       )}
       <p className="text-xs text-white/55">
         Travel costs 1 energy. First visit to a region grants +30 exploration XP; each new area +15.
-        Frozen Mines unlock at total level 12, Ice Kingdom at 20 — unchanged from earlier phases.
+        Frozen Mines unlock at total level 12, Ice Kingdom at 20, then Kingdom 2.0 worlds from Frostfall Capital (24) to the Celestial Ice Palace (72).
         Your position is saved on the server and restored after disconnects.
       </p>
     </div>
@@ -5008,7 +5050,7 @@ function AdminPanel({ state, run, admin, setAdmin, toast }: PanelProps) {
                 </p>
               </div>
             ))}
-            <p className="mt-1 text-xs text-white/60">{a.world?.nodes ?? 0} resource nodes · {a.world?.monsters ?? 0} monsters across six regions.</p>
+            <p className="mt-1 text-xs text-white/60">{a.world?.nodes ?? 0} resource nodes · {a.world?.monsters ?? 0} monsters across fourteen worlds.</p>
           </div>
           <div className="ck-card rounded-2xl p-3 flex flex-col gap-2">
             <p className="font-bold">World configuration</p>
@@ -7750,7 +7792,8 @@ const MENU_GROUPS: [string, [Panel, IconName, string, string][]][] = [
     ["quests", "scroll", "Quest Journal", "Q"], ["achievements", "medal", "Achievements", "J"],
   ]],
   ["World", [
-    ["map", "map", "World Map", "M"], ["dungeon", "key", "Dungeon", "U"],
+    ["map", "map", "World Map", "M"], ["expansion", "sparkle", "Kingdom 2.0", "X"],
+    ["dungeon", "key", "Dungeon", "U"],
     ["boss", "dragon", "Bosses", "Y"], ["events", "tree", "Seasonal Events", ""],
     ["workshop", "hammer", "Workshop", ""], ["arena", "snowball", "Arena", ""],
     ["craft", "hammer", "Crafting", ""], ["leaders", "trophy", "Leaderboards", "L"],
@@ -7764,6 +7807,596 @@ const MENU_GROUPS: [string, [Panel, IconName, string, string][]][] = [
     ["settings", "gear", "Settings", ""],
   ]],
 ];
+
+// ---- Kingdom 2.0 panel: classes, companions, titles, dungeons, social, endgame ----
+function ExpansionPanel(props: PanelProps) {
+  const { state, ch, run, setPanel } = props;
+  const cat = state.catalog;
+  const xcat = cat.expansion;
+  const x = state.expansion;
+  const exp = ch.expansion;
+  const [tab, setTab] = useState("class");
+  const [difficulty, setDifficulty] = useState("normal");
+  const [tradeTo, setTradeTo] = useState("");
+  const [giveItem, setGiveItem] = useState("");
+  const [giveQty, setGiveQty] = useState(1);
+  const [giveGold, setGiveGold] = useState(0);
+  const [wantItem, setWantItem] = useState("");
+  const [wantQty, setWantQty] = useState(1);
+  const [wantGold, setWantGold] = useState(0);
+  const [activity, setActivity] = useState("Any adventure");
+  const [hqAmount, setHqAmount] = useState(100);
+  const [companionName, setCompanionName] = useState("");
+  if (!xcat || !x || !exp) return <p className="text-sm text-white/70">Kingdom 2.0 is loading…</p>;
+  const totalLvl = SKILLS.reduce((sum, k) => sum + levelForXp(ch.skills[k] ?? 0), 0);
+  const myClass = xcat.classes.find((c) => c.id === exp.classId) ?? null;
+  const act = (args: Record<string, unknown>) => void run(api.expansionAction(args as never));
+  const tabs: [string, string][] = [
+    ["class", "Class & Talents"], ["companions", "Companions"], ["titles", "Titles & Look"],
+    ["dungeons", "Dungeons"], ["social", "Social"], ["endgame", "Endgame"],
+  ];
+  const inputCls = "ck-input w-full rounded-xl border border-white/20 bg-black/35 px-3 py-2 text-sm text-white";
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="ck-card rounded-2xl p-3.5 text-sm">
+        <p className="font-serif text-base font-bold text-amber-200">Kingdom 2.0 · Fourteen worlds</p>
+        <p className="mt-1 text-white/75">
+          {myClass ? `${myClass.icon} ${myClass.name}${exp.specId ? ` · ${myClass.specs.find((s) => s.id === exp.specId)?.name}` : ""}` : "No class chosen yet — pick one below (free)."}
+          {" "}· Total level {totalLvl} · Talent points {x.me.talentPointsUsed}/{x.me.talentPoints}
+          {" "}· Mastery tier {x.me.masteryTier} · Areas {ch.discoveredZones.length}/{cat.zones.length}
+        </p>
+        <p className="mt-1 text-xs text-white/55">
+          Everything here is earned by playing. Premium stays cosmetic-only; SNOW GOLD is in-game coin.
+          Weekly dungeon: <b className="text-amber-200">{x.me.weeklyDungeon.dungeonName} ({x.me.weeklyDungeon.difficulty})</b>
+          {x.me.weeklyDungeon.claimed ? " — claimed ✓" : ` — clear it for ${x.me.weeklyDungeon.rewardGold} SNOW GOLD`}
+        </p>
+      </div>
+      <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="Kingdom 2.0 sections">
+        {tabs.map(([id, label]) => (
+          <button key={id} role="tab" aria-selected={tab === id} onClick={() => setTab(id)}
+            className={`ck-tab rounded-full px-3.5 py-2 text-sm font-bold ${tab === id ? "ck-tab-active" : "bg-white/10"}`}>
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {tab === "class" && (
+        <div className="flex flex-col gap-3">
+          <div className="grid gap-2 sm:grid-cols-2">
+            {xcat.classes.map((c) => (
+              <div key={c.id} className={`ck-card rounded-2xl p-3.5 ${exp.classId === c.id ? "ring-2 ring-amber-300" : ""}`}>
+                <p className="font-serif text-base font-bold" style={{ color: c.color }}>{c.icon} {c.name}</p>
+                <p className="text-xs font-bold text-white/60">{c.role} · {c.primarySkills.join(" + ")}</p>
+                <p className="mt-1 text-sm text-white/75">{c.identity}</p>
+                <p className="mt-1.5 text-xs text-white/60">
+                  {c.abilities.map((a) => `${a.icon} ${a.name}${a.unlockTotalLevel ? ` (Lv ${a.unlockTotalLevel})` : ""}`).join(" · ")}
+                </p>
+                <button disabled={exp.classId === c.id} aria-label={`Choose class ${c.name}`}
+                  onClick={() => act({ action: "choose_class", targetId: c.id })}
+                  className="mt-2 w-full rounded-full bg-[#1e8a4c] py-2 text-sm font-bold disabled:opacity-40">
+                  {exp.classId === c.id ? "Your class" : exp.classId ? `Change class (${xcat.costs.classChange} SNOW GOLD)` : "Choose this class (free)"}
+                </button>
+              </div>
+            ))}
+          </div>
+          {myClass && (
+            <>
+              <div className="ck-card rounded-2xl p-3.5">
+                <p className="font-serif font-bold text-amber-200">Specialization {totalLvl < xcat.specUnlockTotalLevel ? `(unlocks at total level ${xcat.specUnlockTotalLevel})` : ""}</p>
+                <div className="mt-2 grid gap-2 sm:grid-cols-2">
+                  {myClass.specs.map((s) => (
+                    <div key={s.id} className={`rounded-2xl bg-black/25 p-3 ${exp.specId === s.id ? "ring-2 ring-amber-300" : ""}`}>
+                      <p className="font-bold">{s.name}</p>
+                      <p className="text-sm text-white/75">{s.desc}</p>
+                      <p className="text-xs text-amber-200">{s.bonus}</p>
+                      <button disabled={exp.specId === s.id || totalLvl < xcat.specUnlockTotalLevel}
+                        aria-label={`Choose specialization ${s.name}`}
+                        onClick={() => act({ action: "choose_spec", targetId: s.id })}
+                        className="mt-2 w-full rounded-full bg-white/15 py-1.5 text-sm font-bold disabled:opacity-40">
+                        {exp.specId === s.id ? "Active" : exp.specId ? `Switch (${xcat.costs.specChange} SNOW GOLD)` : "Choose (free)"}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+              <div className="ck-card rounded-2xl p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="font-serif font-bold text-amber-200">
+                    Talent tree · {x.me.talentPoints - x.me.talentPointsUsed} point(s) available
+                  </p>
+                  <button className={smallBtn} onClick={() => act({ action: "respec_talents" })}>
+                    Respec ({xcat.costs.talentRespec} SNOW GOLD)
+                  </button>
+                </div>
+                <p className="mt-1 text-xs text-white/60">
+                  Earn 1 point per 6 total levels (cap 12). Branches: resilience · power · heart.
+                  Current bonuses: +{x.me.effects.damagePct.toFixed(1)}% damage, +{x.me.effects.defencePct}% defence,
+                  +{x.me.effects.critPct}% crit, +{x.me.effects.healPct}% healing, +{x.me.effects.gatherYieldPct.toFixed(1)}% gather yield,
+                  +{x.me.effects.xpPct}% primary-skill XP.
+                </p>
+                <div className="mt-2 grid grid-cols-3 gap-2">
+                  {myClass.talentNames.map((branch, b) => (
+                    <div key={b} className="flex flex-col gap-1.5">
+                      {branch.map((name, t) => {
+                        const node = `${b}:${t}`;
+                        const learned = exp.talents.includes(node);
+                        const locked = t > 0 && !exp.talents.includes(`${b}:${t - 1}`);
+                        return (
+                          <button key={node} disabled={learned || locked || x.me.talentPointsUsed >= x.me.talentPoints}
+                            aria-label={`Learn talent ${name}`}
+                            onClick={() => act({ action: "learn_talent", targetId: node })}
+                            className={`rounded-xl px-2 py-2.5 text-xs font-bold ${learned ? "bg-amber-400 text-black" : "bg-white/12"} disabled:opacity-45`}>
+                            {learned ? "★ " : ""}{name}
+                            <span className="block font-semibold opacity-70">
+                              {b === 0 ? "+3% defence, +10% shield" : b === 1 ? "+3% damage, +1% crit" : "+8% heal, +2% yield/XP"}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ))}
+                </div>
+                <p className="mt-2 text-xs text-white/60">
+                  Abilities: {myClass.abilities.map((a) => `${a.icon} ${a.name} — ${a.desc} (${a.energy} energy, ${a.cooldownTurns}-turn cooldown)`).join(" ")}
+                  {" "}Alternate basic attacks and abilities to build combo; at ×3 your next basic attack is a +50% finisher.
+                </p>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {tab === "companions" && (
+        <div className="flex flex-col gap-3">
+          <div className="ck-card rounded-2xl p-3.5 text-sm">
+            <p className="font-serif font-bold text-amber-200">
+              Companion: {exp.companion.name || ch.pet} · level {x.me.companionLevel}
+            </p>
+            <ProgressBar value={exp.companion.xp} max={x.me.companionXpNext} />
+            <p className="mt-1 text-xs text-white/65">
+              {exp.companion.xp} XP · fed {exp.companion.fed} times. Bond grants up to +4% gather yield and +3% damage.
+              Companions also gain XP as you gather and battle. Change pet kind in the Character panel.
+            </p>
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {Object.entries(xcat.companionFood).map(([food, xp]) => (
+                <button key={food} disabled={(ch.inventory[food] ?? 0) < 1}
+                  aria-label={`Feed companion ${cat.items[food]?.name ?? food}`}
+                  onClick={() => act({ action: "feed_companion", item: food })}
+                  className="rounded-full bg-white/15 px-3 py-1.5 text-xs font-bold disabled:opacity-35">
+                  Feed {cat.items[food]?.icon} {cat.items[food]?.name ?? food} ×{ch.inventory[food] ?? 0} (+{xp} XP)
+                </button>
+              ))}
+            </div>
+            <div className="mt-3 flex gap-2">
+              <input aria-label="Companion name" className={inputCls} placeholder="Companion name"
+                value={companionName} onChange={(e) => setCompanionName(e.target.value)} {...FIELDS.expansionAction.note} />
+              <button className="shrink-0 rounded-full bg-[#1e8a4c] px-4 font-bold"
+                onClick={() => act({ action: "rename_companion", note: companionName })}>Rename</button>
+            </div>
+          </div>
+          <div className="ck-card rounded-2xl p-3.5 text-sm">
+            <p className="font-serif font-bold text-amber-200">Mount · level {x.me.mountLevel} {exp.mount.riding ? "· riding" : ""}</p>
+            <p className="mt-1 text-xs text-white/65">
+              {exp.mount.xp} XP · fed {exp.mount.fed} times. At mount level 5+, travel costs no energy while riding.
+              {ch.equipment.mount ? ` Equipped: ${cat.items[ch.equipment.mount]?.name}.` : " Equip a mount item or own a mount appearance to ride."}
+            </p>
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              <button className="rounded-full bg-[#d63a2f] px-4 py-1.5 text-xs font-bold"
+                onClick={() => act({ action: "toggle_mount" })}>{exp.mount.riding ? "Dismount" : "Mount up"}</button>
+              {Object.entries(xcat.mountFood).map(([food, xp]) => (
+                <button key={food} disabled={(ch.inventory[food] ?? 0) < 1}
+                  aria-label={`Feed mount ${cat.items[food]?.name ?? food}`}
+                  onClick={() => act({ action: "feed_mount", item: food })}
+                  className="rounded-full bg-white/15 px-3 py-1.5 text-xs font-bold disabled:opacity-35">
+                  Feed {cat.items[food]?.icon} {cat.items[food]?.name ?? food} ×{ch.inventory[food] ?? 0} (+{xp} XP)
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="ck-card rounded-2xl p-3.5 text-sm">
+            <p className="font-serif font-bold text-amber-200">Cosmetic collections</p>
+            <p className="mt-1 text-white/75">
+              Owned cosmetics: {ch.cosmetics.length}. Rare 2.0 pieces are earned: Mythic Champion outfit
+              (Mythic dungeon), Sanctuary Dragon mount (raid boss), Weekly Champion theme (competition),
+              Guild Hall Banner (HQ level 2), Frost Whelp companion (Dragon Sanctum).
+            </p>
+            <button className="mt-2 rounded-full bg-white/15 px-4 py-2 text-sm font-bold" onClick={() => setPanel("cosmetics")}>
+              Open cosmetic collection
+            </button>
+          </div>
+        </div>
+      )}
+
+      {tab === "titles" && (
+        <div className="flex flex-col gap-3">
+          <div className="ck-card rounded-2xl p-3.5 text-sm">
+            <p className="font-serif font-bold text-amber-200">Advanced appearance</p>
+            <div className="mt-2 grid gap-2 sm:grid-cols-2">
+              <label className="text-xs font-bold text-white/70">Skin tone
+                <span className="mt-1 flex gap-1.5">
+                  {xcat.skinTones.map((tone) => (
+                    <button key={tone} aria-label={`Skin tone ${tone}`}
+                      onClick={() => act({ action: "set_appearance", skin: tone })}
+                      className={`h-8 w-8 rounded-full border-2 ${exp.appearance.skin === tone ? "border-amber-300" : "border-white/25"}`}
+                      style={{ background: tone }} />
+                  ))}
+                </span>
+              </label>
+              <label className="text-xs font-bold text-white/70">Hair style
+                <select aria-label="Hair style" className={inputCls} value={exp.appearance.hairStyle}
+                  onChange={(e) => act({ action: "set_appearance", hairStyle: e.target.value })}>
+                  {xcat.hairStyles.map((h) => <option key={h} value={h}>{h}</option>)}
+                </select>
+              </label>
+              <label className="text-xs font-bold text-white/70">Accessory
+                <select aria-label="Accessory" className={inputCls} value={exp.appearance.accessory}
+                  onChange={(e) => act({ action: "set_appearance", accessory: e.target.value })}>
+                  {xcat.accessories.map((a) => <option key={a} value={a}>{a.replace("_", " ")}</option>)}
+                </select>
+              </label>
+              <label className="text-xs font-bold text-white/70">Aura (Aurora Lv 36 · Celestial Lv 72)
+                <select aria-label="Aura" className={inputCls} value={exp.appearance.aura}
+                  onChange={(e) => act({ action: "set_appearance", aura: e.target.value })}>
+                  {xcat.auras.map((a) => <option key={a} value={a}>{a}</option>)}
+                </select>
+              </label>
+              <label className="text-xs font-bold text-white/70">Cape colour
+                <select aria-label="Cape colour" className={inputCls} value={exp.appearance.cape}
+                  onChange={(e) => act({ action: "set_appearance", cape: e.target.value })}>
+                  {xcat.capeColors.map((c) => <option key={c} value={c}>{c}</option>)}
+                </select>
+              </label>
+            </div>
+            <p className="mt-2 text-xs text-white/55">Outfit colour, hair colour and pet kind stay in the Character panel; equipment appearances in Equipment.</p>
+          </div>
+          <div className="ck-card rounded-2xl p-3.5 text-sm">
+            <p className="font-serif font-bold text-amber-200">Titles ({x.me.titlesEarned.length}/{xcat.titles.length} earned)</p>
+            <div className="mt-2 flex flex-col gap-1.5">
+              {xcat.titles.map((t) => {
+                const earned = x.me.titlesEarned.includes(t.id);
+                return (
+                  <div key={t.id} className={`flex items-center gap-2 rounded-xl px-3 py-2 ${earned ? "bg-white/10" : "bg-black/25 text-white/55"}`}>
+                    <span aria-hidden>{t.icon}</span>
+                    <span className="min-w-0 flex-1">
+                      <b>{t.name}</b>
+                      <span className="block text-xs opacity-75">{t.desc}</span>
+                    </span>
+                    <button disabled={!earned} aria-label={`Equip title ${t.name}`}
+                      onClick={() => act({ action: "equip_title", targetId: exp.titleId === t.id ? undefined : t.id })}
+                      className="shrink-0 rounded-full bg-white/15 px-3 py-1.5 text-xs font-bold disabled:opacity-35">
+                      {exp.titleId === t.id ? "Equipped — tap to remove" : earned ? "Equip" : "Locked"}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {tab === "dungeons" && (
+        <div className="flex flex-col gap-3">
+          <div className="ck-card flex flex-wrap items-center gap-2 rounded-2xl p-3.5 text-sm">
+            <span className="font-serif font-bold text-amber-200">Difficulty</span>
+            {xcat.difficulties.map((d) => (
+              <button key={d.id} aria-pressed={difficulty === d.id} onClick={() => setDifficulty(d.id)}
+                className={`ck-tab rounded-full px-3.5 py-1.5 text-sm font-bold ${difficulty === d.id ? "ck-tab-active" : "bg-white/10"}`}>
+                {d.name}{d.minTotalLevel ? ` · Lv ${d.minTotalLevel}` : ""}
+              </button>
+            ))}
+            <span className="w-full text-xs text-white/60">
+              {xcat.difficulties.find((d) => d.id === difficulty)?.desc} Weekly challenge: {x.me.weeklyDungeon.dungeonName} on {x.me.weeklyDungeon.difficulty}
+              {x.me.weeklyDungeon.claimed ? " (claimed ✓)" : ` (+${x.me.weeklyDungeon.rewardGold} SNOW GOLD on clear)`}.
+            </span>
+          </div>
+          {x.dungeonRuns.length > 0 && (
+            <div className="ck-card rounded-2xl p-3.5 text-sm">
+              <p className="font-serif font-bold text-amber-200">Active party/guild runs</p>
+              {x.dungeonRuns.map((r) => (
+                <div key={r.id} className="mt-2 rounded-xl bg-black/25 p-3">
+                  <p className="font-bold">{r.dungeonName} ({r.difficulty}) · stage {r.stage + 1}/{r.stagesTotal}: {r.stageName}</p>
+                  <ProgressBar value={r.hp} max={r.maxHp} color="bg-red-500" />
+                  <p className="mt-1 text-xs text-white/65">
+                    Shared HP {r.hp}/{r.maxHp} · {r.members.map((m) => `${m.name} ${m.damage}`).join(" · ")}
+                  </p>
+                  <div className="mt-2 flex gap-2">
+                    {!r.joined && (
+                      <button className="rounded-full bg-[#1e8a4c] px-4 py-2 font-bold"
+                        onClick={() => act({ action: "run_join", targetId: r.id })}>Join run</button>
+                    )}
+                    {r.joined && (
+                      <button className="ck-btn-primary rounded-full px-4 py-2 font-black"
+                        onClick={() => act({ action: "run_attack", targetId: r.id })}>Attack {r.stageName}</button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+          {xcat.dungeons.map((d) => {
+            const world = cat.worlds.find((w) => w.id === d.world);
+            const here = ch.world === d.world;
+            const cd = exp.dungeonCooldowns[d.id] ?? 0;
+            const onCooldown = Date.now() < cd;
+            const inRun = exp.dungeonRun?.dungeonId === d.id;
+            return (
+              <div key={d.id} className="ck-card rounded-2xl p-3.5 text-sm">
+                <p className="font-serif text-base font-bold">{d.icon} {d.name}
+                  <span className="ml-2 rounded-full bg-white/15 px-2 py-0.5 text-[11px] font-black uppercase">{d.mode}</span>
+                </p>
+                <p className="text-white/75">{d.desc}</p>
+                <p className="mt-1 text-xs text-white/60">
+                  {world?.name} · total level {d.minTotalLevel}+ · stages: {d.stages.map((id) => cat.monsters.find((m) => m.id === id)?.name ?? id).join(" → ")}
+                  <br />Mechanic: {d.mechanic}
+                  <br />Clear loot ({difficulty}): {Math.round(d.baseGold * (xcat.difficulties.find((dd) => dd.id === difficulty)?.rewardMult ?? 1))} SNOW GOLD pool
+                  + {cat.items[d.rewardItem]?.icon} {cat.items[d.rewardItem]?.name} for qualifiers.
+                  {onCooldown ? ` Cooldown ~${Math.ceil((cd - Date.now()) / 3600_000)}h.` : ""}
+                </p>
+                <div className="mt-2 flex flex-wrap gap-2">
+                  {!here && (
+                    <button className="rounded-full bg-white/15 px-4 py-2 font-bold" onClick={() => setPanel("map")}>
+                      Travel via World Map ({world?.name})
+                    </button>
+                  )}
+                  {here && d.mode === "solo" && !inRun && (
+                    <button disabled={onCooldown || !!exp.dungeonRun}
+                      aria-label={`Enter ${d.name} on ${difficulty}`}
+                      onClick={() => { act({ action: "dungeon_start", targetId: d.id, difficulty }); setPanel(null); }}
+                      className="rounded-full bg-[#d63a2f] px-4 py-2 font-black disabled:opacity-40">
+                      Enter ({difficulty})
+                    </button>
+                  )}
+                  {here && d.mode === "solo" && inRun && (
+                    <>
+                      <button className="rounded-full bg-[#d63a2f] px-4 py-2 font-black"
+                        onClick={() => { act({ action: "dungeon_continue", targetId: d.id }); setPanel(null); }}>
+                        Continue stage {(exp.dungeonRun?.stage ?? 0) + 1}/{d.stages.length}
+                      </button>
+                      <button className={smallBtn} onClick={() => act({ action: "dungeon_abandon" })}>Abandon</button>
+                    </>
+                  )}
+                  {here && d.mode !== "solo" && (
+                    <button aria-label={`Create ${d.name} run on ${difficulty}`}
+                      onClick={() => act({ action: "run_create", targetId: d.id, difficulty })}
+                      className="rounded-full bg-[#7c3aed] px-4 py-2 font-black">
+                      Create {d.mode} run ({difficulty})
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+          <p className="text-xs text-white/55">
+            Fair loot: party/guild gold pools split by damage share; heroes dealing 10%+ of total damage
+            qualify for the reward item. Dungeon achievements and the Mythic cosmetic are in Achievements/Companions.
+          </p>
+        </div>
+      )}
+
+      {tab === "social" && (
+        <div className="flex flex-col gap-3">
+          <div className="ck-card rounded-2xl p-3.5 text-sm">
+            <p className="font-serif font-bold text-amber-200">Party finder</p>
+            <div className="mt-2 flex flex-wrap gap-2">
+              <select aria-label="Party activity" className={`${inputCls} w-auto flex-1`} value={activity}
+                onChange={(e) => setActivity(e.target.value)}>
+                {xcat.partyActivities.map((a) => <option key={a} value={a}>{a}</option>)}
+              </select>
+              <button className="rounded-full bg-[#1e8a4c] px-4 font-bold"
+                onClick={() => act({ action: "party_list", note: activity })}>List me</button>
+              <button className={smallBtn} onClick={() => act({ action: "party_unlist" })}>Unlist</button>
+            </div>
+            <div className="mt-2 flex flex-col gap-1.5">
+              {x.partyListings.length === 0 && <p className="text-white/60">No heroes listed right now — list yourself and they will come.</p>}
+              {x.partyListings.map((l) => (
+                <div key={l.accountId} className="flex items-center gap-2 rounded-xl bg-black/25 px-3 py-2">
+                  <span className="min-w-0 flex-1">
+                    <b>{l.name}</b> · total Lv {l.totalLevel}
+                    {l.classId ? ` · ${xcat.classes.find((c) => c.id === l.classId)?.name}` : ""}
+                    <span className="block text-xs text-white/65">{l.activity}</span>
+                  </span>
+                  {!l.mine && (
+                    <button className="shrink-0 rounded-full bg-white/15 px-3 py-1.5 text-xs font-bold"
+                      aria-label={`Join party with ${l.name}`}
+                      onClick={() => act({ action: "party_join", targetId: String(l.accountId) })}>
+                      Join party
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="ck-card rounded-2xl p-3.5 text-sm">
+            <p className="font-serif font-bold text-amber-200">Direct player trading</p>
+            <p className="mt-1 text-xs text-white/60">
+              Dual confirmation, both sides re-validated at execution, 2% tax on gold exchanged (burned).
+              Offers expire in 1 hour. Blocked heroes cannot trade.
+            </p>
+            {x.trades.map((t) => (
+              <div key={t.id} className="mt-2 rounded-xl bg-black/25 p-3">
+                <p>
+                  <b>{t.fromName}</b> gives {t.giveItem ? `${t.giveQty}× ${cat.items[t.giveItem]?.name}` : ""}{t.giveItem && t.giveGold ? " + " : ""}{t.giveGold ? `${t.giveGold} SNOW GOLD` : ""}
+                  {" "}for {t.wantItem ? `${t.wantQty}× ${cat.items[t.wantItem]?.name}` : ""}{t.wantItem && t.wantGold ? " + " : ""}{t.wantGold ? `${t.wantGold} SNOW GOLD` : ""}
+                  {" "}from <b>{t.toName}</b>
+                </p>
+                <div className="mt-2 flex gap-2">
+                  {!t.mine && (
+                    <button className="rounded-full bg-[#1e8a4c] px-4 py-1.5 font-bold"
+                      onClick={() => act({ action: "trade_confirm", targetId: t.id })}>Confirm trade</button>
+                  )}
+                  <button className={smallBtn} onClick={() => act({ action: "trade_cancel", targetId: t.id })}>Cancel</button>
+                </div>
+              </div>
+            ))}
+            <div className="mt-3 grid gap-2 sm:grid-cols-2">
+              <input aria-label="Trade partner hero name" className={inputCls} placeholder="Partner hero name"
+                value={tradeTo} onChange={(e) => setTradeTo(e.target.value)} {...FIELDS.expansionAction.toName} />
+              <select aria-label="Item you give" className={inputCls} value={giveItem} onChange={(e) => setGiveItem(e.target.value)}>
+                <option value="">Give: no item</option>
+                {Object.entries(ch.inventory).filter(([, q]) => q > 0).map(([id, q]) => (
+                  <option key={id} value={id}>Give {cat.items[id]?.name ?? id} (have {q})</option>
+                ))}
+              </select>
+              <label className="text-xs font-bold text-white/70">Give qty
+                <input aria-label="Give quantity" className={inputCls} {...FIELDS.expansionAction.qty}
+                  value={giveQty} onChange={(e) => setGiveQty(Math.max(1, Number(e.target.value) || 1))} />
+              </label>
+              <label className="text-xs font-bold text-white/70">Give SNOW GOLD
+                <input aria-label="Give gold" className={inputCls} {...FIELDS.expansionAction.gold}
+                  value={giveGold} onChange={(e) => setGiveGold(Math.max(0, Number(e.target.value) || 0))} />
+              </label>
+              <select aria-label="Item you want" className={inputCls} value={wantItem} onChange={(e) => setWantItem(e.target.value)}>
+                <option value="">Want: no item</option>
+                {Object.values(cat.items).map((i) => <option key={i.id} value={i.id}>Want {i.name}</option>)}
+              </select>
+              <label className="text-xs font-bold text-white/70">Want qty
+                <input aria-label="Want quantity" className={inputCls} {...FIELDS.expansionAction.wantQty}
+                  value={wantQty} onChange={(e) => setWantQty(Math.max(1, Number(e.target.value) || 1))} />
+              </label>
+              <label className="text-xs font-bold text-white/70">Want SNOW GOLD
+                <input aria-label="Want gold" className={inputCls} {...FIELDS.expansionAction.wantGold}
+                  value={wantGold} onChange={(e) => setWantGold(Math.max(0, Number(e.target.value) || 0))} />
+              </label>
+            </div>
+            <button className="mt-2 w-full rounded-full bg-[#d63a2f] py-2.5 font-black"
+              onClick={() => act({ action: "trade_create", toName: tradeTo, item: giveItem || undefined,
+                qty: giveQty, gold: giveGold, wantItem: wantItem || undefined, wantQty, wantGold })}>
+              Send trade offer
+            </button>
+          </div>
+
+          <div className="ck-card rounded-2xl p-3.5 text-sm">
+            <p className="font-serif font-bold text-amber-200">Guild progression & headquarters</p>
+            {x.guild ? (
+              <>
+                <p className="mt-1 text-white/75">
+                  {x.guild.name} · guild level {x.guild.level} · {x.guild.members} member(s) · HQ level {x.guild.hqLevel}
+                  {x.guild.nextHqTier ? ` · next: ${x.guild.nextHqTier.name} (${x.guild.hqContributedGold}/${x.guild.nextHqTier.cost} SNOW GOLD) — ${x.guild.nextHqTier.perk}` : " · HQ complete"}
+                </p>
+                <div className="mt-2 flex gap-2">
+                  <input aria-label="Guild HQ contribution gold" className={inputCls} {...FIELDS.expansionAction.gold}
+                    value={hqAmount} onChange={(e) => setHqAmount(Math.max(10, Number(e.target.value) || 10))} />
+                  <button className="shrink-0 rounded-full bg-[#1e8a4c] px-4 font-bold"
+                    onClick={() => act({ action: "guild_hq_contribute", gold: hqAmount })}>Contribute</button>
+                </div>
+                <div className="mt-3 rounded-xl bg-black/25 p-3">
+                  <p className="font-bold">Weekly guild mission: {x.guild.mission.name}</p>
+                  <p className="text-xs text-white/65">{x.guild.mission.desc} Reward {x.guild.mission.rewardGold} SNOW GOLD
+                    {x.guild.mission.hqBonusPct ? ` (incl. +${x.guild.mission.hqBonusPct}% HQ bonus)` : ""}.
+                    Contribute {x.guild.mission.minContribution}+ yourself to claim.</p>
+                  <ProgressBar value={x.guild.mission.progress} max={x.guild.mission.target} />
+                  <p className="mt-1 text-xs text-white/65">
+                    Progress {x.guild.mission.progress}/{x.guild.mission.target} · you {x.guild.mission.myContribution}
+                    {" "}· {x.guild.mission.contributions.map((c) => `${c.name} ${c.amount}`).join(" · ")}
+                  </p>
+                  <button disabled={!x.guild.mission.complete || x.guild.mission.claimed}
+                    className="mt-2 rounded-full bg-amber-400 px-4 py-2 font-black text-black disabled:opacity-40"
+                    onClick={() => act({ action: "guild_mission_claim" })}>
+                    {x.guild.mission.claimed ? "Mission reward claimed ✓" : "Claim mission reward"}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <p className="mt-1 text-white/70">Join or found a guild in the People panel to build a headquarters and run weekly guild missions.</p>
+            )}
+          </div>
+
+          <div className="ck-card rounded-2xl p-3.5 text-sm">
+            <p className="font-serif font-bold text-amber-200">Friend activity</p>
+            {x.activity.length === 0
+              ? <p className="mt-1 text-white/60">No recent activity from you or your friends yet — clear a dungeon or choose a class.</p>
+              : x.activity.map((a, i) => (
+                <p key={i} className="mt-1 text-white/75">
+                  <b>{a.name}</b> {a.text} <span className="text-xs text-white/45">{new Date(a.at).toLocaleDateString()}</span>
+                </p>
+              ))}
+          </div>
+        </div>
+      )}
+
+      {tab === "endgame" && (
+        <div className="flex flex-col gap-3">
+          <div className="ck-card rounded-2xl p-3.5 text-sm">
+            <p className="font-serif font-bold text-amber-200">Rotating seasonal challenges</p>
+            {xcat.seasonalChallenges.map((s) => (
+              <p key={s.id} className="mt-1.5 text-white/75">
+                <b>{s.name}</b> — {s.desc} <span className="text-amber-200">{s.reward}</span>
+              </p>
+            ))}
+            <p className="mt-2 text-xs text-white/60">
+              Seasonal raid bosses: Ancient Frost Dragon (Frozen Dragon Sanctuary, Lv 64) and Celestial Warden
+              (Celestial Ice Palace, Lv 72) — shared-HP encounters on the World Map, loot by damage share.
+            </p>
+            <button className="mt-2 rounded-full bg-white/15 px-4 py-2 font-bold" onClick={() => setPanel("map")}>Open World Map</button>
+          </div>
+          <div className="ck-card rounded-2xl p-3.5 text-sm">
+            <p className="font-serif font-bold text-amber-200">Weekly community competition</p>
+            {x.competition ? (
+              <>
+                <p className="mt-1 text-white/75"><b>{x.competition.name}</b> ({x.competition.week}) — {x.competition.desc}
+                  Winner claims 500 SNOW GOLD + Weekly Champion theme next week.</p>
+                {!x.competition.joined && (
+                  <button className="mt-2 rounded-full bg-[#1e8a4c] px-4 py-2 font-bold"
+                    onClick={() => act({ action: "competition_join" })}>Enter competition</button>
+                )}
+                <div className="mt-2 flex flex-col gap-1">
+                  {x.competition.standings.length === 0 && <p className="text-white/60">No entrants yet this week.</p>}
+                  {x.competition.standings.map((s, i) => (
+                    <p key={s.accountId} className={s.isYou ? "font-bold text-amber-200" : "text-white/75"}>
+                      {i + 1}. {s.name} — {s.progress}{s.isYou ? " (you)" : ""}
+                    </p>
+                  ))}
+                </div>
+                {x.competition.previous?.iWon && !x.competition.previous.claimed && (
+                  <button className="mt-2 rounded-full bg-amber-400 px-4 py-2 font-black text-black"
+                    onClick={() => act({ action: "competition_claim" })}>
+                    Claim last week's champion prize
+                  </button>
+                )}
+              </>
+            ) : <p className="mt-1 text-white/60">Competition loading…</p>}
+          </div>
+          <div className="ck-card rounded-2xl p-3.5 text-sm">
+            <p className="font-serif font-bold text-amber-200">Mastery (long-term progression)</p>
+            <p className="mt-1 text-white/75">
+              Mastery tier {x.me.masteryTier} · claimed {x.me.masteryClaimed}. Tiers grow with total level past 60
+              and every 5 dungeon clears; each tier pays {x.me.masteryRewardGold}×tier SNOW GOLD.
+            </p>
+            <button disabled={x.me.masteryClaimed >= x.me.masteryTier}
+              className="mt-2 rounded-full bg-amber-400 px-4 py-2 font-black text-black disabled:opacity-40"
+              onClick={() => act({ action: "claim_mastery" })}>
+              Claim mastery reward
+            </button>
+          </div>
+          {([
+            ["Dungeon clears", x.leaderboards.dungeon],
+            ["Companion level", x.leaderboards.companion],
+            ["Mastery tier", x.leaderboards.mastery],
+          ] as const).map(([label, rows]) => (
+            <div key={label} className="ck-card rounded-2xl p-3.5 text-sm">
+              <p className="font-serif font-bold text-amber-200">Leaderboard · {label}</p>
+              {rows.length === 0 ? <p className="mt-1 text-white/60">No heroes yet.</p>
+                : rows.map((r, i) => (
+                  <p key={String(r.accountId)} className={r.isYou ? "mt-1 font-bold text-amber-200" : "mt-1 text-white/75"}>
+                    {i + 1}. {r.name}{r.classId ? ` · ${xcat.classes.find((c) => c.id === r.classId)?.name}` : ""} — {r.value}{r.isYou ? " (you)" : ""}
+                  </p>
+                ))}
+            </div>
+          ))}
+          <div className="ck-card rounded-2xl p-3.5 text-sm">
+            <p className="font-serif font-bold text-amber-200">High-level crafting</p>
+            <p className="mt-1 text-white/75">
+              New materials from the eight worlds feed six endgame recipes: Aurora Longbow, Prism Pickaxe,
+              Temple Guardian Robe, Dragonheart Armor, Celestial Blade and Celestial Sleigh (workshop bench required).
+            </p>
+            <button className="mt-2 rounded-full bg-white/15 px-4 py-2 font-bold" onClick={() => setPanel("craft")}>Open Crafting</button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
 
 function MorePanel(props: PanelProps) {
   const { ch, setPanel } = props;

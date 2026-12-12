@@ -1,3 +1,12 @@
+# Christmas Kingdom 2.0 expansion (Beta 0.12.0, 2026-12-12)
+
+- No schema migration and no player-data rewrite: the verified-backup gate is still pending, so 2.0 state lives in character JSON (`expansion`: class, specialization, talents, appearance, companion/mount progress, title, dungeon run/cooldowns/mastery) and bounded, pruned settings JSON (`expansion_state_v1`: trades, party-finder listings, party/guild dungeon runs, guild HQ, weekly competition, friend activity).
+- Legacy heroes normalize with empty expansion state; nothing is invented or reset. First class/specialization choices are free.
+- All SNOW GOLD movement goes through the existing ledger helper (class/spec/respec, dungeon loot shares, mastery, competition, guild missions/HQ, trades with 2% tax burned).
+- Content is original catalog data in `server/src/expansion.ts` merged into existing catalogs: 14 worlds, 54 zones, 80 nodes, 42 monsters, 156 quests, 75 items, 6 classes, 7 dungeons, 6 co-op bosses. Art is original procedural canvas/SVG; no external assets or paid services.
+- Invite-only beta, disabled payments and verified $0 real-money revenue are unchanged. Premium/membership/season content stays cosmetic/social/convenience only.
+- QA: TypeScript clean (server + client), catalog integrity checks pass, production build passes, audit clean on desktop/phone. Authenticated 2.0 flows await owner playtest. Reports: CHRISTMAS-KINGDOM-2-0-PLAN.md, WORLD-EXPANSION-REPORT.md, CHARACTER-SYSTEM-REPORT.md, COMBAT-AND-DUNGEON-REPORT.md, ENDGAME-REPORT.md, PERFORMANCE-QA-REPORT.md.
+
 # Data Plan — Live Operations & Game Management (2026-12-12)
 NO schema migration (verified admin backup still pending owner Super Admin
 action), invite-only beta unchanged, payments disabled, revenue $0. New state

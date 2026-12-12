@@ -416,7 +416,7 @@ export function socialDraftText(kind: string, f: DraftFacts): string {
     case "weekly_update":
       return `🎄 Christmas Kingdom weekly update: ${f.newAccounts7d} new hero${f.newAccounts7d === 1 ? "" : "es"} joined this week, ${f.active7d} heroes were active, and ${f.guilds} guild${f.guilds === 1 ? "" : "s"} are flying their banners. This week's challenges: ${f.weeklyChallengeNames.join(" · ")}. ${invite} Free to play, cosmetic-only store, no pay-to-win.`;
     case "event_spotlight":
-      return `✨ Event spotlight in Christmas Kingdom: ${f.topEventName ?? "seasonal events are live across all six regions"}. Gather, craft, quest and celebrate with real heroes — daily gifts, weekly challenges and guild missions included. ${invite}`;
+      return `✨ Event spotlight in Christmas Kingdom: ${f.topEventName ?? "seasonal events are live across all fourteen worlds"}. Gather, craft, quest and celebrate with real heroes — daily gifts, weekly challenges and guild missions included. ${invite}`;
     case "boss_call":
       return `🐉 ${f.bossName ?? "A cooperative boss"} awaits in Christmas Kingdom. Party up, bring your best gear, and earn SNOW GOLD together — fair caps, no gambling, no pay-to-win. ${invite}`;
     case "invite_wave":

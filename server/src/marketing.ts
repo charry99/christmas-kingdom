@@ -150,7 +150,7 @@ const POST = (
 
 export const CONTENT_LIBRARY: ContentItem[] = [
   POST(1, "x", "The gates are warming up",
-    "Christmas Kingdom: Eternal Winter is a living Christmas fantasy MMORPG in your browser — six regions, nine skills, guilds and co-op bosses. We're in invite-only beta while we harden the game. Request an invite and come see the snow. 🎄",
+    "Christmas Kingdom: Eternal Winter is a living Christmas fantasy MMORPG in your browser — fourteen worlds, nine skills, six classes, guilds and co-op bosses. We're in invite-only beta while we harden the game. Request an invite and come see the snow. 🎄",
     "Real screenshot: Christmas Village festival square with the hero + pet visible."),
   POST(2, "instagram", "Welcome to Christmas Village",
     "Market stalls, the festival square, guild headquarters and falling snow — this is where every hero starts. Christmas Kingdom is free to play in your browser, currently invite-only beta. Link in bio to request an invite.",
@@ -185,8 +185,8 @@ export const CONTENT_LIBRARY: ContentItem[] = [
   POST(12, "discord", "Weekly challenges are live",
     "This week's challenges are up in Invite & Rewards → Rewards. Progress counts from when you start the week, rewards pay once, and the guild mission is shared. Post your completions in #events.",
     "Screenshot of the real weekly challenge list for the current week."),
-  POST(13, "x", "132 quests and counting",
-    "Quest lines across six regions and nine skills, with a guided tutorial from your first login. Starter goals first, Frozen Mines at total level 12, Ice Kingdom at 20.",
+  POST(13, "x", "156 quests and counting",
+    "Quest lines across fourteen worlds and nine skills, with a guided tutorial from your first login. Starter goals first, Frozen Mines at total level 12, Ice Kingdom at 20.",
     "Real screenshot: Quest Journal with tracked quests."),
   POST(14, "instagram", "Frozen Mines",
     "Five mining levels down to the Aurora Heart. Ore, crystals and the Deep Wraith co-op boss in the dark. Unlocks at total level 12 — bring a pickaxe and friends.",
@@ -216,7 +216,7 @@ export const CONTENT_LIBRARY: ContentItem[] = [
     "Penguin, fox, reindeer, owl or cat — your companion follows you through every region. Cosmetics change how you look, never how hard you hit.",
     "Real captures: hero with two different pets side by side (same location)."),
   POST(23, "x", "Classes are coming — honestly",
-    "Frost Knight, Arcane Mage, Shadow Ranger, Winter Paladin, Beast Tamer, Crystal Assassin: designed for Premium Phase 3, not playable yet. Today your hero grows through nine skills. We'd rather say it plainly.",
+    "Six classes are playable today: Frost Knight, Aurora Ranger, Starlight Mage, Workshop Engineer, Winter Druid, Snowball Duelist — specializations, abilities and talent trees included. First choice is free.",
     "No class art that implies playability; use the skills panel instead."),
   POST(24, "youtube", "Dev diary: building a fair MMORPG",
     "How we keep Christmas Kingdom fair: server-validated rewards, once-only claims, monthly referral caps, cosmetic-only store, and analytics from verified records only. Full dev update in the description.",
@@ -237,7 +237,7 @@ export const CONTENT_LIBRARY: ContentItem[] = [
     "Away for 14+ days? Your welcome-back gift (150 SNOW GOLD + full energy) waits on login, once per genuine absence. The kingdom kept your hero exactly as you left them.",
     "Real screenshot: welcome-back claim in Invite & Rewards."),
   POST(30, "x", "Launch month, thank you",
-    "Thirty days of kingdom: six regions, nine skills, guilds, bosses and a community that shows up. Beta stays invite-only until we're ready — request an invite, bring a friend with your referral code, and we'll see you in the snow. 🎄",
+    "Thirty days of kingdom: fourteen worlds, nine skills, six classes, guilds, bosses and a community that shows up. Beta stays invite-only until we're ready — request an invite, bring a friend with your referral code, and we'll see you in the snow. 🎄",
     "Real montage of captures used earlier in the month (all genuine gameplay)."),
 ];
 
@@ -265,7 +265,7 @@ CONTENT_LIBRARY.push(
   VIDEO(9, "tiktok", 26, "Snowball duel (30s)",
     "HOOK: 'Free entry. Fair matchmaking. Snowballs.' SHOTS: arena queue → duel rounds → result → daily cap note. VO: 'No entry fees, no gambling — just duels and time trials.' CTA: 'See you in the arena.'"),
   VIDEO(10, "youtube", 29, "Beta honesty check (50s)",
-    "HOOK: 'What is NOT in our game yet.' SHOTS: skills panel (classes planned, not playable) → store (payments disabled) → invite screen. VO: 'Classes come with Premium Phase 3. Payments are off. Beta is invite-only. Everything else you see is playable today.' CTA: 'Request an invite.'"),
+    "HOOK: 'What is NOT in our game yet.' SHOTS: Kingdom 2.0 class panel → store (payments disabled) → invite screen. VO: 'Six classes, fourteen worlds, dungeons and raids are playable today. Payments are off. Beta is invite-only.' CTA: 'Request an invite.'"),
 );
 
 const HIGHLIGHT = (n: number, day: number, title: string, body: string, asset: string): ContentItem => ({

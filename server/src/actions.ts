@@ -50,6 +50,17 @@ import {
   supportStats, timingStats,
   type EventKind, type LiveOpsState, type TicketPriority,
 } from "./liveops";
+import {
+  ACCESSORIES, AURAS, CAPE_COLORS, CLASSES, CLASS_CHANGE_COST, COMPANION_FOOD,
+  DIFFICULTIES, DUNGEONS, GUILD_HQ_TIERS, HAIR_STYLES, MASTERY_REWARD_GOLD,
+  MOUNT_FOOD, PARTY_ACTIVITIES, SEASONAL_CHALLENGES, SKIN_TONES, SPEC_CHANGE_COST,
+  SPEC_UNLOCK_TOTAL_LEVEL, TALENT_RESPEC_COST, TITLES, TRADE_TAX_PCT,
+  abilityById, classById, companionLevel, companionXpForLevel, competitionForWeek,
+  difficultyById, dungeonById, guildLevelFromTotals, guildMissionForWeek,
+  lootShares, masteryTier, parseSharedState, pruneSharedState, talentEffects,
+  talentPointsFor, talentProblem, titleEarned, weeklyDungeonChallenge,
+  type DungeonRun, type ExpansionSharedState, type TradeOffer,
+} from "./expansion";
 
 const result = z.object({
   ok: z.boolean(),
@@ -399,8 +410,16 @@ async function worldConfig(db: Db): Promise<WorldConfig> {
 // required), "open" (public beta), "closed" (no new accounts). The Super
 // Admin switches modes in the command center; public registration never
 // opens by itself.
-export const BETA_VERSION = "Beta 0.11.0 · Live Operations";
+export const BETA_VERSION = "Beta 0.12.0 · Kingdom 2.0";
 export const RELEASE_NOTES = [
+  { version: "Kingdom 2.0 · Beta 0.12.0", date: "2026-12-12", notes: [
+    "Eight new worlds: Frostfall Capital, Enchanted Christmas Forest, Aurora Highlands, Crystal Caverns, Ancient Snow Temple, Winterfall Citadel, Frozen Dragon Sanctuary and Celestial Ice Palace — 24 new areas, enemies, quests, resources and secrets (total level 24–72).",
+    "Six classes with specializations, class abilities, combo combat, enemy attack patterns, boss phases and 9-node talent trees — all earned by playing, never sold.",
+    "Dungeons: solo, party and guild dungeons on Normal/Heroic/Mythic with fair damage-share loot and a rotating weekly challenge.",
+    "Companions and mounts now progress; advanced appearance (skin, hair style, accessory, aura, cape), titles and mastery tiers.",
+    "Social: guild progression and headquarters, weekly guild missions, direct player trading with dual confirmation, party finder, friend activity and weekly community competitions.",
+    "Endgame: seasonal raid bosses in the new worlds, expanded leaderboards, rare earnable cosmetics and high-level crafting. Existing heroes, progress and SNOW GOLD are untouched; registration stays invite-only and payments stay disabled.",
+  ] },
   { version: "Live Operations · Beta 0.11.0", date: "2026-12-12", notes: [
     "Live Operations command tab: real-time online players and sessions, registrations, server/database health, API response times, error monitoring, economy and revenue/expense overview — all from verified records.",
     "Risk alerts with evidence (abnormal transactions, automated farming, duplicate rewards, marketplace manipulation, referral abuse, suspicious movement, backup health) and staff acknowledgement; no automatic punishment.",
@@ -932,6 +951,7 @@ function discoverZone(st: CharState): string {
   st.discoveredZones.push(zone.id);
   bump(st, "explore_zone");
   bump(st, `explore_${zone.world}`);
+  if (st.discoveredZones.length >= ZONES.length) awardBadge(st, "badge_fourteen_worlds");
   const lvl = gainXp(st, "exploration", 15);
   return ` 🗺️ Discovered ${zone.icon} ${zone.name}! +15 exploration XP.${lvl}`;
 }
@@ -1018,6 +1038,9 @@ function heroSummary(h: HeroInfo, online: Map<number, typeof schema.presence.$in
     hp: h.st.hp, maxHp: h.st.maxHp,
     guild: guildName, online: !!p, isYou: h.accountId === meId,
     member: isMember(h.st.commercial.membership, Date.now()),
+    classId: h.st.expansion.classId,
+    title: TITLES.find((t) => t.id === h.st.expansion.titleId)?.name ?? null,
+    appearance: h.st.expansion.appearance,
     lastSeenAt: p ? p.updatedAt.toISOString() : null,
   };
 }
@@ -1183,6 +1206,185 @@ async function multiplayerState(db: Db, account: Account, duplicate = false) {
   };
 }
 
+// ---- Kingdom 2.0 helpers (no migration: character JSON + settings JSON) ----
+const EXPANSION_SETTING_KEY = "expansion_state_v1";
+async function loadExpansionShared(db: Db): Promise<ExpansionSharedState> {
+  return pruneSharedState(parseSharedState(await getSetting(db, EXPANSION_SETTING_KEY)), Date.now());
+}
+async function saveExpansionShared(db: Db, state: ExpansionSharedState) {
+  await setSetting(db, EXPANSION_SETTING_KEY, JSON.stringify(pruneSharedState(state, Date.now())));
+}
+function pushActivity(state: ExpansionSharedState, accountId: number, name: string, text: string) {
+  state.activity.push({ at: Date.now(), accountId, name, text });
+  state.activity = state.activity.slice(-100);
+}
+function heroFacts(st: CharState) {
+  return {
+    counters: st.counters, totalLevel: totalLevel(st), zones: st.discoveredZones.length,
+    quests: st.doneQuests.length, arenaRating: st.arenaRating,
+  };
+}
+async function ensureCompetition(
+  shared: ExpansionSharedState,
+  parsed: { accountId: number | null; st: CharState }[],
+): Promise<boolean> {
+  const week = isoWeekKey(Date.now());
+  if (shared.competition?.week === week) return false;
+  if (shared.competition && !shared.competition.frozenStandings) {
+    const old = shared.competition;
+    old.frozenStandings = Object.entries(old.entries).map(([id, e]) => {
+      const hero = parsed.find((p) => p.accountId === Number(id));
+      return { accountId: Number(id), name: e.name,
+        progress: Math.max(0, (hero?.st.counters[old.counter] ?? e.baseline) - e.baseline) };
+    }).sort((a, b) => b.progress - a.progress);
+    shared.previousCompetition = old;
+  }
+  const def = competitionForWeek(week);
+  shared.competition = { week, counter: def.counter, entries: {}, frozenStandings: null };
+  return true;
+}
+async function expansionPublicState(
+  db: Db, account: Account, st: CharState,
+  parsed: { accountId: number | null; st: CharState }[],
+) {
+  const shared = await loadExpansionShared(db);
+  let dirty = await ensureCompetition(shared, parsed);
+  const now = Date.now();
+  const week = isoWeekKey(now);
+  const totalLvl = totalLevel(st);
+  const facts = heroFacts(st);
+  const claimRows = await db.select().from(schema.rewardClaims)
+    .where(eq(schema.rewardClaims.accountId, account.id));
+  const claimed = new Set(claimRows.map((r) => r.claimKey));
+  const weekly = weeklyDungeonChallenge(week);
+  const weeklyDungeon = DUNGEONS.find((d) => d.id === weekly.dungeonId);
+  // Guild progression / HQ / mission
+  const myGuild = await guildOf(db, account.id);
+  let guildState: unknown = null;
+  if (myGuild) {
+    const memberRows = await db.select().from(schema.guildMembers)
+      .where(eq(schema.guildMembers.guildId, myGuild.guild.id));
+    const heroes = memberRows.map((m) => parsed.find((p) => p.accountId === m.accountId))
+      .filter((p): p is NonNullable<typeof p> => !!p);
+    const totals = {
+      quests: heroes.reduce((sum, h) => sum + h.st.doneQuests.length, 0),
+      bossWins: heroes.reduce((sum, h) => sum + (h.st.counters.coop_boss_win ?? 0), 0),
+      gathered: heroes.reduce((sum, h) => sum + (h.st.counters.gather_total ?? 0), 0),
+      totalXp: heroes.reduce((sum, h) => sum + Object.values(h.st.skills).reduce((a, b) => a + b, 0), 0),
+    };
+    const hq = shared.guildHq[String(myGuild.guild.id)]
+      ?? { level: 0, contributedGold: 0, missionWeek: "", missionBaselines: {}, missionProgressAtStart: 0 };
+    const mission = guildMissionForWeek(week);
+    if (hq.missionWeek !== week) {
+      hq.missionWeek = week;
+      hq.missionBaselines = Object.fromEntries(heroes
+        .filter((h) => h.accountId !== null)
+        .map((h) => [String(h.accountId), h.st.counters[mission.counter] ?? 0]));
+      hq.missionProgressAtStart = 0;
+      shared.guildHq[String(myGuild.guild.id)] = hq;
+      dirty = true;
+    }
+    const contributions = heroes.map((h) => ({
+      accountId: h.accountId, name: h.st.name,
+      amount: Math.max(0, (h.st.counters[mission.counter] ?? 0)
+        - (hq.missionBaselines[String(h.accountId)] ?? h.st.counters[mission.counter] ?? 0)),
+    })).sort((a, b) => b.amount - a.amount);
+    const progress = contributions.reduce((sum, c) => sum + c.amount, 0);
+    const target = mission.perMember * Math.max(1, memberRows.length);
+    const hqBonusPct = hq.level >= 3 ? 50 : hq.level === 2 ? 25 : hq.level === 1 ? 10 : 0;
+    guildState = {
+      guildId: myGuild.guild.id, name: myGuild.guild.name, members: memberRows.length,
+      level: guildLevelFromTotals(totals), totals,
+      hqLevel: hq.level, hqContributedGold: hq.contributedGold,
+      nextHqTier: GUILD_HQ_TIERS.find((t) => t.level === hq.level + 1) ?? null,
+      mission: {
+        id: mission.id, name: mission.name, desc: mission.desc, counter: mission.counter,
+        week, progress, target, contributions,
+        myContribution: contributions.find((c) => c.accountId === account.id)?.amount ?? 0,
+        minContribution: Math.ceil(mission.perMember / 2),
+        rewardGold: Math.round(mission.rewardGold * (100 + hqBonusPct) / 100),
+        hqBonusPct, claimed: claimed.has(`guild_mission:${week}`),
+        complete: progress >= target,
+      },
+    };
+  }
+  if (dirty) await saveExpansionShared(db, shared);
+  const comp = shared.competition;
+  const compDef = competitionForWeek(week);
+  const standings = comp ? Object.entries(comp.entries).map(([id, e]) => {
+    const hero = parsed.find((p) => p.accountId === Number(id));
+    return { accountId: Number(id), name: e.name,
+      progress: Math.max(0, (hero?.st.counters[comp.counter] ?? e.baseline) - e.baseline),
+      isYou: Number(id) === account.id };
+  }).sort((a, b) => b.progress - a.progress).slice(0, 20) : [];
+  const friendRows = await db.select().from(schema.friendships)
+    .where(and(eq(schema.friendships.status, "accepted"),
+      or(eq(schema.friendships.requesterId, account.id), eq(schema.friendships.addresseeId, account.id))));
+  const friendIds = new Set(friendRows.map((f) => f.requesterId === account.id ? f.addresseeId : f.requesterId));
+  const myParty = await partyOf(db, account.id);
+  const runs = shared.dungeonRuns.filter((r) => r.status === "active"
+    && (r.members.some((m) => m.accountId === account.id)
+      || (r.mode === "party" && myParty && r.partyId === myParty.party.id)
+      || (r.mode === "guild" && myGuild && r.guildId === myGuild.guild.id)));
+  const board = (pick: (h: { st: CharState }) => number) => parsed
+    .filter((p) => p.accountId !== null)
+    .map((p) => ({ accountId: p.accountId, name: p.st.name, value: pick(p),
+      classId: p.st.expansion.classId, isYou: p.accountId === account.id }))
+    .sort((a, b) => b.value - a.value).slice(0, 15);
+  return {
+    me: {
+      talentPoints: talentPointsFor(totalLvl),
+      talentPointsUsed: st.expansion.talents.length,
+      effects: talentEffects(st.expansion, totalLvl),
+      companionLevel: companionLevel(st.expansion.companion.xp),
+      companionXpNext: companionXpForLevel(Math.min(20, companionLevel(st.expansion.companion.xp) + 1)),
+      mountLevel: companionLevel(st.expansion.mount.xp),
+      masteryTier: masteryTier(totalLvl, st.counters),
+      masteryClaimed: st.expansion.masteryClaimed,
+      masteryRewardGold: MASTERY_REWARD_GOLD,
+      titlesEarned: TITLES.filter((t) => titleEarned(t, st.expansion, facts)).map((t) => t.id),
+      weeklyDungeon: {
+        ...weekly, dungeonName: weeklyDungeon?.name ?? weekly.dungeonId,
+        claimed: claimed.has(`weekly_dungeon:${week}`),
+        cleared: (st.counters[`weekly_dungeon_clear:${week}`] ?? 0) > 0,
+      },
+    },
+    partyListings: shared.partyListings.map((l) => ({ ...l, mine: l.accountId === account.id })),
+    trades: shared.trades
+      .filter((t) => t.status === "open" && (t.fromId === account.id || t.toId === account.id))
+      .map((t) => ({ ...t, mine: t.fromId === account.id })),
+    dungeonRuns: runs.map((r) => ({
+      ...r,
+      dungeonName: DUNGEONS.find((d) => d.id === r.dungeonId)?.name ?? r.dungeonId,
+      stageName: MONSTERS.find((m) => m.id === DUNGEONS.find((d) => d.id === r.dungeonId)?.stages[r.stage])?.name ?? "",
+      stagesTotal: DUNGEONS.find((d) => d.id === r.dungeonId)?.stages.length ?? 3,
+      joined: r.members.some((m) => m.accountId === account.id),
+      mine: r.leaderId === account.id,
+    })),
+    guild: guildState,
+    competition: comp ? {
+      week, name: compDef.name, desc: compDef.desc, counter: comp.counter,
+      standings, joined: !!comp.entries[String(account.id)],
+      previous: shared.previousCompetition ? {
+        week: shared.previousCompetition.week,
+        standings: (shared.previousCompetition.frozenStandings ?? []).slice(0, 10),
+        iWon: (shared.previousCompetition.frozenStandings?.[0]?.accountId ?? -1) === account.id
+          && (shared.previousCompetition.frozenStandings?.[0]?.progress ?? 0) > 0,
+        claimed: claimed.has(`competition:${shared.previousCompetition.week}`),
+      } : null,
+    } : null,
+    activity: shared.activity
+      .filter((a) => a.accountId === account.id || friendIds.has(a.accountId))
+      .slice(-30).reverse()
+      .map((a) => ({ ...a, at: new Date(a.at).toISOString(), mine: a.accountId === account.id })),
+    leaderboards: {
+      dungeon: board((h) => h.st.counters.dungeon_clear_total ?? h.st.counters.dungeon_clear ?? 0),
+      companion: board((h) => companionLevel(h.st.expansion.companion.xp)),
+      mastery: board((h) => masteryTier(totalLevel(h.st), h.st.counters)),
+    },
+  };
+}
+
 async function fullState(ctx: Ctx, account: Account | null) {
   const db = ctx.db<typeof schema>();
   const questsAll = await mergedQuests(db);
@@ -1203,6 +1405,15 @@ async function fullState(ctx: Ctx, account: Account | null) {
     expedition: EXPEDITION, dragonTiers: DRAGON_TIERS, snowballTiers: SNOWBALL_TIERS,
     guildTiers: GUILD_TIERS, cosmetics: cosmeticsAll.filter((c) => c.available), badges: EVENT_BADGES,
     communityGoals: COMMUNITY_GOALS, chainPrep: CHAIN_PREP,
+    expansion: {
+      classes: CLASSES, titles: TITLES, dungeons: DUNGEONS, difficulties: DIFFICULTIES,
+      skinTones: SKIN_TONES, hairStyles: HAIR_STYLES, accessories: ACCESSORIES,
+      auras: AURAS, capeColors: CAPE_COLORS, companionFood: COMPANION_FOOD,
+      mountFood: MOUNT_FOOD, partyActivities: PARTY_ACTIVITIES,
+      guildHqTiers: GUILD_HQ_TIERS, seasonalChallenges: SEASONAL_CHALLENGES,
+      specUnlockTotalLevel: SPEC_UNLOCK_TOTAL_LEVEL,
+      costs: { classChange: CLASS_CHANGE_COST, specChange: SPEC_CHANGE_COST, talentRespec: TALENT_RESPEC_COST },
+    },
     commercial: {
       paymentsEnabled: PAYMENTS_ENABLED,
       paymentsNote: PAYMENTS_DISABLED_MESSAGE,
@@ -1220,7 +1431,7 @@ async function fullState(ctx: Ctx, account: Account | null) {
     const acctCount = (await db.select().from(schema.accounts)).length;
     const growthAnon = await loadGrowth(db);
     return {
-      character: null, listings: [], chat: [], settings: {}, catalog,
+      character: null, listings: [], chat: [], settings: {}, catalog, expansion: null,
       account: null, others: [], leaderboard: [], phase5: null, phase6: null, commercial: null,
       launch: publicLaunch(await loadLaunch(db), null),
       growth: {
@@ -1269,6 +1480,9 @@ async function fullState(ctx: Ctx, account: Account | null) {
         equipment: p.st.equipment,
         totalLevel: totalLevel(p.st), combatLevel: levelForXp(p.st.skills.combat ?? 0),
         guild: gm ? guildRows.find((g) => g.id === gm.guildId)?.name ?? null : null,
+        classId: p.st.expansion.classId,
+        title: TITLES.find((t) => t.id === p.st.expansion.titleId)?.name ?? null,
+        appearance: p.st.expansion.appearance,
         online: !!pres,
       };
     });
@@ -1295,6 +1509,11 @@ async function fullState(ctx: Ctx, account: Account | null) {
       deliveries: p.st.counters.delivery_done ?? 0,
       zonesDiscovered: p.st.discoveredZones.length,
       member: isMember(p.st.commercial.membership, Date.now()),
+      classId: p.st.expansion.classId,
+      title: TITLES.find((t) => t.id === p.st.expansion.titleId)?.name ?? null,
+      dungeonClearsTotal: p.st.counters.dungeon_clear_total ?? p.st.counters.dungeon_clear ?? 0,
+      companionLevel: companionLevel(p.st.expansion.companion.xp),
+      masteryTier: masteryTier(totalLevel(p.st), p.st.counters),
       isYou: p.accountId === account.id,
     }))
     .sort((a, b) => b.totalXp - a.totalXp)
@@ -1655,7 +1874,9 @@ async function fullState(ctx: Ctx, account: Account | null) {
           nextUnlocks: [
             ...(totalLvl < 12 ? [{ label: "Frozen Mines unlock", detail: `Total level ${totalLvl}/12`, remaining: 12 - totalLvl }] : []),
             ...(totalLvl < 20 ? [{ label: "Ice Kingdom unlock", detail: `Total level ${totalLvl}/20`, remaining: 20 - totalLvl }] : []),
-            ...(totalLvl >= 20 ? [{ label: "All regions unlocked", detail: "Royal Dungeon, co-op bosses and arena seasons await", remaining: 0 }] : []),
+            ...(totalLvl >= 20 && totalLvl < 24 ? [{ label: "Frostfall Capital unlock", detail: `Total level ${totalLvl}/24 — Kingdom 2.0 begins`, remaining: 24 - totalLvl }] : []),
+            ...(totalLvl >= 24 && totalLvl < 72 ? [{ label: "Celestial Ice Palace unlock", detail: `Total level ${totalLvl}/72 — the endgame palace`, remaining: 72 - totalLvl }] : []),
+            ...(totalLvl >= 72 ? [{ label: "All fourteen worlds unlocked", detail: "Guild raid, mastery tiers and Mythic dungeons await", remaining: 0 }] : []),
           ],
           dailyReady: st.lastDaily !== new Date().toISOString().slice(0, 10),
           dailyStreak: st.dailyStreak,
@@ -1703,6 +1924,7 @@ async function fullState(ctx: Ctx, account: Account | null) {
       })(),
     },
     phase8: { ...(await betaStatus(db)), myTickets },
+    expansion: char ? await expansionPublicState(db, account, char.st, parsed) : null,
     growth,
     launch: publicLaunch(await loadLaunch(db), claimedKeys),
     legacyAvailable: false,
@@ -3184,6 +3406,190 @@ async function adminOverview(
 // Status changes (maintenance, announcement, online count) reflect within
 // the TTL; login itself does not use this path.
 let anonStateCache: { at: number; state: unknown } | null = null;
+// ---- Kingdom 2.0 combat round resolver (shared by attack + class abilities).
+// Enemy patterns: heavy strike every 3rd turn (telegraphed), boss phases
+// enrage below 50% HP and turn desperate below 25%. Combo builds by
+// alternating basic attacks and abilities; at 3+ combo a basic attack is a
+// finisher (+50%) and consumes the combo. Shields absorb incoming damage.
+async function resolveCombatRound(
+  db: Db, account: Account,
+  char: { id: number; version: number; st: CharState },
+  abilityId: string | null,
+): Promise<Outcome> {
+  const st = char.st;
+  if (!st.battle) return { ok: false, message: "You are not in battle." };
+  const m = MONSTERS.find((x) => x.id === st.battle?.monsterId);
+  if (!m) { st.battle = null; await saveChar(db, char); return { ok: false, message: "The monster vanished." }; }
+  const battle = st.battle;
+  battle.turn = (battle.turn ?? 0) + 1;
+  battle.combo = battle.combo ?? 0;
+  battle.shield = battle.shield ?? 0;
+  battle.cooldowns = battle.cooldowns ?? {};
+  const totalLvl = totalLevel(st);
+  const fx = talentEffects(st.expansion, totalLvl);
+  let ability = null as ReturnType<typeof abilityById>;
+  if (abilityId) {
+    ability = abilityById(abilityId);
+    if (!ability) return { ok: false, message: "That ability does not exist." };
+    if (st.expansion.classId !== ability.cls.id) {
+      return { ok: false, message: `${ability.ability.name} belongs to the ${ability.cls.name}. Choose that class in the Kingdom 2.0 panel.` };
+    }
+    if (totalLvl < ability.ability.unlockTotalLevel) {
+      return { ok: false, message: `${ability.ability.name} unlocks at total level ${ability.ability.unlockTotalLevel} (you are ${totalLvl}).` };
+    }
+    if ((battle.cooldowns[abilityId] ?? 0) > battle.turn) {
+      return { ok: false, message: `${ability.ability.name} is ready in ${(battle.cooldowns[abilityId] ?? 0) - battle.turn} turn(s).` };
+    }
+  }
+  const energyCost = ability ? ability.ability.energy : 2;
+  const tired = spendEnergy(st, energyCost);
+  if (tired) return { ok: false, message: tired };
+  const kind = ability ? "ability" : "basic";
+  const alternating = battle.lastKind && battle.lastKind !== kind;
+  battle.combo = alternating ? Math.min(9, battle.combo + 1) : kind === "basic" && battle.combo >= 3 ? battle.combo : 0;
+  battle.lastKind = kind;
+  let msg = "";
+  let dmg = 0;
+  const atk = attackPower(st) * (100 + fx.damagePct) / 100;
+  if (ability && ability.ability.kind === "heal") {
+    const healed = Math.min(st.maxHp - st.hp,
+      Math.round(st.maxHp * ability.ability.power / 100 * (100 + fx.healPct) / 100));
+    st.hp += healed;
+    msg = `${ability.ability.icon} ${ability.ability.name} restores ${healed} HP (HP ${st.hp}/${st.maxHp}).`;
+  } else if (ability && ability.ability.kind === "shield") {
+    const shield = Math.round((10 + atk * ability.ability.power) * (100 + fx.shieldPct) / 100);
+    battle.shield += shield;
+    msg = `${ability.ability.icon} ${ability.ability.name} raises a ${shield}-point shield.`;
+  } else {
+    const finisher = kind === "basic" && battle.combo >= 3;
+    const crit = ability?.ability.kind === "crit"
+      || Math.random() < 0.15 + fx.critPct / 100;
+    const mult = ability ? ability.ability.power : finisher ? 1.5 : 1;
+    dmg = Math.max(1, Math.round(atk * mult * (0.8 + Math.random() * 0.5) * (crit ? 1.8 : 1)));
+    battle.hp -= dmg;
+    msg = ability
+      ? `${ability.ability.icon} ${ability.ability.name} hits ${m.name} for ${dmg}${crit ? " CRITICAL!" : ""}.`
+      : `You hit ${m.name} for ${dmg}${crit ? " CRITICAL!" : ""}${finisher ? " COMBO FINISHER!" : ""}.`;
+    if (finisher) battle.combo = 0;
+    if (battle.combo > 0) msg += ` Combo ×${battle.combo}.`;
+  }
+  if (ability) battle.cooldowns[ability.ability.id] = battle.turn + ability.ability.cooldownTurns;
+  if (battle.hp <= 0) {
+    const wasDungeonRun = st.expansion.dungeonRun;
+    st.battle = null;
+    const gold = m.gold[0] + Math.floor(Math.random() * (m.gold[1] - m.gold[0] + 1));
+    bump(st, m.counter);
+    if (m.counter !== "kill_monster") bump(st, "kill_monster");
+    st.expansion.companion.xp += 3;
+    msg += ` 🏆 Victory! +${m.xp} combat XP, +${gold} SNOW GOLD.`;
+    if (Math.random() < m.lootChance) { give(st, m.loot); msg += ` Loot: ${ITEMS[m.loot]?.icon} ${ITEMS[m.loot]?.name}.`; }
+    if (Math.random() < 0.12) { give(st, "hot_cocoa"); msg += " Extra drop: ☕ Hot Cocoa."; }
+    msg += gainXp(st, "combat", m.xp);
+    await gainGold(db, account.id, char.id, st, gold, `Defeated ${m.name}`);
+    await audit(db, account.id, "victory", m.name);
+    // Legacy royal dungeon progression (unchanged rewards).
+    if (st.dungeon && DUNGEON_STAGES[st.dungeon.stage] === m.id) {
+      st.dungeon.stage += 1;
+      if (st.dungeon.stage >= DUNGEON_STAGES.length) {
+        st.dungeon = null;
+        st.dungeonCooldownUntil = Date.now() + 4 * 3600_000;
+        bump(st, "dungeon_clear");
+        bump(st, "dungeon_clear_total");
+        msg += " 🗝️ DUNGEON CLEARED! +300 SNOW GOLD, +250 combat XP. Next run in 4 hours.";
+        msg += gainXp(st, "combat", 250);
+        await gainGold(db, account.id, char.id, st, 300, "Royal dungeon cleared");
+        await audit(db, account.id, "dungeon_clear", st.name);
+        const myParty = await partyOf(db, account.id);
+        if (myParty) {
+          const members = await db.select().from(schema.partyMembers)
+            .where(eq(schema.partyMembers.partyId, myParty.party.id));
+          for (const member of members) {
+            if (member.accountId === account.id) continue;
+            const ally = await loadChar(db, member.accountId);
+            if (!ally || ally.st.world !== "ice") continue;
+            bump(ally.st, "dungeon_party");
+            gainXp(ally.st, "combat", 100);
+            await gainGold(db, member.accountId, ally.id, ally.st, 100,
+              `Party dungeon share (${st.name} cleared)`);
+            await saveChar(db, ally);
+          }
+          msg += " Party members in the Ice Kingdom shared the reward.";
+        }
+      } else {
+        const next = MONSTERS.find((x) => x.id === DUNGEON_STAGES[st.dungeon?.stage ?? 0]);
+        msg += ` 🗝️ Dungeon stage ${st.dungeon.stage + 1}/${DUNGEON_STAGES.length} next: ${next?.icon} ${next?.name}. Continue from the World Map panel (Ice Kingdom → Royal Dungeon).`;
+      }
+    }
+    // Kingdom 2.0 solo dungeon progression.
+    if (wasDungeonRun) {
+      const def = dungeonById(wasDungeonRun.dungeonId);
+      const diff = difficultyById(wasDungeonRun.difficulty);
+      if (def && def.stages[wasDungeonRun.stage] === m.id) {
+        wasDungeonRun.stage += 1;
+        if (wasDungeonRun.stage >= def.stages.length) {
+          st.expansion.dungeonRun = null;
+          st.expansion.dungeonCooldowns[def.id] = Date.now() + diff.cooldownHours * 3600_000;
+          const rewardGold = Math.round(def.baseGold * diff.rewardMult);
+          const rewardXp = Math.round(def.baseXp * diff.rewardMult);
+          bump(st, "dungeon_clear_total");
+          bump(st, `dungeon_clear_${def.id}`);
+          if (diff.id === "mythic") {
+            bump(st, "dungeon_mythic_clear");
+            msg += awardBadge(st, "badge_mythic");
+            msg += grantCosmetic(st, "cos_outfit_mythic");
+          }
+          give(st, def.rewardItem);
+          msg += ` 🗝️ ${def.name} (${diff.name}) CLEARED! +${rewardGold} SNOW GOLD, +${rewardXp} combat XP, loot ${ITEMS[def.rewardItem]?.icon} ${ITEMS[def.rewardItem]?.name}.`;
+          msg += gainXp(st, "combat", rewardXp);
+          await gainGold(db, account.id, char.id, st, rewardGold, `${def.name} (${diff.name}) cleared`);
+          await audit(db, account.id, "dungeon_clear_2", `${def.id}:${diff.id}`);
+          const week = isoWeekKey(Date.now());
+          const weekly = weeklyDungeonChallenge(week);
+          if (weekly.dungeonId === def.id && weekly.difficulty === diff.id) {
+            bump(st, `weekly_dungeon_clear:${week}`);
+            if (await claimOnce(db, account.id, `weekly_dungeon:${week}`, "weekly_dungeon",
+              `${def.name} ${diff.name}`, weekly.rewardGold)) {
+              await gainGold(db, account.id, char.id, st, weekly.rewardGold,
+                `Weekly dungeon challenge (${def.name} ${diff.name})`);
+              msg += ` ⭐ Weekly dungeon challenge complete: +${weekly.rewardGold} SNOW GOLD!`;
+            }
+          }
+          const shared = await loadExpansionShared(db);
+          pushActivity(shared, account.id, st.name, `cleared ${def.name} on ${diff.name}`);
+          await saveExpansionShared(db, shared);
+        } else {
+          const next = MONSTERS.find((x) => x.id === def.stages[wasDungeonRun.stage]);
+          msg += ` 🗝️ ${def.name} stage ${wasDungeonRun.stage + 1}/${def.stages.length} next: ${next?.icon} ${next?.name}. Continue from the Kingdom 2.0 panel → Dungeons.`;
+        }
+      }
+    }
+  } else {
+    const maxHp = Math.max(m.hp, battle.hp);
+    const frac = battle.hp / maxHp;
+    const phase = m.boss ? (frac < 0.25 ? 1.5 : frac < 0.5 ? 1.25 : 1) : 1;
+    const heavy = battle.turn % 3 === 0;
+    const baseAttack = battle.scaledAttack ?? m.attack;
+    let taken = Math.max(1, Math.round(baseAttack * (await worldConfig(db)).difficultyPct / 100
+      * (0.7 + Math.random() * 0.6) * (heavy ? 1.6 : 1) * phase * (100 - fx.defencePct) / 100));
+    const absorbed = Math.min(battle.shield, taken);
+    battle.shield -= absorbed;
+    taken -= absorbed;
+    st.hp -= taken;
+    msg += ` ${m.name} hits you for ${taken}${heavy ? " (HEAVY STRIKE)" : ""}${phase > 1 ? (phase >= 1.5 ? " — DESPERATE PHASE!" : " — ENRAGED!") : ""}`
+      + `${absorbed ? ` (${absorbed} absorbed by shield)` : ""} (your HP ${Math.max(0, st.hp)}/${st.maxHp}, monster HP ${battle.hp}).`;
+    if (battle.turn % 3 === 2) msg += ` ⚠️ ${m.name} is winding up a heavy strike next turn!`;
+    if (st.hp <= 0) {
+      st.battle = null; st.hp = Math.floor(st.maxHp / 2);
+      st.energy = Math.floor(st.maxEnergy / 2);
+      st.world = "village"; st.x = 7; st.y = 7; st.lastMoveAt = Date.now();
+      msg += " 💫 You fainted and woke up in Christmas Village at half health and energy.";
+      await audit(db, account.id, "fainted", m.name);
+    }
+  }
+  await saveChar(db, char);
+  return { ok: true, message: msg };
+}
+
 const ANON_STATE_TTL_MS = 5_000;
 
 export const Actions = {
@@ -3699,7 +4105,7 @@ export const Actions = {
   }),
 
   travel: defineAction({
-    description: "Travels to another of the six worlds if the total-level requirement is met.",
+    description: "Travels to another of the fourteen worlds if the total-level requirement is met (mounted heroes level 5+ travel free).",
     request: z.object({ ...auth, world: z.string().max(20) }),
     response: result,
     async handler(ctx, args) {
@@ -3711,12 +4117,21 @@ export const Actions = {
         if (totalLevel(char.st) < world.minTotalLevel) {
           return { ok: false, message: `${world.name} needs total level ${world.minTotalLevel} (you are ${totalLevel(char.st)}). Train skills to unlock it.` };
         }
-        const tired = spendEnergy(char.st, 1);
-        if (tired) return { ok: false, message: tired };
+        const mountedFree = char.st.expansion.mount.riding
+          && companionLevel(char.st.expansion.mount.xp) >= 5
+          && (!!char.st.equipment.mount || char.st.cosmetics.some((c) => c.startsWith("cos_mount")));
+        if (!mountedFree) {
+          const tired = spendEnergy(char.st, 1);
+          if (tired) return { ok: false, message: tired };
+        }
         const firstVisit = !char.st.discoveredWorlds.includes(world.id);
         const SPAWN: Record<string, [number, number]> = {
           village: [7, 7], forest: [7, 7], mines: [7, 2],
           workshop: [7, 7], ice: [3, 10], arena: [7, 7],
+          // Kingdom 2.0 worlds spawn in their open west zone.
+          frostfall_capital: [2, 7], enchanted_forest: [2, 7], aurora_highlands: [2, 7],
+          crystal_caverns: [2, 7], ancient_snow_temple: [2, 7], winterfall_citadel: [2, 7],
+          frozen_dragon_sanctuary: [2, 7], celestial_ice_palace: [2, 7],
         };
         const spawn = SPAWN[world.id] ?? [7, 7];
         char.st.world = world.id; char.st.x = spawn[0]; char.st.y = spawn[1]; char.st.battle = null;
@@ -3766,7 +4181,9 @@ export const Actions = {
         }
         st.lastMoveAt = now;
         const toolPower = ITEMS[st.equipment.tool ?? ""]?.power ?? 0;
-        const qty = 1 + (Math.random() < 0.12 * toolPower ? 1 : 0);
+        const fx = talentEffects(st.expansion, totalLevel(st));
+        const qty = 1 + (Math.random() < 0.12 * toolPower + fx.gatherYieldPct / 100 ? 1 : 0);
+        st.expansion.companion.xp += 2;
         give(st, node.item, qty);
         bump(st, node.counter, qty);
         bump(st, "gather_total", qty);
@@ -3775,7 +4192,8 @@ export const Actions = {
           give(st, node.bonusItem);
           msg += ` ✨ Bonus: ${ITEMS[node.bonusItem]?.name}!`;
         }
-        msg += gainXp(st, node.skill, node.xp);
+        const primary = classById(st.expansion.classId)?.primarySkills.includes(node.skill);
+        msg += gainXp(st, node.skill, primary ? Math.round(node.xp * (100 + fx.xpPct) / 100) : node.xp);
         msg += discoverZone(st);
         await saveChar(db, char);
         return { ok: true, message: msg };
@@ -3801,7 +4219,7 @@ export const Actions = {
         }
         if (char.st.hp <= 5) return { ok: false, message: "You are too hurt to fight. Eat food or rest at the village inn." };
         const diffPct = (await worldConfig(db)).difficultyPct;
-        char.st.battle = { monsterId: m.id, hp: Math.max(1, Math.round(m.hp * diffPct / 100)) };
+        char.st.battle = { monsterId: m.id, hp: Math.max(1, Math.round(m.hp * diffPct / 100)), turn: 0, combo: 0, shield: 0, cooldowns: {} };
         if (!zoneEntryError(char.st, m.x, Math.min(13, m.y + 1))) {
           char.st.x = m.x; char.st.y = Math.min(13, m.y + 1);
         }
@@ -3813,82 +4231,14 @@ export const Actions = {
   }),
 
   attack: defineAction({
-    description: "One combat round: server rolls damage, grants loot/XP/gold on victory.",
+    description: "One combat round: server rolls damage (talents, combo, enemy patterns, boss phases), grants loot/XP/gold on victory.",
     request: z.object({ ...auth }),
     response: result,
     async handler(ctx, args) {
       return guard(ctx, args, "attack", async (db, account) => {
         const char = await loadChar(db, account.id);
         if (!char) return { ok: false, message: "Create a character first." };
-        const st = char.st;
-        if (!st.battle) return { ok: false, message: "You are not in battle." };
-        const m = MONSTERS.find((x) => x.id === st.battle?.monsterId);
-        if (!m) { st.battle = null; await saveChar(db, char); return { ok: false, message: "The monster vanished." }; }
-        const tired = spendEnergy(st, 2);
-        if (tired) return { ok: false, message: tired };
-        const crit = Math.random() < 0.15;
-        const dmg = Math.max(1, Math.round(attackPower(st) * (0.8 + Math.random() * 0.5) * (crit ? 1.8 : 1)));
-        st.battle.hp -= dmg;
-        let msg = `You hit ${m.name} for ${dmg}${crit ? " CRITICAL!" : ""}.`;
-        if (st.battle.hp <= 0) {
-          st.battle = null;
-          const gold = m.gold[0] + Math.floor(Math.random() * (m.gold[1] - m.gold[0] + 1));
-          bump(st, m.counter);
-          if (m.counter !== "kill_monster") bump(st, "kill_monster");
-          msg += ` 🏆 Victory! +${m.xp} combat XP, +${gold} SNOW GOLD.`;
-          if (Math.random() < m.lootChance) { give(st, m.loot); msg += ` Loot: ${ITEMS[m.loot]?.icon} ${ITEMS[m.loot]?.name}.`; }
-          if (Math.random() < 0.12) { give(st, "hot_cocoa"); msg += " Extra drop: ☕ Hot Cocoa."; }
-          msg += gainXp(st, "combat", m.xp);
-          await gainGold(db, account.id, char.id, st, gold, `Defeated ${m.name}`);
-          await audit(db, account.id, "victory", m.name);
-          // Phase 5 dungeon: stage monsters advance the run; clearing the
-          // final stage pays once and shares a smaller reward with party
-          // members who are present in the Ice Kingdom.
-          if (st.dungeon && DUNGEON_STAGES[st.dungeon.stage] === m.id) {
-            st.dungeon.stage += 1;
-            if (st.dungeon.stage >= DUNGEON_STAGES.length) {
-              st.dungeon = null;
-              st.dungeonCooldownUntil = Date.now() + 4 * 3600_000;
-              bump(st, "dungeon_clear");
-              msg += " 🗝️ DUNGEON CLEARED! +300 SNOW GOLD, +250 combat XP. Next run in 4 hours.";
-              msg += gainXp(st, "combat", 250);
-              await gainGold(db, account.id, char.id, st, 300, "Royal dungeon cleared");
-              await audit(db, account.id, "dungeon_clear", st.name);
-              const myParty = await partyOf(db, account.id);
-              if (myParty) {
-                const members = await db.select().from(schema.partyMembers)
-                  .where(eq(schema.partyMembers.partyId, myParty.party.id));
-                for (const member of members) {
-                  if (member.accountId === account.id) continue;
-                  const ally = await loadChar(db, member.accountId);
-                  if (!ally || ally.st.world !== "ice") continue;
-                  bump(ally.st, "dungeon_party");
-                  gainXp(ally.st, "combat", 100);
-                  await gainGold(db, member.accountId, ally.id, ally.st, 100,
-                    `Party dungeon share (${st.name} cleared)`);
-                  await saveChar(db, ally);
-                }
-                msg += " Party members in the Ice Kingdom shared the reward.";
-              }
-            } else {
-              const next = MONSTERS.find((x) => x.id === DUNGEON_STAGES[st.dungeon?.stage ?? 0]);
-              msg += ` 🗝️ Dungeon stage ${st.dungeon.stage + 1}/${DUNGEON_STAGES.length} next: ${next?.icon} ${next?.name}. Continue from the World Map panel (Ice Kingdom → Royal Dungeon).`;
-            }
-          }
-        } else {
-          const taken = Math.max(1, Math.round(m.attack * (await worldConfig(db)).difficultyPct / 100 * (0.7 + Math.random() * 0.6)));
-          st.hp -= taken;
-          msg += ` ${m.name} hits you for ${taken} (your HP ${Math.max(0, st.hp)}/${st.maxHp}, monster HP ${st.battle.hp}).`;
-          if (st.hp <= 0) {
-            st.battle = null; st.hp = Math.floor(st.maxHp / 2);
-            st.energy = Math.floor(st.maxEnergy / 2);
-            st.world = "village"; st.x = 7; st.y = 7; st.lastMoveAt = Date.now();
-            msg += " 💫 You fainted and woke up in Christmas Village at half health and energy.";
-            await audit(db, account.id, "fainted", m.name);
-          }
-        }
-        await saveChar(db, char);
-        return { ok: true, message: msg };
+        return resolveCombatRound(db, account, char, null);
       });
     },
   }),
@@ -3960,7 +4310,9 @@ export const Actions = {
         bump(st, r.counter);
         bump(st, "craft_total");
         const xpBonus = st.world === "workshop" ? [0, 0.1, 0.2, 0.35][st.workshopLevel] ?? 0 : 0;
-        const xpGain = Math.round(r.xp * (1 + xpBonus));
+        const fx = talentEffects(st.expansion, totalLevel(st));
+        const primary = classById(st.expansion.classId)?.primarySkills.includes(r.skill);
+        const xpGain = Math.round(r.xp * (1 + xpBonus) * (primary ? (100 + fx.xpPct) / 100 : 1));
         let msg = `Crafted ${r.icon} ${r.name}! (+${xpGain} ${r.skill} XP${xpBonus ? ` incl. bench bonus` : ""})`;
         msg += gainXp(st, r.skill, xpGain);
         await saveChar(db, char);
@@ -4282,10 +4634,28 @@ export const Actions = {
         const char = await loadChar(db, account.id);
         if (!char) return { ok: false, message: "Create a character first." };
         const st = char.st;
+        // Kingdom 2.0 marketplace controls: listings expire after 7 days and
+        // return to the seller; swept on the next marketplace action.
+        const allListings = await db.select().from(schema.listings);
+        for (const old of allListings) {
+          if (Date.now() - old.createdAt.getTime() < 7 * 86400_000) continue;
+          if (old.accountId !== null) {
+            const seller = await loadChar(db, old.accountId);
+            if (seller) { give(seller.st, old.itemId, old.qty); await saveChar(db, seller); }
+          }
+          await db.delete(schema.listings).where(eq(schema.listings.id, old.id));
+        }
         if (args.action === "list") {
           if (!args.item || !ITEMS[args.item]) return { ok: false, message: "Pick an item to list." };
           const qty = args.qty ?? 1;
           const price = args.price ?? 10;
+          const myListings = allListings.filter((l) => l.accountId === account.id
+            && Date.now() - l.createdAt.getTime() < 7 * 86400_000).length;
+          if (myListings >= 10) return { ok: false, message: "You already have 10 active listings (marketplace limit). Cancel or sell one first." };
+          const priceCap = Math.max(500, (ITEMS[args.item]?.sell ?? 10) * qty * 20);
+          if (price > priceCap) {
+            return { ok: false, message: `Price cap: ${qty}× ${ITEMS[args.item]?.name} can list for at most ${priceCap} SNOW GOLD (20× merchant value) — this blocks market manipulation.` };
+          }
           if (!take(st, args.item, qty)) return { ok: false, message: "You do not have that many." };
           await db.insert(schema.listings).values({
             accountId: account.id, sellerName: st.name, itemId: args.item, qty, price,
@@ -4398,7 +4768,7 @@ export const Actions = {
         else if (t.includes("gold") || t.includes("money") || t.includes("earn")) { npc = "Merry the Merchant 🧑‍🎄"; answer = "SNOW GOLD is our in-game coin — earn it from quests, monsters and selling loot. It is never real cash or crypto."; }
         else if (t.includes("mine") || t.includes("crystal") || t.includes("gem")) { npc = "Glimmer the Miner ⛏️"; answer = "The Frozen Mines unlock at total level 12. Silver needs Mining 4, gold 8, ice gems 12."; }
         else if (t.includes("craft") || t.includes("toy") || t.includes("gift")) { npc = "Tinker the Elf 🧝"; answer = "In the Workshop: 3 pine + 1 iron makes a Toy Train. Add a decoration to wrap a Gift for Santa's deliveries!"; }
-        else if (t.includes("quest")) { npc = "Santa Claus 🎅"; answer = "There are 132 quests on the board — each chain unlocks in order. You can hold 5 at once."; }
+        else if (t.includes("quest")) { npc = "Santa Claus 🎅"; answer = "There are 156 quests on the board, including the Kingdom 2.0 storyline across eight new worlds — each chain unlocks in order. You can hold 5 at once."; }
         else if (t.includes("energy") || t.includes("tired")) { npc = "Tinker the Elf 🧝"; answer = "Gathering, crafting and fighting use energy. Eat food, rest at the inn, or wait — it returns 1 every 20 seconds."; }
         if (npc) await db.insert(schema.chatLog).values({ sender: npc, text: answer, channel: "global" });
         return { ok: true, message: "", mp: await multiplayerState(db, account), noState: true };
@@ -5008,6 +5378,10 @@ export const Actions = {
           const xp = 200 + Math.round(share * 600);
           bump(participant.st, "boss_win");
           bump(participant.st, "coop_boss_win");
+          if (["frozen_dragon_sanctuary", "celestial_ice_palace"].includes(def.world)) {
+            awardBadge(participant.st, "badge_raid_2");
+            grantCosmetic(participant.st, "cos_mount_raid");
+          }
           gainXp(participant.st, "combat", xp);
           if (row.damage >= def.rewardItemDamage) give(participant.st, def.rewardItem);
           if (Math.random() < 0.25) give(participant.st, "star_shard");
@@ -5510,7 +5884,7 @@ export const Actions = {
         const m = MONSTERS.find((x) => x.id === monsterId);
         if (!m) { st.dungeon = null; await saveChar(db, char); return { ok: false, message: "Dungeon state reset." }; }
         if (st.hp <= 5) return { ok: false, message: "You are too hurt for the dungeon. Eat food or rest at the village inn." };
-        st.battle = { monsterId: m.id, hp: m.hp };
+        st.battle = { monsterId: m.id, hp: m.hp, turn: 0, combo: 0, shield: 0, cooldowns: {} };
         st.x = m.x; st.y = Math.min(13, m.y + 1); st.lastMoveAt = Date.now(); st.moveBudget = MOVE_BURST_TILES;
         const discovered = discoverZone(st);
         await saveChar(db, char);
@@ -6478,6 +6852,600 @@ export const Actions = {
         await audit(db, account.id, "guild_join_approve",
           `${joiner?.st.name ?? `account #${request.accountId}`} -> ${myGuild.guild.name}`);
         return { ok: true, message: `🏰 ${joiner?.st.name ?? "Hero"} joined ${myGuild.guild.name}!` };
+      });
+    },
+  }),
+
+  expansionAction: defineAction({
+    description: "Kingdom 2.0: choose class/specialization, learn talents, advanced appearance, companion/mount progression, titles, solo/party/guild dungeons, direct player trading, party finder, guild headquarters and missions, weekly competition and mastery rewards. All server-validated; SNOW GOLD moves only through the ledger.",
+    request: z.object({
+      ...auth,
+      action: z.enum([
+        "choose_class", "choose_spec", "learn_talent", "respec_talents", "set_appearance",
+        "feed_companion", "rename_companion", "feed_mount", "toggle_mount", "equip_title",
+        "claim_mastery", "use_ability",
+        "dungeon_start", "dungeon_continue", "dungeon_abandon",
+        "run_create", "run_join", "run_attack",
+        "trade_create", "trade_confirm", "trade_cancel",
+        "party_list", "party_unlist", "party_join",
+        "guild_hq_contribute", "guild_mission_claim",
+        "competition_join", "competition_claim",
+      ]),
+      targetId: z.string().max(60).optional(),
+      item: z.string().max(40).optional(),
+      qty: z.number().int().min(1).max(999).optional(),
+      gold: z.number().int().min(0).max(100000).optional(),
+      wantItem: z.string().max(40).optional(),
+      wantQty: z.number().int().min(0).max(999).optional(),
+      wantGold: z.number().int().min(0).max(100000).optional(),
+      toName: z.string().trim().max(20).optional(),
+      note: z.string().trim().max(120).optional(),
+      difficulty: z.string().max(20).optional(),
+      skin: z.string().max(20).optional(),
+      hairStyle: z.string().max(20).optional(),
+      accessory: z.string().max(20).optional(),
+      aura: z.string().max(20).optional(),
+      cape: z.string().max(20).optional(),
+    }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "expansionAction", async (db, account) => {
+        const char = await loadChar(db, account.id);
+        if (!char) return { ok: false, message: "Create a character first." };
+        const st = char.st;
+        const exp = st.expansion;
+        const totalLvl = totalLevel(st);
+        const week = isoWeekKey(Date.now());
+        const save = async (message: string): Promise<Outcome> => {
+          await saveChar(db, char);
+          return { ok: true, message };
+        };
+        switch (args.action) {
+          case "use_ability": {
+            if (!args.targetId) return { ok: false, message: "Pick an ability." };
+            return resolveCombatRound(db, account, char, args.targetId);
+          }
+          case "choose_class": {
+            const cls = classById(args.targetId);
+            if (!cls) return { ok: false, message: "That class does not exist." };
+            if (exp.classId === cls.id) return { ok: false, message: `You are already a ${cls.name}.` };
+            if (exp.classId) {
+              if (!(await gainGold(db, account.id, char.id, st, -CLASS_CHANGE_COST, `Class change to ${cls.name}`))) {
+                return { ok: false, message: `Changing class costs ${CLASS_CHANGE_COST} SNOW GOLD (have ${st.gold}).` };
+              }
+              exp.talents = []; exp.specId = null;
+            }
+            exp.classId = cls.id;
+            bump(st, "class_chosen");
+            const shared = await loadExpansionShared(db);
+            pushActivity(shared, account.id, st.name, `became a ${cls.name}`);
+            await saveExpansionShared(db, shared);
+            await audit(db, account.id, "class_chosen", cls.id);
+            return save(`${cls.icon} You are now a ${cls.name} (${cls.role})! ${cls.identity} Abilities are on your battle bar; spend talent points in Kingdom 2.0 → Class.`);
+          }
+          case "choose_spec": {
+            const cls = classById(exp.classId);
+            if (!cls) return { ok: false, message: "Choose a class first." };
+            if (totalLvl < SPEC_UNLOCK_TOTAL_LEVEL) {
+              return { ok: false, message: `Specializations unlock at total level ${SPEC_UNLOCK_TOTAL_LEVEL} (you are ${totalLvl}).` };
+            }
+            const spec = cls.specs.find((x) => x.id === args.targetId);
+            if (!spec) return { ok: false, message: "That specialization does not belong to your class." };
+            if (exp.specId === spec.id) return { ok: false, message: `You already follow the ${spec.name} path.` };
+            if (exp.specId && !(await gainGold(db, account.id, char.id, st, -SPEC_CHANGE_COST, `Specialization change to ${spec.name}`))) {
+              return { ok: false, message: `Changing specialization costs ${SPEC_CHANGE_COST} SNOW GOLD (have ${st.gold}).` };
+            }
+            exp.specId = spec.id;
+            await audit(db, account.id, "spec_chosen", spec.id);
+            return save(`${cls.icon} Specialization chosen: ${spec.name}. ${spec.desc} (${spec.bonus})`);
+          }
+          case "learn_talent": {
+            const node = args.targetId ?? "";
+            const problem = talentProblem(exp, node, totalLvl);
+            if (problem) return { ok: false, message: problem };
+            exp.talents.push(node);
+            bump(st, "talent_learned");
+            const [b, t] = node.split(":").map(Number);
+            const name = classById(exp.classId)?.talentNames[b ?? 0]?.[t ?? 0] ?? node;
+            return save(`🌟 Talent learned: ${name} (${exp.talents.length}/${talentPointsFor(totalLvl)} points spent).`);
+          }
+          case "respec_talents": {
+            if (exp.talents.length === 0) return { ok: false, message: "No talents to reset." };
+            if (!(await gainGold(db, account.id, char.id, st, -TALENT_RESPEC_COST, "Talent respec"))) {
+              return { ok: false, message: `Respeccing talents costs ${TALENT_RESPEC_COST} SNOW GOLD (have ${st.gold}).` };
+            }
+            exp.talents = [];
+            return save(`Talents reset. ${talentPointsFor(totalLvl)} point(s) available to spend again.`);
+          }
+          case "set_appearance": {
+            if (args.skin && SKIN_TONES.includes(args.skin)) exp.appearance.skin = args.skin;
+            if (args.hairStyle && (HAIR_STYLES as readonly string[]).includes(args.hairStyle)) exp.appearance.hairStyle = args.hairStyle;
+            if (args.accessory && (ACCESSORIES as readonly string[]).includes(args.accessory)) exp.appearance.accessory = args.accessory;
+            if (args.aura && (AURAS as readonly string[]).includes(args.aura)) {
+              if (args.aura === "celestial" && totalLvl < 72) return { ok: false, message: "The Celestial aura unlocks at total level 72." };
+              if (args.aura === "aurora" && totalLvl < 36) return { ok: false, message: "The Aurora aura unlocks at total level 36." };
+              exp.appearance.aura = args.aura;
+            }
+            if (args.cape && (CAPE_COLORS as readonly string[]).includes(args.cape)) exp.appearance.cape = args.cape;
+            return save("✨ Appearance updated — skin, hair style, accessory, aura and cape saved.");
+          }
+          case "feed_companion": {
+            const food = args.item ?? "";
+            const xp = COMPANION_FOOD[food];
+            if (!xp) return { ok: false, message: "Companions eat berries, carrots, fish, gingerbread, cocoa, pumpkin, pie or a feast platter." };
+            if (st.pet === "none") return { ok: false, message: "Choose a companion pet first (Character panel)." };
+            if (!take(st, food, 1)) return { ok: false, message: `You have no ${ITEMS[food]?.name ?? food}.` };
+            const before = companionLevel(exp.companion.xp);
+            exp.companion.xp += xp; exp.companion.fed += 1;
+            bump(st, "companion_fed");
+            const after = companionLevel(exp.companion.xp);
+            return save(`🐾 Your ${st.pet} loved the ${ITEMS[food]?.name}! +${xp} companion XP${after > before ? ` — companion level ${after}! Bond bonuses grew.` : ` (level ${after})`}`);
+          }
+          case "rename_companion": {
+            const name = (args.note ?? "").trim().slice(0, 24);
+            if (name.length < 2) return { ok: false, message: "Give your companion a name (2–24 characters)." };
+            if (nameProblem(name)) return { ok: false, message: nameProblem(name) ?? "That name is not allowed." };
+            exp.companion.name = name;
+            return save(`🐾 Your companion is now called ${name}.`);
+          }
+          case "feed_mount": {
+            const food = args.item ?? "";
+            const xp = MOUNT_FOOD[food];
+            if (!xp) return { ok: false, message: "Mounts eat carrots, pumpkin, berries or a feast platter." };
+            if (!st.equipment.mount && !st.cosmetics.some((c) => c.startsWith("cos_mount"))) {
+              return { ok: false, message: "You need a mount first (Reindeer Mount in the shop, or an earnable mount appearance)." };
+            }
+            if (!take(st, food, 1)) return { ok: false, message: `You have no ${ITEMS[food]?.name ?? food}.` };
+            const before = companionLevel(exp.mount.xp);
+            exp.mount.xp += xp; exp.mount.fed += 1;
+            const after = companionLevel(exp.mount.xp);
+            return save(`🛷 Mount fed +${xp} XP${after > before ? ` — mount level ${after}!${after >= 5 ? " Travel is now free while riding." : ""}` : ` (level ${after})`}`);
+          }
+          case "toggle_mount": {
+            if (!st.equipment.mount && !st.cosmetics.some((c) => c.startsWith("cos_mount"))) {
+              return { ok: false, message: "You need a mount first (Reindeer Mount in the shop, or an earnable mount appearance)." };
+            }
+            exp.mount.riding = !exp.mount.riding;
+            return save(exp.mount.riding
+              ? `🛷 You mount up${companionLevel(exp.mount.xp) >= 5 ? " — travel costs no energy at mount level 5+" : ""}.`
+              : "You dismount.");
+          }
+          case "equip_title": {
+            if (!args.targetId) { exp.titleId = null; return save("Title removed."); }
+            const title = TITLES.find((t) => t.id === args.targetId);
+            if (!title) return { ok: false, message: "That title does not exist." };
+            if (!titleEarned(title, exp, heroFacts(st))) {
+              return { ok: false, message: `Title locked: ${title.desc}` };
+            }
+            exp.titleId = title.id;
+            return save(`${title.icon} Title equipped: ${st.name}, ${title.name}. Other heroes see it on your nameplate.`);
+          }
+          case "claim_mastery": {
+            const tier = masteryTier(totalLvl, st.counters);
+            if (exp.masteryClaimed >= tier) {
+              return { ok: false, message: `No mastery reward ready (tier ${tier}, claimed ${exp.masteryClaimed}). Mastery grows with total level past 60 and dungeon clears.` };
+            }
+            exp.masteryClaimed += 1;
+            const gold = MASTERY_REWARD_GOLD * exp.masteryClaimed;
+            await gainGold(db, account.id, char.id, st, gold, `Mastery tier ${exp.masteryClaimed} reward`);
+            await audit(db, account.id, "mastery_claim", String(exp.masteryClaimed));
+            return save(`👑 Mastery tier ${exp.masteryClaimed} claimed: +${gold} SNOW GOLD. Long-term progression, earned by playing.`);
+          }
+          case "dungeon_start":
+          case "dungeon_continue": {
+            const def = dungeonById(args.targetId ?? exp.dungeonRun?.dungeonId ?? "");
+            if (!def) return { ok: false, message: "Pick a dungeon." };
+            if (def.mode !== "solo") return { ok: false, message: `${def.name} is a ${def.mode} dungeon — create or join a run below.` };
+            if (st.world !== def.world) {
+              const home = WORLDS.find((w) => w.id === def.world);
+              return { ok: false, message: `${def.icon} ${def.name} is in ${home?.name} (total level ${home?.minTotalLevel}). Travel there first.` };
+            }
+            if (args.action === "dungeon_start") {
+              if (exp.dungeonRun) return { ok: false, message: "A dungeon run is already in progress — continue or abandon it." };
+              const diff = difficultyById(args.difficulty ?? "normal");
+              if (totalLvl < def.minTotalLevel) return { ok: false, message: `${def.name} needs total level ${def.minTotalLevel} (you are ${totalLvl}).` };
+              if (totalLvl < diff.minTotalLevel) return { ok: false, message: `${diff.name} difficulty needs total level ${diff.minTotalLevel} (you are ${totalLvl}).` };
+              const cd = exp.dungeonCooldowns[def.id] ?? 0;
+              if (Date.now() < cd) return { ok: false, message: `${def.name} resets in about ${Math.ceil((cd - Date.now()) / 3600_000)} hour(s).` };
+              exp.dungeonRun = { dungeonId: def.id, difficulty: diff.id, stage: 0, startedAt: Date.now() };
+            }
+            const run = exp.dungeonRun;
+            if (!run || run.dungeonId !== def.id) return { ok: false, message: "Start this dungeon first." };
+            const diff = difficultyById(run.difficulty);
+            const monsterId = def.stages[run.stage];
+            const m = MONSTERS.find((x) => x.id === monsterId);
+            if (!m) { exp.dungeonRun = null; return save("Dungeon state reset."); }
+            if (st.hp <= 5) return { ok: false, message: "You are too hurt for the dungeon. Eat food or rest at the village inn." };
+            const hp = Math.round(m.hp * diff.hpMult);
+            st.battle = { monsterId: m.id, hp, turn: 0, combo: 0, shield: 0, cooldowns: {},
+              scaledAttack: Math.round(m.attack * diff.attackMult) };
+            st.x = m.x; st.y = Math.min(13, m.y + 1); st.lastMoveAt = Date.now(); st.moveBudget = MOVE_BURST_TILES;
+            const discovered = discoverZone(st);
+            await audit(db, account.id, "dungeon_stage_2", `${def.id}:${diff.id} stage ${run.stage + 1}`);
+            return save(`🗝️ ${def.name} (${diff.name}) stage ${run.stage + 1}/${def.stages.length}: ${m.icon} ${m.name} (HP ${hp})! ${def.mechanic}${discovered}`);
+          }
+          case "dungeon_abandon": {
+            exp.dungeonRun = null; st.battle = null;
+            return save("Dungeon run abandoned. No cooldown — try again when ready.");
+          }
+          case "run_create": {
+            const def = dungeonById(args.targetId ?? "");
+            if (!def || def.mode === "solo") return { ok: false, message: "Pick a party or guild dungeon." };
+            if (st.world !== def.world) {
+              const home = WORLDS.find((w) => w.id === def.world);
+              return { ok: false, message: `${def.icon} ${def.name} is in ${home?.name}. Travel there first.` };
+            }
+            const diff = difficultyById(args.difficulty ?? "normal");
+            if (totalLvl < def.minTotalLevel || totalLvl < diff.minTotalLevel) {
+              return { ok: false, message: `${def.name} (${diff.name}) needs total level ${Math.max(def.minTotalLevel, diff.minTotalLevel)} (you are ${totalLvl}).` };
+            }
+            const myParty = def.mode === "party" ? await partyOf(db, account.id) : null;
+            const myGuild = def.mode === "guild" ? await guildOf(db, account.id) : null;
+            if (def.mode === "party" && !myParty) return { ok: false, message: "Form or join a party first (People panel or party finder)." };
+            if (def.mode === "guild" && !myGuild) return { ok: false, message: "Join a guild first (People panel)." };
+            const shared = await loadExpansionShared(db);
+            const existing = shared.dungeonRuns.find((r) => r.status === "active" && r.dungeonId === def.id
+              && ((def.mode === "party" && r.partyId === myParty?.party.id)
+                || (def.mode === "guild" && r.guildId === myGuild?.guild.id)));
+            if (existing) return { ok: false, message: "A run is already active — join it below." };
+            const first = MONSTERS.find((m) => m.id === def.stages[0]);
+            if (!first) return { ok: false, message: "Dungeon misconfigured." };
+            const hp = Math.round(first.hp * diff.hpMult * 2.2);
+            const run: DungeonRun = {
+              id: `run_${Date.now()}_${account.id}`, dungeonId: def.id, difficulty: diff.id,
+              mode: def.mode, leaderId: account.id,
+              partyId: myParty?.party.id ?? null, guildId: myGuild?.guild.id ?? null,
+              stage: 0, hp, maxHp: hp,
+              members: [{ accountId: account.id, name: st.name, damage: 0, hits: 0, lastHitAt: 0 }],
+              status: "active", createdAt: Date.now(), expiresAt: Date.now() + 30 * 60_000,
+            };
+            shared.dungeonRuns.push(run);
+            pushActivity(shared, account.id, st.name, `started ${def.name} (${diff.name})`);
+            await saveExpansionShared(db, shared);
+            await audit(db, account.id, "dungeon_run_create", `${def.id}:${diff.id}`);
+            return { ok: true, message: `🗝️ ${def.name} (${diff.name}) run created! Stage 1: ${first.icon} ${first.name} (shared HP ${hp}). Your ${def.mode} can join and attack from Kingdom 2.0 → Dungeons. 30 minutes on the clock.` };
+          }
+          case "run_join": {
+            const shared = await loadExpansionShared(db);
+            const run = shared.dungeonRuns.find((r) => r.id === args.targetId && r.status === "active");
+            if (!run) return { ok: false, message: "That run is no longer active." };
+            const def = dungeonById(run.dungeonId);
+            if (!def) return { ok: false, message: "Dungeon misconfigured." };
+            if (st.world !== def.world) return { ok: false, message: `Travel to ${WORLDS.find((w) => w.id === def.world)?.name} to join.` };
+            if (run.mode === "party") {
+              const myParty = await partyOf(db, account.id);
+              if (!myParty || myParty.party.id !== run.partyId) return { ok: false, message: "Only members of the leader's party can join this run." };
+            } else {
+              const myGuild = await guildOf(db, account.id);
+              if (!myGuild || myGuild.guild.id !== run.guildId) return { ok: false, message: "Only guild members can join this run." };
+            }
+            if (!run.members.some((m) => m.accountId === account.id)) {
+              run.members.push({ accountId: account.id, name: st.name, damage: 0, hits: 0, lastHitAt: 0 });
+              await saveExpansionShared(db, shared);
+            }
+            return { ok: true, message: `🗝️ Joined ${def.name} (${run.difficulty}) at stage ${run.stage + 1}. Attack from Kingdom 2.0 → Dungeons.` };
+          }
+          case "run_attack": {
+            const shared = await loadExpansionShared(db);
+            const run = shared.dungeonRuns.find((r) => r.id === args.targetId && r.status === "active");
+            if (!run) return { ok: false, message: "That run is no longer active." };
+            const def = dungeonById(run.dungeonId);
+            const diff = difficultyById(run.difficulty);
+            if (!def) return { ok: false, message: "Dungeon misconfigured." };
+            const me = run.members.find((m) => m.accountId === account.id);
+            if (!me) return { ok: false, message: "Join the run first." };
+            if (st.world !== def.world) return { ok: false, message: `You must be in ${WORLDS.find((w) => w.id === def.world)?.name} to fight.` };
+            if (st.hp <= 5) return { ok: false, message: "You are too hurt to fight. Eat food or rest at the village inn." };
+            if (Date.now() - me.lastHitAt < 2000) return { ok: false, message: "Catch your breath — one hit every 2 seconds." };
+            const tired = spendEnergy(st, 2);
+            if (tired) return { ok: false, message: tired };
+            const fx = talentEffects(exp, totalLvl);
+            const crit = Math.random() < 0.15 + fx.critPct / 100;
+            const dmg = Math.max(1, Math.round(attackPower(st) * (100 + fx.damagePct) / 100
+              * (0.8 + Math.random() * 0.5) * (crit ? 1.8 : 1)));
+            const applied = Math.min(dmg, run.hp);
+            run.hp -= applied;
+            me.damage += applied; me.hits += 1; me.lastHitAt = Date.now();
+            bump(st, "coop_boss_hit");
+            const stageMonster = MONSTERS.find((m) => m.id === def.stages[run.stage]);
+            let msg = `⚔️ You hit ${stageMonster?.name ?? "the foe"} for ${applied}${crit ? " CRITICAL!" : ""}. Shared HP ${run.hp}/${run.maxHp}.`;
+            if (run.hp > 0) {
+              if (Math.random() < 0.45 && stageMonster) {
+                const frac = run.hp / run.maxHp;
+                const phase = run.stage === def.stages.length - 1 ? (frac < 0.25 ? 1.5 : frac < 0.5 ? 1.25 : 1) : 1;
+                const taken = Math.max(1, Math.round(stageMonster.attack * diff.attackMult * phase
+                  * (0.7 + Math.random() * 0.6) * (100 - fx.defencePct) / 100));
+                st.hp -= taken;
+                msg += ` ${stageMonster.icon} It strikes back for ${taken}${phase > 1 ? (phase >= 1.5 ? " — DESPERATE PHASE!" : " — ENRAGED!") : ""} (HP ${Math.max(0, st.hp)}/${st.maxHp}).`;
+                if (st.hp <= 0) {
+                  st.hp = Math.floor(st.maxHp / 2); st.energy = Math.floor(st.maxEnergy / 2);
+                  st.world = "village"; st.x = 7; st.y = 7; st.lastMoveAt = Date.now();
+                  msg += " 💫 You fainted and woke in Christmas Village — your damage still counts.";
+                }
+              }
+              await saveExpansionShared(db, shared);
+              await saveChar(db, char);
+              return { ok: true, message: msg };
+            }
+            // Stage cleared.
+            run.stage += 1;
+            if (run.stage < def.stages.length) {
+              const next = MONSTERS.find((m) => m.id === def.stages[run.stage]);
+              run.maxHp = Math.round((next?.hp ?? 500) * diff.hpMult * 2.2);
+              run.hp = run.maxHp;
+              run.expiresAt = Date.now() + 30 * 60_000;
+              await saveExpansionShared(db, shared);
+              await saveChar(db, char);
+              return { ok: true, message: `${msg} 🗝️ Stage cleared! Next: ${next?.icon} ${next?.name} (shared HP ${run.hp}).` };
+            }
+            // Run cleared: fair loot by damage share.
+            run.status = "cleared";
+            const pool = Math.round(def.baseGold * diff.rewardMult);
+            const shares = lootShares(run.members, pool);
+            let rewarded = 0;
+            for (const share of shares) {
+              const participant = await loadChar(db, share.accountId);
+              if (!participant) continue;
+              bump(participant.st, "dungeon_clear_total");
+              bump(participant.st, def.mode === "guild" ? "guild_dungeon_clear" : "party_dungeon_clear");
+              if (diff.id === "mythic") {
+                bump(participant.st, "dungeon_mythic_clear");
+                awardBadge(participant.st, "badge_mythic");
+                grantCosmetic(participant.st, "cos_outfit_mythic");
+              }
+              if (share.qualified) {
+                rewarded += 1;
+                give(participant.st, def.rewardItem);
+                if (def.id === "dragon_sanctum") grantCosmetic(participant.st, "cos_pet_whelp");
+                gainXp(participant.st, "combat", Math.round(def.baseXp * diff.rewardMult));
+                await gainGold(db, share.accountId, participant.id, participant.st, share.gold,
+                  `${def.name} (${diff.name}) loot share`);
+              }
+              await saveChar(db, participant);
+            }
+            const weekNow = isoWeekKey(Date.now());
+            const weekly = weeklyDungeonChallenge(weekNow);
+            if (weekly.dungeonId === def.id && weekly.difficulty === diff.id
+              && shares.find((x) => x.accountId === account.id)?.qualified) {
+              bump(st, `weekly_dungeon_clear:${weekNow}`);
+              if (await claimOnce(db, account.id, `weekly_dungeon:${weekNow}`, "weekly_dungeon",
+                `${def.name} ${diff.name}`, weekly.rewardGold)) {
+                const refreshed = await loadChar(db, account.id);
+                if (refreshed) { char.st = refreshed.st; char.version = refreshed.version; }
+                await gainGold(db, account.id, char.id, char.st, weekly.rewardGold,
+                  `Weekly dungeon challenge (${def.name} ${diff.name})`);
+                await saveChar(db, char);
+                msg += ` ⭐ Weekly dungeon challenge complete: +${weekly.rewardGold} SNOW GOLD!`;
+              }
+            }
+            pushActivity(shared, account.id, st.name, `cleared ${def.name} (${diff.name}) with their ${def.mode}`);
+            await saveExpansionShared(db, shared);
+            await audit(db, account.id, "dungeon_run_clear", `${def.id}:${diff.id} rewarded=${rewarded}`);
+            const myShare = shares.find((x) => x.accountId === account.id);
+            return { ok: true, message: `${msg} 🏆 ${def.name.toUpperCase()} (${diff.name}) CLEARED! ${rewarded} hero(es) qualified for loot (10%+ damage share). Your share: ${myShare?.gold ?? 0} SNOW GOLD${myShare?.qualified ? ` + ${ITEMS[def.rewardItem]?.name}` : " (deal 10%+ of total damage to qualify)"}.` };
+          }
+          case "trade_create": {
+            const target = await findHeroByName(db, args.toName ?? "");
+            if (!target) return { ok: false, message: "No hero with that name." };
+            if (target.accountId === account.id) return { ok: false, message: "You cannot trade with yourself." };
+            const blocked = await blockedIds(db, account.id);
+            const theirBlocked = await blockedIds(db, target.accountId);
+            if (blocked.has(target.accountId) || theirBlocked.has(account.id)) {
+              return { ok: false, message: "Trading is blocked between you and that hero." };
+            }
+            const giveItem = args.item && ITEMS[args.item] ? args.item : null;
+            const wantItem = args.wantItem && ITEMS[args.wantItem] ? args.wantItem : null;
+            const giveQty = giveItem ? Math.max(1, args.qty ?? 1) : 0;
+            const wantQty = wantItem ? Math.max(1, args.wantQty ?? 1) : 0;
+            const giveGold = args.gold ?? 0;
+            const wantGold = args.wantGold ?? 0;
+            if (!giveItem && giveGold <= 0) return { ok: false, message: "Offer at least an item or some SNOW GOLD." };
+            if (!wantItem && wantGold <= 0) return { ok: false, message: "Ask for at least an item or some SNOW GOLD (gifts go through the marketplace/chat)." };
+            if (giveItem && (st.inventory[giveItem] ?? 0) < giveQty) return { ok: false, message: `You do not have ${giveQty}× ${ITEMS[giveItem]?.name}.` };
+            if (st.gold < giveGold) return { ok: false, message: `You do not have ${giveGold} SNOW GOLD.` };
+            const shared = await loadExpansionShared(db);
+            if (shared.trades.filter((t) => t.status === "open" && t.fromId === account.id).length >= 5) {
+              return { ok: false, message: "You already have 5 open trade offers." };
+            }
+            const offer: TradeOffer = {
+              id: `trade_${Date.now()}_${account.id}`, fromId: account.id, toId: target.accountId,
+              fromName: st.name, toName: target.st.name,
+              giveItem, giveQty, giveGold, wantItem, wantQty, wantGold,
+              fromConfirmed: true, toConfirmed: false, status: "open",
+              createdAt: Date.now(), expiresAt: Date.now() + 3600_000,
+            };
+            shared.trades.push(offer);
+            await saveExpansionShared(db, shared);
+            await audit(db, account.id, "trade_create", `${st.name} -> ${target.st.name}`);
+            return { ok: true, message: `🤝 Trade offer sent to ${target.st.name}: you give ${giveItem ? `${giveQty}× ${ITEMS[giveItem]?.name}` : ""}${giveItem && giveGold ? " + " : ""}${giveGold ? `${giveGold} SNOW GOLD` : ""} for ${wantItem ? `${wantQty}× ${ITEMS[wantItem]?.name}` : ""}${wantItem && wantGold ? " + " : ""}${wantGold ? `${wantGold} SNOW GOLD` : ""}. It executes only when they confirm; ${TRADE_TAX_PCT}% tax applies to gold exchanged. Expires in 1 hour.` };
+          }
+          case "trade_cancel": {
+            const shared = await loadExpansionShared(db);
+            const offer = shared.trades.find((t) => t.id === args.targetId && t.status === "open");
+            if (!offer) return { ok: false, message: "That trade is no longer open." };
+            if (offer.fromId !== account.id && offer.toId !== account.id) return { ok: false, message: "That is not your trade." };
+            offer.status = "cancelled";
+            await saveExpansionShared(db, shared);
+            return { ok: true, message: "Trade cancelled. Nothing was exchanged." };
+          }
+          case "trade_confirm": {
+            const shared = await loadExpansionShared(db);
+            const offer = shared.trades.find((t) => t.id === args.targetId && t.status === "open");
+            if (!offer) return { ok: false, message: "That trade is no longer open (expired or cancelled)." };
+            if (offer.toId !== account.id) return { ok: false, message: "Only the hero who received the offer can confirm it." };
+            const other = await loadChar(db, offer.fromId);
+            if (!other) return { ok: false, message: "The other hero no longer exists." };
+            // Re-validate both sides at execution (anti-scam: no escrow tricks).
+            if (offer.giveItem && (other.st.inventory[offer.giveItem] ?? 0) < offer.giveQty) {
+              offer.status = "cancelled"; await saveExpansionShared(db, shared);
+              return { ok: false, message: `${offer.fromName} no longer has the offered items — trade cancelled, nothing exchanged.` };
+            }
+            if (other.st.gold < offer.giveGold) {
+              offer.status = "cancelled"; await saveExpansionShared(db, shared);
+              return { ok: false, message: `${offer.fromName} no longer has the offered gold — trade cancelled.` };
+            }
+            if (offer.wantItem && (st.inventory[offer.wantItem] ?? 0) < offer.wantQty) {
+              return { ok: false, message: `You do not have ${offer.wantQty}× ${ITEMS[offer.wantItem]?.name}.` };
+            }
+            if (st.gold < offer.wantGold) return { ok: false, message: `You need ${offer.wantGold} SNOW GOLD.` };
+            offer.toConfirmed = true;
+            offer.status = "done";
+            if (offer.giveItem) { take(other.st, offer.giveItem, offer.giveQty); give(st, offer.giveItem, offer.giveQty); }
+            if (offer.wantItem) { take(st, offer.wantItem, offer.wantQty); give(other.st, offer.wantItem, offer.wantQty); }
+            const taxFrom = Math.floor(offer.giveGold * TRADE_TAX_PCT / 100);
+            const taxTo = Math.floor(offer.wantGold * TRADE_TAX_PCT / 100);
+            if (offer.giveGold > 0) {
+              await gainGold(db, offer.fromId, other.id, other.st, -offer.giveGold, `Trade with ${st.name}`);
+              await gainGold(db, account.id, char.id, st, offer.giveGold - taxFrom, `Trade with ${offer.fromName} (tax ${taxFrom})`);
+            }
+            if (offer.wantGold > 0) {
+              await gainGold(db, account.id, char.id, st, -offer.wantGold, `Trade with ${offer.fromName}`);
+              await gainGold(db, offer.fromId, other.id, other.st, offer.wantGold - taxTo, `Trade with ${st.name} (tax ${taxTo})`);
+            }
+            bump(st, "trade_done"); bump(other.st, "trade_done");
+            await saveChar(db, other);
+            await saveExpansionShared(db, shared);
+            await audit(db, account.id, "trade_done", `${offer.fromName} <-> ${st.name}`);
+            return save(`🤝 Trade complete with ${offer.fromName}! Both sides exchanged exactly as offered (${TRADE_TAX_PCT}% gold tax burned).`);
+          }
+          case "party_list": {
+            const activity = PARTY_ACTIVITIES.includes(args.note ?? "") ? (args.note as string) : "Any adventure";
+            const shared = await loadExpansionShared(db);
+            shared.partyListings = shared.partyListings.filter((l) => l.accountId !== account.id);
+            shared.partyListings.push({
+              accountId: account.id, name: st.name, classId: exp.classId, activity,
+              note: "", totalLevel: totalLvl, expiresAt: Date.now() + 2 * 3600_000,
+            });
+            await saveExpansionShared(db, shared);
+            return { ok: true, message: `🔎 Listed in the party finder for: ${activity}. Heroes can invite you for the next 2 hours.` };
+          }
+          case "party_unlist": {
+            const shared = await loadExpansionShared(db);
+            shared.partyListings = shared.partyListings.filter((l) => l.accountId !== account.id);
+            await saveExpansionShared(db, shared);
+            return { ok: true, message: "Removed from the party finder." };
+          }
+          case "party_join": {
+            const targetId = Number(args.targetId);
+            if (!Number.isInteger(targetId) || targetId === account.id) return { ok: false, message: "Pick another hero's listing." };
+            const shared = await loadExpansionShared(db);
+            const listing = shared.partyListings.find((l) => l.accountId === targetId);
+            if (!listing) return { ok: false, message: "That listing has expired." };
+            if (await partyOf(db, account.id)) return { ok: false, message: "You are already in a party — leave it first (People panel)." };
+            let theirParty = await partyOf(db, targetId);
+            if (!theirParty) {
+              const inserted = await db.insert(schema.parties).values({ leaderId: targetId }).returning();
+              const partyRow = inserted[0];
+              if (!partyRow) return { ok: false, message: "Could not form the party. Please retry." };
+              await db.insert(schema.partyMembers).values({ partyId: partyRow.id, accountId: targetId });
+              theirParty = { party: partyRow, member: { partyId: partyRow.id, accountId: targetId, joinedAt: new Date() } };
+            }
+            const members = await db.select().from(schema.partyMembers)
+              .where(eq(schema.partyMembers.partyId, theirParty.party.id));
+            if (members.length >= 5) return { ok: false, message: "That party is full (5 heroes)." };
+            await db.insert(schema.partyInvites).values({
+              partyId: theirParty.party.id, fromId: targetId, toId: account.id, status: "pending",
+            });
+            await audit(db, account.id, "party_finder_join", listing.name);
+            return { ok: true, message: `👥 Party invite created with ${listing.name} (${listing.activity}). Accept it in the People panel → Friends & Party.` };
+          }
+          case "guild_hq_contribute": {
+            const myGuild = await guildOf(db, account.id);
+            if (!myGuild) return { ok: false, message: "Join a guild first." };
+            const amount = args.gold ?? 0;
+            if (amount < 10) return { ok: false, message: "Contribute at least 10 SNOW GOLD." };
+            const shared = await loadExpansionShared(db);
+            const hq = shared.guildHq[String(myGuild.guild.id)]
+              ?? { level: 0, contributedGold: 0, missionWeek: "", missionBaselines: {}, missionProgressAtStart: 0 };
+            const next = GUILD_HQ_TIERS.find((t) => t.level === hq.level + 1);
+            if (!next) return { ok: false, message: "Your guild headquarters is already at the highest tier." };
+            if (!(await gainGold(db, account.id, char.id, st, -amount, `Guild HQ contribution (${myGuild.guild.name})`))) {
+              return { ok: false, message: `You need ${amount} SNOW GOLD (have ${st.gold}).` };
+            }
+            hq.contributedGold += amount;
+            bump(st, "guild_contrib");
+            awardBadge(st, "badge_guild_hq");
+            let msg = `🏰 Contributed ${amount} SNOW GOLD to ${myGuild.guild.name} HQ (${hq.contributedGold}/${next.cost} for ${next.name}).`;
+            if (hq.contributedGold >= next.cost) {
+              hq.level = next.level;
+              hq.contributedGold -= next.cost;
+              msg += ` 🎉 HQ upgraded to level ${next.level}: ${next.name}! ${next.perk}`;
+              if (next.level >= 2) msg += grantCosmetic(st, "cos_house_guild_banner");
+              pushActivity(shared, account.id, st.name, `upgraded ${myGuild.guild.name} HQ to level ${next.level}`);
+            }
+            shared.guildHq[String(myGuild.guild.id)] = hq;
+            await saveExpansionShared(db, shared);
+            await audit(db, account.id, "guild_hq_contribute", `${myGuild.guild.name} +${amount}`);
+            return save(msg);
+          }
+          case "guild_mission_claim": {
+            const myGuild = await guildOf(db, account.id);
+            if (!myGuild) return { ok: false, message: "Join a guild first." };
+            const shared = await loadExpansionShared(db);
+            const hq = shared.guildHq[String(myGuild.guild.id)];
+            const mission = guildMissionForWeek(week);
+            if (!hq || hq.missionWeek !== week) {
+              return { ok: false, message: "Open Kingdom 2.0 → Social to start this week's guild mission tracking, then claim when complete." };
+            }
+            const memberRows = await db.select().from(schema.guildMembers)
+              .where(eq(schema.guildMembers.guildId, myGuild.guild.id));
+            let progress = 0; let mine = 0;
+            for (const m of memberRows) {
+              const hero = await loadChar(db, m.accountId);
+              if (!hero) continue;
+              const amount = Math.max(0, (hero.st.counters[mission.counter] ?? 0)
+                - (hq.missionBaselines[String(m.accountId)] ?? hero.st.counters[mission.counter] ?? 0));
+              progress += amount;
+              if (m.accountId === account.id) mine = amount;
+            }
+            const target = mission.perMember * Math.max(1, memberRows.length);
+            if (progress < target) return { ok: false, message: `Guild mission progress ${progress}/${target} — keep going, together!` };
+            if (mine < Math.ceil(mission.perMember / 2)) {
+              return { ok: false, message: `Contribute at least ${Math.ceil(mission.perMember / 2)} yourself to claim (you: ${mine}). Fair shares for everyone.` };
+            }
+            const hqBonusPct = hq.level >= 3 ? 50 : hq.level === 2 ? 25 : hq.level === 1 ? 10 : 0;
+            const reward = Math.round(mission.rewardGold * (100 + hqBonusPct) / 100);
+            if (!(await claimOnce(db, account.id, `guild_mission:${week}`, "guild_mission", mission.name, reward))) {
+              return { ok: false, message: "You already claimed this week's guild mission reward." };
+            }
+            await gainGold(db, account.id, char.id, st, reward, `Guild mission: ${mission.name}`);
+            bump(st, "guild_contrib");
+            return save(`🛡️ Guild mission complete: +${reward} SNOW GOLD${hqBonusPct ? ` (includes +${hqBonusPct}% HQ bonus)` : ""}.`);
+          }
+          case "competition_join": {
+            const shared = await loadExpansionShared(db);
+            const heroes = await allHeroes(db);
+            await ensureCompetition(shared, heroes.map((h) => ({ accountId: h.accountId, st: h.st })));
+            const comp = shared.competition;
+            if (!comp) return { ok: false, message: "No competition this week." };
+            if (comp.entries[String(account.id)]) return { ok: false, message: "You are already entered this week." };
+            comp.entries[String(account.id)] = { name: st.name, baseline: st.counters[comp.counter] ?? 0 };
+            await saveExpansionShared(db, shared);
+            const def = competitionForWeek(week);
+            return { ok: true, message: `🥇 Entered this week's ${def.name}: ${def.desc} Progress counts from now; the winner claims next week.` };
+          }
+          case "competition_claim": {
+            const shared = await loadExpansionShared(db);
+            const prev = shared.previousCompetition;
+            if (!prev?.frozenStandings?.length) return { ok: false, message: "No finished competition to claim yet — enter this week's and win it." };
+            const winner = prev.frozenStandings[0];
+            if (!winner || winner.accountId !== account.id || winner.progress <= 0) {
+              return { ok: false, message: `Last week's winner was ${winner?.name ?? "nobody"}. Enter this week's competition for another shot.` };
+            }
+            if (!(await claimOnce(db, account.id, `competition:${prev.week}`, "competition", prev.counter, 500))) {
+              return { ok: false, message: "You already claimed that competition prize." };
+            }
+            bump(st, "competition_win");
+            await gainGold(db, account.id, char.id, st, 500, `Weekly competition winner (${prev.week})`);
+            let msg = `🥇 Weekly Champion! +500 SNOW GOLD.`;
+            msg += grantCosmetic(st, "cos_theme_champion");
+            pushActivity(shared, account.id, st.name, "won the weekly community competition");
+            await saveExpansionShared(db, shared);
+            return save(msg);
+          }
+          default:
+            return { ok: false, message: "Unknown Kingdom 2.0 action." };
+        }
       });
     },
   }),

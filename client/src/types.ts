@@ -23,7 +23,7 @@ export interface CharState {
   doneQuests: string[];
   eventClaims: Record<string, number>;
   nodeReadyAt: Record<string, number>;
-  battle: { monsterId: string; hp: number } | null;
+  battle: { monsterId: string; hp: number; turn?: number; combo?: number; lastKind?: string; shield?: number; cooldowns?: Record<string, number>; scaledAttack?: number } | null;
   lastDaily: string; dailyStreak: number; createdAt: number;
   energy: number; maxEnergy: number; lastEnergyAt: number; lastMoveAt: number;
   moveBudget?: number; rewardCaps?: Record<string, number>;
@@ -37,6 +37,7 @@ export interface CharState {
   questCooldowns: Record<string, number>; arenaRating: number;
   cosmetics: string[]; equippedCosmetics: Record<string, string>; badges: string[];
   giftsFound: string[]; expeditionDone: string[]; twelveDaysDone: number[];
+  expansion?: HeroExpansionState;
   growth?: {
     weeklyWeek: string; weeklyBaselines: Record<string, number>; weeklyClaimed: string[];
     returningEligibleAt: number; streakFreezeWeek: string;
@@ -58,6 +59,8 @@ export interface OtherPlayer {
   outfit: string; hair: string; pet: string; online: boolean;
   anim?: string; equipment?: Record<string, string>;
   totalLevel?: number; combatLevel?: number; guild?: string | null; member?: boolean;
+  classId?: string | null; title?: string | null;
+  appearance?: { skin: string; hairStyle: string; accessory: string; aura: string; cape: string };
 }
 export interface PlayerSummary {
   accountId: number; name: string; world: string; x: number; y: number;
@@ -65,6 +68,8 @@ export interface PlayerSummary {
   equipment: Record<string, string>;
   totalLevel: number; combatLevel: number; hp: number; maxHp: number;
   guild: string | null; online: boolean; isYou: boolean; lastSeenAt: string | null; member?: boolean;
+  classId?: string | null; title?: string | null;
+  appearance?: { skin: string; hairStyle: string; accessory: string; aura: string; cape: string };
 }
 export interface MpChatMessage {
   id: number; sender: string; text: string; at: string; channel: string;
@@ -107,6 +112,8 @@ export interface LeaderRow {
   bossWins: number; eventPoints: number; goldEarned: number; isYou: boolean;
   arenaWins: number; arenaRating: number; snowballWins: number; bestTrialMs: number;
   dungeonClears: number; deliveries: number; zonesDiscovered: number; member?: boolean;
+  classId?: string | null; title?: string | null; dungeonClearsTotal?: number;
+  companionLevel?: number; masteryTier?: number;
 }
 export interface Phase5State {
   project: {
@@ -152,7 +159,9 @@ export interface GameState {
     communityGoals: Record<string, { kind: string; name: string; icon: string; goal: number; items: Record<string, number>; desc: string }>;
     chainPrep: { id: string; name: string; chainId: number; status: string; note: string }[];
     commercial?: CommercialCatalog;
+    expansion?: ExpansionCatalog;
   };
+  expansion?: ExpansionState | null;
   commercial?: CommercialState | null;
   growth?: GrowthState | null;
   launch?: LaunchState | null;
@@ -295,6 +304,14 @@ export const BLOCKED: Record<string, [number, number][]> = {
   workshop: [[7,1],[2,2],[11,11]],
   ice: [[7,1]],
   arena: [[1,1],[12,1],[1,12],[12,12],[7,1]],
+  frostfall_capital: [[1,1],[12,1],[1,12],[12,12],[7,1]],
+  enchanted_forest: [[1,1],[12,1],[1,12],[12,12],[7,1]],
+  aurora_highlands: [[1,1],[12,1],[1,12],[12,12],[7,1]],
+  crystal_caverns: [[1,1],[12,1],[1,12],[12,12],[7,1]],
+  ancient_snow_temple: [[1,1],[12,1],[1,12],[12,12],[7,1]],
+  winterfall_citadel: [[1,1],[12,1],[1,12],[12,12],[7,1]],
+  frozen_dragon_sanctuary: [[1,1],[12,1],[1,12],[12,12],[7,1]],
+  celestial_ice_palace: [[1,1],[12,1],[1,12],[12,12],[7,1]],
 };
 export function isBlocked(world: string, x: number, y: number): boolean {
   return (BLOCKED[world] ?? []).some(([bx, by]) => bx === Math.round(x) && by === Math.round(y));
@@ -366,4 +383,80 @@ export interface Phase8State {
   releaseNotes: { version: string; date: string; notes: string[] }[];
   payments: string;
   myTickets: SupportTicket[];
+}
+
+// ---- Kingdom 2.0 expansion ----
+export interface HeroExpansionState {
+  classId: string | null; specId: string | null; talents: string[];
+  appearance: { skin: string; hairStyle: string; accessory: string; aura: string; cape: string };
+  companion: { name: string; xp: number; fed: number };
+  mount: { riding: boolean; xp: number; fed: number };
+  titleId: string | null;
+  dungeonRun: { dungeonId: string; difficulty: string; stage: number; startedAt: number } | null;
+  dungeonCooldowns: Record<string, number>;
+  masteryClaimed: number;
+}
+export interface AbilityDef { id: string; name: string; icon: string; kind: string; power: number; energy: number; cooldownTurns: number; unlockTotalLevel: number; desc: string }
+export interface ClassDef {
+  id: string; name: string; icon: string; role: string; color: string;
+  primarySkills: [string, string]; identity: string;
+  specs: { id: string; name: string; desc: string; bonus: string }[];
+  abilities: AbilityDef[]; talentNames: [string, string, string][];
+}
+export interface DungeonDef { id: string; name: string; icon: string; world: string; mode: string; stages: string[]; minTotalLevel: number; baseGold: number; baseXp: number; rewardItem: string; mechanic: string; desc: string }
+export interface ExpansionCatalog {
+  classes: ClassDef[];
+  titles: { id: string; name: string; icon: string; desc: string }[];
+  dungeons: DungeonDef[];
+  difficulties: { id: string; name: string; hpMult: number; attackMult: number; rewardMult: number; minTotalLevel: number; cooldownHours: number; desc: string }[];
+  skinTones: string[]; hairStyles: string[]; accessories: string[]; auras: string[]; capeColors: string[];
+  companionFood: Record<string, number>; mountFood: Record<string, number>;
+  partyActivities: string[];
+  guildHqTiers: { level: number; name: string; cost: number; perk: string }[];
+  seasonalChallenges: { id: string; name: string; desc: string; reward: string }[];
+  specUnlockTotalLevel: number;
+  costs: { classChange: number; specChange: number; talentRespec: number };
+}
+export interface ExpansionState {
+  me: {
+    talentPoints: number; talentPointsUsed: number;
+    effects: { damagePct: number; defencePct: number; critPct: number; gatherYieldPct: number; xpPct: number; healPct: number; shieldPct: number };
+    companionLevel: number; companionXpNext: number; mountLevel: number;
+    masteryTier: number; masteryClaimed: number; masteryRewardGold: number;
+    titlesEarned: string[];
+    weeklyDungeon: { dungeonId: string; difficulty: string; rewardGold: number; dungeonName: string; claimed: boolean; cleared: boolean };
+  };
+  partyListings: { accountId: number; name: string; classId: string | null; activity: string; totalLevel: number; expiresAt: number; mine: boolean }[];
+  trades: {
+    id: string; fromName: string; toName: string; giveItem: string | null; giveQty: number; giveGold: number;
+    wantItem: string | null; wantQty: number; wantGold: number; expiresAt: number; mine: boolean;
+  }[];
+  dungeonRuns: {
+    id: string; dungeonId: string; difficulty: string; mode: string; stage: number; hp: number; maxHp: number;
+    members: { accountId: number; name: string; damage: number; hits: number }[];
+    dungeonName: string; stageName: string; stagesTotal: number; joined: boolean; mine: boolean; expiresAt: number;
+  }[];
+  guild: {
+    guildId: number; name: string; members: number; level: number;
+    hqLevel: number; hqContributedGold: number;
+    nextHqTier: { level: number; name: string; cost: number; perk: string } | null;
+    mission: {
+      id: string; name: string; desc: string; progress: number; target: number;
+      contributions: { accountId: number | null; name: string; amount: number }[];
+      myContribution: number; minContribution: number; rewardGold: number;
+      hqBonusPct: number; claimed: boolean; complete: boolean;
+    };
+  } | null;
+  competition: {
+    week: string; name: string; desc: string;
+    standings: { accountId: number; name: string; progress: number; isYou: boolean }[];
+    joined: boolean;
+    previous: { week: string; standings: { accountId: number; name: string; progress: number }[]; iWon: boolean; claimed: boolean } | null;
+  } | null;
+  activity: { at: string; name: string; text: string; mine: boolean }[];
+  leaderboards: {
+    dungeon: { accountId: number | null; name: string; value: number; classId: string | null; isYou: boolean }[];
+    companion: { accountId: number | null; name: string; value: number; classId: string | null; isYou: boolean }[];
+    mastery: { accountId: number | null; name: string; value: number; classId: string | null; isYou: boolean }[];
+  };
 }

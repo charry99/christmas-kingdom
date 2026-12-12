@@ -4,6 +4,13 @@ import {
   emptyOnboarding, emptySeasonPass, ONBOARDING_STEPS, SEASON,
   type MembershipEntitlement, type OnboardingState, type SeasonPassState,
 } from "./commercial";
+import {
+  EXPANSION_ACHIEVEMENTS, EXPANSION_BADGES, EXPANSION_BLOCKED, EXPANSION_COOP_BOSSES,
+  EXPANSION_COSMETICS, EXPANSION_EQUIP_REQS, EXPANSION_ITEM_TUPLES, EXPANSION_MONSTERS,
+  EXPANSION_NODES, EXPANSION_NPCS, EXPANSION_QUESTS, EXPANSION_RECIPES, EXPANSION_WORLDS,
+  EXPANSION_ZONES, emptyExpansion, normalizeExpansion, type HeroExpansion,
+} from "./expansion";
+export type { HeroExpansion } from "./expansion";
 
 export interface AppearanceSlot { name: string; outfit: string; hair: string; pet: string }
 export interface CommercialState {
@@ -109,6 +116,7 @@ const EQUIP_REQS: Record<string, [Skill, number]> = {
   santa_suit: ["exploration", 6], pet_fox: ["exploration", 5], mount_reindeer: ["exploration", 8],
   crystal_pick: ["mining", 8], starforged_pick: ["mining", 12], royal_blade: ["combat", 9],
   frost_armor: ["combat", 10], champion_cape: ["exploration", 7],
+  ...(EXPANSION_EQUIP_REQS as Record<string, [Skill, number]>),
 };
 
 export const ITEMS: Record<string, ItemDef> = Object.fromEntries(
@@ -166,6 +174,7 @@ export const ITEMS: Record<string, ItemDef> = Object.fromEntries(
     ["royal_blade", "Royal Ice Blade", "🗡️", "Epic", 560, "Blade of the Frozen Fortress. +16 attack.", "weapon", 16],
     ["frost_armor", "Frostguard Armor", "🛡️", "Epic", 640, "Armor of the Ice Kingdom elite. +8 power.", "outfit", 8],
     ["champion_cape", "Champion's Cape", "🧣", "Rare", 300, "Worn by arena champions. +5 power.", "outfit", 5],
+    ...EXPANSION_ITEM_TUPLES,
   ] as [string, string, string, string, number, string, string?, number?, number?][])
     .map(([id, name, icon, rarity, sell, desc, slot, power, heal]) => [
       id, { id, name, icon, rarity, sell, desc, slot, power, heal,
@@ -196,6 +205,8 @@ export const WORLDS: WorldDef[] = [
   { id: "workshop", name: "Santa's Workshop", desc: "Toy line, gift wrapping, advanced atelier and delivery dock. Upgrade your bench, join cooperative projects.", palette: ["#fff3e0", "#ffe3ba", "#33200e"], minTotalLevel: 0, decor: "workshop" },
   { id: "ice", name: "Ice Kingdom", desc: "Frozen shore, ice caves, the Frozen Fortress and the royal dungeon. Unlocks at total level 20.", palette: ["#e3f2fd", "#bfe0f7", "#0d2438"], minTotalLevel: 20, decor: "castle" },
   { id: "arena", name: "Christmas Arena", desc: "Snowball field, time-trial course, champions' stand and the dragon pit. Free entry, fair matchmaking, no gambling.", palette: ["#f3e8ff", "#e2d0fb", "#241038"], minTotalLevel: 0, decor: "arena" },
+  // Kingdom 2.0: eight new worlds (same catalog shape, existing systems).
+  ...EXPANSION_WORLDS,
 ];
 
 // ---- Phase 5 zones: named districts/areas inside each region.
@@ -245,6 +256,7 @@ export const ZONES: ZoneDef[] = [
   { id: "trial_course", world: "arena", name: "Time-Trial Course", icon: "⏱️", desc: "Four checkpoints, one clock, seasonal rankings.", x1: 7, y1: 0, x2: 13, y2: 6 },
   { id: "champions_stand", world: "arena", name: "Champions' Stand", icon: "🏆", desc: "Seasonal rankings and guild competition boards.", x1: 0, y1: 9, x2: 6, y2: 13 },
   { id: "dragon_pit", world: "arena", name: "Dragon Pit", icon: "🐉", desc: "The cooperative Ice Dragon encounter.", x1: 7, y1: 7, x2: 13, y2: 13 },
+  ...(EXPANSION_ZONES as ZoneDef[]),
 ];
 export function zoneAt(world: string, x: number, y: number): ZoneDef | null {
   const rx = Math.round(x), ry = Math.round(y);
@@ -321,6 +333,7 @@ export const NODES: NodeDef[] = [
   // Arena
   N({ id: "a-snow1", world: "arena", kind: "berry", label: "Snowball Snowbank", x: 3, y: 5, item: "snowball", skill: "exploration", xp: 6, respawnSec: 5, counter: "gather_snowball" }),
   N({ id: "a-snow2", world: "arena", kind: "berry", label: "Trial Course Snowbank", x: 11, y: 3, item: "snowball", skill: "exploration", xp: 6, respawnSec: 5, counter: "gather_snowball" }),
+  ...(EXPANSION_NODES as NodeDef[]),
 ];
 
 export const MONSTERS: MonsterDef[] = [
@@ -343,6 +356,7 @@ export const MONSTERS: MonsterDef[] = [
   { id: "dungeon_warden", world: "ice", name: "Dungeon Warden", icon: "🗝️", x: 11, y: 10, hp: 380, attack: 27, xp: 520, gold: [250, 500], loot: "royal_blade", lootChance: 0.25, counter: "boss_win", boss: true },
   { id: "aurora_wyrm", world: "ice", name: "Aurora Wyrm", icon: "🐲", x: 4, y: 4, hp: 340, attack: 25, xp: 480, gold: [220, 450], loot: "aurora_crystal", lootChance: 0.7, counter: "boss_win", boss: true },
   { id: "snowball_champion", world: "arena", name: "Snowball Champion", icon: "🏆", x: 4, y: 4, hp: 110, attack: 12, xp: 110, gold: [45, 95], loot: "arena_medal", lootChance: 0.3, counter: "snowball_win" },
+  ...EXPANSION_MONSTERS,
 ];
 
 export const NPCS: NpcDef[] = [
@@ -365,6 +379,7 @@ export const NPCS: NpcDef[] = [
   { id: "dungeon_keeper", world: "ice", name: "Dungeon Keeper Sleet", role: "Dungeon Challenge", icon: "🗝️", x: 8, y: 11, line: "Three stages: Ice Knight, Frost Queen's Guard, then the Dungeon Warden. Party members nearby share the glory. Combat 10+ for the dungeon." },
   { id: "arena_ref", world: "arena", name: "Referee Snowdrop", role: "Arena Official", icon: "🏁", x: 6, y: 3, line: "Free entry, fair matchmaking by rating, no gambling and no paid entry — ever. Snowball duels, time trials and skill contests in the Arena panel." },
   { id: "trial_keeper", world: "arena", name: "Trial Keeper Brisk", role: "Time Trials", icon: "⏱️", x: 12, y: 5, line: "Start the trial, touch all four checkpoints in order, beat your best time. The clock is the server's, not yours." },
+  ...EXPANSION_NPCS,
 ];
 
 export interface Recipe { id: string; name: string; icon: string; skill: Skill; xp: number; inputs: Record<string, number>; output: string; minLevel: number; counter: string; reqWorkshop?: number }
@@ -392,6 +407,7 @@ export const RECIPES: Recipe[] = [
   { id: "r_frost_armor", name: "Frostguard Armor", icon: "🛡️", skill: "smithing", xp: 340, inputs: { froststeel: 3, royal_ice: 1 }, output: "frost_armor", minLevel: 11, counter: "smith_item", reqWorkshop: 2 },
   { id: "r_cape", name: "Champion's Cape", icon: "🧣", skill: "crafting", xp: 120, inputs: { starwood: 2, decoration: 2 }, output: "champion_cape", minLevel: 7, counter: "craft_decoration", reqWorkshop: 1 },
   { id: "r_feast", name: "Festival Feast Platter", icon: "🍽️", skill: "cooking", xp: 90, inputs: { fish: 2, pumpkin: 1, berries: 2 }, output: "feast_platter", minLevel: 5, counter: "cook_food" },
+  ...(EXPANSION_RECIPES as unknown as Recipe[]),
 ];
 
 export const SHOP: { item: string; price: number }[] = [
@@ -492,7 +508,7 @@ export const PHASE5_QUESTS: QuestDef[] = [
   Q5({ id: "delivery_pro", name: "Chief of Deliveries", category: "Crafting", region: "workshop", counter: "delivery_done", target: 5, skill: "exploration", xp: 240, gold: 200, desc: "Complete 5 Christmas delivery missions." }),
   Q5({ id: "smith_froststeel", name: "Froststeel Smith", category: "Crafting", region: "workshop", counter: "smith_item", target: 5, skill: "smithing", xp: 200, gold: 150, desc: "Smith 5 items — froststeel, pickaxes, blades and armor." }),
 ];
-export const QUESTS: QuestDef[] = [...TEMPLATE_QUESTS, ...PHASE5_QUESTS];
+export const QUESTS: QuestDef[] = [...TEMPLATE_QUESTS, ...PHASE5_QUESTS, ...(EXPANSION_QUESTS as QuestDef[])];
 
 export interface EventDef { id: string; name: string; icon: string; desc: string; counter: string; milestones: number[]; rewardGold: number; rewardItem?: string }
 export const EVENTS: EventDef[] = [
@@ -531,6 +547,7 @@ export const ACHIEVEMENTS: { id: string; name: string; icon: string; counter: st
   { id: "a_arena3", name: "Fair Duelist", icon: "☃️", counter: "arena_win", target: 3, rewardGold: 150 },
   { id: "a_trial1", name: "Against the Clock", icon: "⏱️", counter: "trial_done", target: 1, rewardGold: 100 },
   { id: "a_elite10", name: "Elite Hunter", icon: "♞", counter: "kill_elite", target: 10, rewardGold: 200 },
+  ...EXPANSION_ACHIEVEMENTS,
 ];
 
 // ---- Phase 5 shared systems catalog ----
@@ -543,6 +560,7 @@ export const COOP_BOSSES: CoopBossDef[] = [
   { id: "frost_queen_coop", world: "ice", name: "Frost Queen's Champion", icon: "👸", hp: 1100, breath: 16, rewardItem: "royal_ice", rewardItemDamage: 80, announce: "Dungeon Keeper Sleet 🗝️" },
   { id: "aurora_wyrm_coop", world: "ice", name: "Aurora Wyrm (Co-op)", icon: "🐲", hp: 2000, breath: 18, rewardItem: "aurora_crystal", rewardItemDamage: 120, announce: "Frost Queen 👸" },
   { id: "deep_wraith_coop", world: "mines", name: "Deep Wraith (Co-op)", icon: "👻", hp: 900, breath: 12, rewardItem: "ancient_coin", rewardItemDamage: 60, announce: "Foreman Flint 🪖" },
+  ...EXPANSION_COOP_BOSSES,
 ];
 export const DUNGEON_STAGES = ["ice_knight", "frost_guard", "dungeon_warden"];
 export const TRIAL_CHECKPOINTS: [number, number][] = [[12, 1], [12, 5], [8, 5], [8, 1]];
@@ -579,7 +597,12 @@ export interface CharState {
   doneQuests: string[];
   eventClaims: Record<string, number>; // eventId -> milestones claimed
   nodeReadyAt: Record<string, number>;
-  battle: { monsterId: string; hp: number } | null;
+  battle: {
+    monsterId: string; hp: number;
+    // Kingdom 2.0 combat state (optional for legacy heroes):
+    turn?: number; combo?: number; lastKind?: string; shield?: number;
+    cooldowns?: Record<string, number>; scaledAttack?: number; dungeonRunId?: string;
+  } | null;
   lastDaily: string; dailyStreak: number;
   createdAt: number;
   energy: number; maxEnergy: number; lastEnergyAt: number; lastMoveAt: number;
@@ -613,6 +636,8 @@ export interface CharState {
   // Growth Engine state (character JSON; no schema migration): weekly
   // challenge baselines, returning-player eligibility, daily-streak freeze.
   growth: HeroGrowthState;
+  // Kingdom 2.0 state (character JSON; legacy heroes normalize empty).
+  expansion: HeroExpansion;
 }
 
 export interface HeroGrowthState {
@@ -653,6 +678,7 @@ export function newCharacter(name: string, outfit: string, hair: string, pet: st
     expeditionDone: [], twelveDaysDone: [],
     commercial: emptyCommercial(),
     growth: emptyHeroGrowth(),
+    expansion: emptyExpansion(),
   };
 }
 
@@ -674,6 +700,7 @@ export const BLOCKED: Record<string, [number, number][]> = {
   workshop: [[7,1],[2,2],[11,11]],
   ice: [[7,1]],
   arena: [[1,1],[12,1],[1,12],[12,12],[7,1]],
+  ...EXPANSION_BLOCKED,
 };
 export function isBlocked(world: string, x: number, y: number): boolean {
   return (BLOCKED[world] ?? []).some(([bx, by]) => bx === Math.round(x) && by === Math.round(y));
@@ -847,6 +874,19 @@ export function normalizeCharacter(raw: Partial<CharState> & { name: string }): 
     }
   }
   st.growth = growth;
+  // Kingdom 2.0: legacy heroes normalize empty (no class/talents invented).
+  st.expansion = normalizeExpansion((raw as { expansion?: unknown }).expansion);
+  if (st.battle) {
+    const b = st.battle;
+    if (!MONSTERS.some((m) => m.id === b.monsterId) || !Number.isFinite(b.hp) || b.hp <= 0) st.battle = null;
+    else {
+      b.turn = Math.max(0, Math.floor(b.turn ?? 0));
+      b.combo = Math.max(0, Math.min(9, Math.floor(b.combo ?? 0)));
+      b.shield = Math.max(0, Math.floor(b.shield ?? 0));
+      b.cooldowns = b.cooldowns && typeof b.cooldowns === "object"
+        ? Object.fromEntries(Object.entries(b.cooldowns).filter(([, v]) => Number.isFinite(v) && v > 0).slice(0, 6)) : {};
+    }
+  }
   return st;
 }
 
@@ -863,7 +903,7 @@ export const SEASON_EVENTS: SeasonEventDef[] = [
     desc: "One verified mission per day for twelve days. Each mission checks a real server counter.",
     how: "Complete the day's objective anywhere in the kingdom, then claim here — one mission per UTC day, in order." },
   { id: "gift_hunt", name: "Santa's Gift Hunt", icon: "🎁",
-    desc: "Twelve hidden gifts, two in each of the six regions. Hints name the area; the exact tile is yours to find.",
+    desc: "Twelve hidden gifts, two in each of the original six regions. Hints name the area; the exact tile is yours to find.",
     how: "Travel to the hinted area, stand near the hidden gift, and tap Claim gift. Each gift pays once." },
   { id: "dragon_festival", name: "Ice Dragon Festival", icon: "🐉",
     desc: "Cooperative boss competition: festival tiers for hits and victories across all co-op bosses.",
@@ -964,7 +1004,7 @@ export type CommunityKind = keyof typeof COMMUNITY_GOALS;
 
 export const EVENT_BADGES: { id: string; name: string; icon: string; desc: string }[] = [
   { id: "badge_twelve_days", name: "12 Days Star", icon: "📅", desc: "Completed all 12 Days of Christmas missions." },
-  { id: "badge_gift_hunt", name: "Gift Hunter", icon: "🎁", desc: "Found all 12 hidden gifts across the six regions." },
+  { id: "badge_gift_hunt", name: "Gift Hunter", icon: "🎁", desc: "Found all 12 hidden gifts across the original six regions." },
   { id: "badge_dragon", name: "Dragon Festival Hero", icon: "🐉", desc: "Claimed every Ice Dragon Festival tier." },
   { id: "badge_snowball", name: "Snowball Champion", icon: "☃️", desc: "Claimed every Snowball Championship tier." },
   { id: "badge_tree", name: "Tree Festival Friend", icon: "🎄", desc: "Contributed to a completed Community Tree goal." },
@@ -975,6 +1015,7 @@ export const EVENT_BADGES: { id: string; name: string; icon: string; desc: strin
   { id: "badge_member", name: "Kingdom Member", icon: "👑", desc: "Kingdom Membership holder (cosmetic/social only, no gameplay advantage)." },
   { id: "badge_season_s1", name: "Eternal Winter Season 1", icon: "❄️", desc: "Eternal Winter Season 1 premium track holder." },
   { id: "badge_founder", name: "Founder Supporter", icon: "⭐", desc: "Founder Supporter Pack holder. Recognition only — no financial benefit." },
+  ...EXPANSION_BADGES,
 ];
 
 export type CosmeticCategory = "outfit" | "pet" | "mount" | "housing" | "character" | "bundle"
@@ -1039,6 +1080,7 @@ export const COSMETICS: CosmeticDef[] = [
   { id: "cos_pet_snow_fox", name: "Snow Fox Companion", icon: "🦊", category: "pet", price: 0, petKind: "fox", earnable: "Eternal Winter Season 1 premium track, tier 4", desc: "Season reward companion appearance. Purely cosmetic." },
   { id: "cos_mount_season_s1", name: "Eternal Winter Sleigh", icon: "🌠", category: "mount", price: 0, earnable: "Eternal Winter Season 1 premium track, tier 8", desc: "Season reward mount appearance. No speed advantage." },
   { id: "cos_supporter_outfit", name: "Founder Supporter Outfit", icon: "⭐", category: "outfit", price: 0, outfitColor: "purple", earnable: "Founder Supporter Pack (not yet on sale)", desc: "Supporter outfit. Recognition only, no stats." },
+  ...(EXPANSION_COSMETICS as CosmeticDef[]),
 ];
 
 // Blockchain preparation (Phase 6: design only — nothing deployed, no wallet
