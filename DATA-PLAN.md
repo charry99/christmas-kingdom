@@ -1,3 +1,17 @@
+# Data Plan — Premium Phase 2 interface (2026-12-12)
+Client-only: no schema, migration, server-action, settings, or player-data
+change, and no economy/reward/quest/combat/admin-permission change. New
+interface artwork is procedural inline SVG (`client/src/icons.tsx`); no
+external assets or hosts. On-device preferences only: graphics quality
+(`ck-graphics-quality`, Phase 1), snowfall (`ck-snow`), sound (`ck-sound`),
+pinned quests (`ck-pinned-quests`) in localStorage, and the
+character-selection entered flag (`ck-entered-for`) in sessionStorage.
+Payload observation: baseline `getState` response ~99 KB on 2026-12-12
+(full catalog in every response); Phase 2 added no polling loops and no
+catalog growth — structural catalog/state split remains Premium Phase 10.
+Verified admin backup still pending the owner's Super Admin login.
+Full detail + QA evidence: PREMIUM-PHASE2-REPORT.md.
+
 # Data Plan — Christmas Kingdom Phase 8
 
 ## Phase 8 public beta (2026-12-12)

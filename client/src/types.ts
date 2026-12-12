@@ -144,10 +144,6 @@ export interface GameState {
 }
 
 export const SKILLS = ["woodcutting", "mining", "fishing", "cooking", "crafting", "farming", "combat", "smithing", "exploration"];
-export const SKILL_ICON: Record<string, string> = {
-  woodcutting: "🪓", mining: "⛏️", fishing: "🎣", cooking: "🍳", crafting: "🔨",
-  farming: "🌱", combat: "⚔️", smithing: "⚒️", exploration: "🧭",
-};
 export function levelForXp(xp: number) { return Math.min(50, Math.floor(Math.sqrt(Math.max(0, xp) / 50)) + 1); }
 export function xpForLevel(l: number) { return 50 * (l - 1) * (l - 1); }
 export const RARITY_COLOR: Record<string, string> = {
@@ -159,7 +155,8 @@ export const OUTFITS: Record<string, string> = {
 export const HAIRS: Record<string, string> = {
   brown: "#6b4226", black: "#222222", blonde: "#e8c766", red: "#b84a1e", silver: "#d7dde6", teal: "#14b8a6",
 };
-export const PETS: Record<string, string> = { penguin: "🐧", fox: "🦊", reindeer: "🦌", owl: "🦉", cat: "🐱", none: "✨" };
+// Companion choices; artwork is procedural SVG (client/src/icons.tsx PetIcon).
+export const PETS: Record<string, string> = { penguin: "Penguin", fox: "Fox", reindeer: "Reindeer", owl: "Owl", cat: "Cat", none: "None" };
 
 export const BLOCKED: Record<string, [number, number][]> = {
   village: [[2,2],[11,2],[2,11],[11,11],[7,1]],
