@@ -37,6 +37,12 @@ export interface CharState {
   questCooldowns: Record<string, number>; arenaRating: number;
   cosmetics: string[]; equippedCosmetics: Record<string, string>; badges: string[];
   giftsFound: string[]; expeditionDone: string[]; twelveDaysDone: number[];
+  commercial?: {
+    onboarding: { welcomedAt: number | null; dismissedAt: number | null; completedAt: number | null; claimedSteps: string[] };
+    membership: { planId: string; source: string; grantedAt: number; expiresAt: number; cancelledAt: number | null; revokedAt: number | null; grantedBy: number | null } | null;
+    seasonPass: { seasonId: string; premium: boolean; premiumSource: string | null; premiumGrantedAt: number | null; claimedFree: number[]; claimedPremium: number[] };
+    appearanceSlots: { name: string; outfit: string; hair: string; pet: string }[];
+  };
 }
 export interface AccountInfo {
   username: string; role: string; createdAt: string;
@@ -47,14 +53,14 @@ export interface OtherPlayer {
   name: string; world: string; x: number; y: number;
   outfit: string; hair: string; pet: string; online: boolean;
   anim?: string; equipment?: Record<string, string>;
-  totalLevel?: number; combatLevel?: number; guild?: string | null;
+  totalLevel?: number; combatLevel?: number; guild?: string | null; member?: boolean;
 }
 export interface PlayerSummary {
   accountId: number; name: string; world: string; x: number; y: number;
   anim: string; outfit: string; hair: string; pet: string;
   equipment: Record<string, string>;
   totalLevel: number; combatLevel: number; hp: number; maxHp: number;
-  guild: string | null; online: boolean; isYou: boolean; lastSeenAt: string | null;
+  guild: string | null; online: boolean; isYou: boolean; lastSeenAt: string | null; member?: boolean;
 }
 export interface MpChatMessage {
   id: number; sender: string; text: string; at: string; channel: string;
@@ -96,7 +102,7 @@ export interface LeaderRow {
   woodcutting: number; fishing: number; crafting: number; quests: number;
   bossWins: number; eventPoints: number; goldEarned: number; isYou: boolean;
   arenaWins: number; arenaRating: number; snowballWins: number; bestTrialMs: number;
-  dungeonClears: number; deliveries: number; zonesDiscovered: number;
+  dungeonClears: number; deliveries: number; zonesDiscovered: number; member?: boolean;
 }
 export interface Phase5State {
   project: {
@@ -141,6 +147,54 @@ export interface GameState {
     cosmetics: CosmeticDef[]; badges: BadgeDef[];
     communityGoals: Record<string, { kind: string; name: string; icon: string; goal: number; items: Record<string, number>; desc: string }>;
     chainPrep: { id: string; name: string; chainId: number; status: string; note: string }[];
+    commercial?: CommercialCatalog;
+  };
+  commercial?: CommercialState | null;
+}
+export interface RealMoneyProduct {
+  id: string; kind: string; name: string; desc: string;
+  priceMinor: number | null; currency: string; priceLabel: string;
+  periodDays: number | null; cosmeticOnly: boolean; benefits: string[];
+  grantsCosmetics: string[]; grantsBadge: string | null;
+}
+export interface SeasonMissionState {
+  id: string; name: string; desc: string; counter: string; target: number;
+  points: number; progress: number; earned: number; complete: boolean;
+}
+export interface CommercialCatalog {
+  paymentsEnabled: boolean; paymentsNote: string;
+  membershipPlans: RealMoneyProduct[]; seasonPassProduct: RealMoneyProduct;
+  supporterPacks: RealMoneyProduct[]; products: RealMoneyProduct[];
+  season: {
+    id: string; name: string; desc: string;
+    missions: { id: string; name: string; desc: string; counter: string; target: number; points: number }[];
+    tiers: { tier: number; points: number;
+      free: { gold: number; cosmeticId?: string; item?: string; label: string };
+      premium: { gold: number; cosmeticId?: string; item?: string; label: string } }[];
+  };
+  onboardingSteps: { id: string; title: string; desc: string; counter: string; target: number; rewardGold: number; panel: string; actionLabel: string }[];
+}
+export interface CommercialState {
+  paymentsEnabled: boolean;
+  membership: { status: string; active: boolean; planId: string | null; source: string | null; expiresAt: string | null; cancelledAt: string | null };
+  seasonPass: {
+    seasonId: string; premium: boolean; premiumSource: string | null;
+    points: number; maxPoints: number; missions: SeasonMissionState[];
+    claimedFree: number[]; claimedPremium: number[];
+    nextTier: { tier: number; points: number; remaining: number } | null;
+  };
+  onboarding: {
+    steps: { id: string; title: string; desc: string; counter: string; target: number; rewardGold: number; panel: string; actionLabel: string; progress: number; done: boolean; claimed: boolean }[];
+    doneCount: number; total: number; complete: boolean;
+    next: { id: string; title: string; desc: string; panel: string; actionLabel: string } | null;
+    welcomedAt: number | null; dismissedAt: number | null; completedAt: number | null;
+  };
+  appearanceSlots: { name: string; outfit: string; hair: string; pet: string }[];
+  appearanceSlotLimit: number;
+  goals: {
+    totalLevel: number;
+    nextUnlocks: { label: string; detail: string; remaining: number }[];
+    dailyReady: boolean; dailyStreak: number; dailyResetsAt: string;
   };
 }
 
@@ -216,7 +270,7 @@ export interface Phase6State {
   myLedger: { id: number; kind: string; amount: number; note: string; balanceAfter: number | null; at: string }[];
   myClaims: { id: number; key: string; kind: string; detail: string; gold: number; at: string }[];
   myPurchases: { id: number; cosmeticId: string; priceGold: number; status: string; at: string }[];
-  activeSponsors: { id: number; brand: string }[];
+  activeSponsors: { id: number; brand: string; campaignType?: string; placement?: string }[];
   revenue: { realMoneyReceived: { currency: string; amount: number }[]; currency: string | null; note: string };
 }
 

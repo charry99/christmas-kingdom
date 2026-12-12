@@ -1,3 +1,21 @@
+# Data Plan — Commercial Launch Phase (2026-12-12)
+NO schema migration (verified admin backup still pending owner Super Admin
+action) and NO real payments: `PAYMENTS_ENABLED = false`, no provider, no
+keys, webhook rejects while disabled, revenue $0 until verified payments
+exist. Invite-only beta unchanged. New state in existing structures only:
+character JSON `commercial` (membership entitlement, season-pass state,
+onboarding, appearance slots — legacy heroes normalize empty, no entitlement
+invented), `settings` key `commercial_expenses` (operating expenses JSON),
+`sponsorships.notes` JSON campaign meta (agreementApproved/campaignType/
+placement; legacy plain-text notes = unapproved, never displayed). Tutorial
+and season claims use the existing once-only `reward_claims` gate + ledger.
+Staff membership/season grants are test entitlements, never sales/revenue.
+SNOW GOLD cosmetic sales stay fully separate from real money. Gated on
+verified backup + migration + provider approval: orders, payment
+transactions, refunds, real-money purchase history, account-level
+entitlements, sponsor payment reversal. Full detail + QA evidence:
+COMMERCIAL-LAUNCH-REPORT.md.
+
 # Data Plan — Audit Fix Batch 1 (2026-12-12)
 Code-only security/integrity fixes; NO schema migration, no player-data
 rewrite, invite-only beta and $0 revenue unchanged. New per-hero state

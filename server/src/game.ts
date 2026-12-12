@@ -1,5 +1,20 @@
 // Christmas Kingdom game catalog — original content, server-authoritative.
 // The client renders this catalog; all rewards are computed in actions.ts.
+import {
+  emptyOnboarding, emptySeasonPass, ONBOARDING_STEPS, SEASON,
+  type MembershipEntitlement, type OnboardingState, type SeasonPassState,
+} from "./commercial";
+
+export interface AppearanceSlot { name: string; outfit: string; hair: string; pet: string }
+export interface CommercialState {
+  onboarding: OnboardingState;
+  membership: MembershipEntitlement | null;
+  seasonPass: SeasonPassState;
+  appearanceSlots: AppearanceSlot[];
+}
+export function emptyCommercial(): CommercialState {
+  return { onboarding: emptyOnboarding(), membership: null, seasonPass: emptySeasonPass(), appearanceSlots: [] };
+}
 
 export const SKILLS = [
   "woodcutting", "mining", "fishing", "cooking", "crafting",
@@ -591,6 +606,10 @@ export interface CharState {
   giftsFound: string[]; // Santa's Gift Hunt spot ids
   expeditionDone: string[]; // Winter Treasure Expedition checkpoint ids
   twelveDaysDone: number[]; // 12 Days mission numbers claimed (1-12)
+  // Commercial launch state (character JSON; no schema migration). One hero
+  // per account today, so entitlements live here until the gated migration
+  // moves them to account-level tables.
+  commercial: CommercialState;
 }
 
 export function newCharacter(name: string, outfit: string, hair: string, pet: string): CharState {
@@ -612,6 +631,7 @@ export function newCharacter(name: string, outfit: string, hair: string, pet: st
     trial: null, bestTrialMs: 0, contest: null, questCooldowns: {}, arenaRating: 1000,
     cosmetics: [], equippedCosmetics: {}, badges: [], giftsFound: [],
     expeditionDone: [], twelveDaysDone: [],
+    commercial: emptyCommercial(),
   };
 }
 
@@ -718,6 +738,66 @@ export function normalizeCharacter(raw: Partial<CharState> & { name: string }): 
     ? [...new Set(st.expeditionDone.filter((g) => EXPEDITION.some((x) => x.id === g)))] : [];
   st.twelveDaysDone = Array.isArray(st.twelveDaysDone)
     ? [...new Set(st.twelveDaysDone.filter((d) => Number.isInteger(d) && d >= 1 && d <= 12))] : [];
+  // Commercial launch state: legacy heroes normalize with empty entitlements
+  // (nothing invented, no membership/season premium granted by migration).
+  // A hero with real progress is not forced through the welcome flow; the
+  // tutorial stays replayable from Kingdom Plus / Settings.
+  const rawCommercial = (raw as { commercial?: Partial<CommercialState> }).commercial;
+  const commercial = emptyCommercial();
+  if (rawCommercial && typeof rawCommercial === "object") {
+    const ob = rawCommercial.onboarding;
+    if (ob && typeof ob === "object") {
+      const ts = (v: unknown) => typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.floor(v) : null;
+      commercial.onboarding = {
+        welcomedAt: ts(ob.welcomedAt), dismissedAt: ts(ob.dismissedAt), completedAt: ts(ob.completedAt),
+        claimedSteps: Array.isArray(ob.claimedSteps)
+          ? [...new Set(ob.claimedSteps.filter((x) => ONBOARDING_STEPS.some((step) => step.id === x)))] : [],
+      };
+    }
+    const mem = rawCommercial.membership;
+    if (mem && typeof mem === "object" && typeof mem.planId === "string"
+      && Number.isFinite(mem.expiresAt) && Number.isFinite(mem.grantedAt)) {
+      commercial.membership = {
+        planId: mem.planId.slice(0, 60),
+        source: mem.source === "purchase" ? "purchase" : "admin_grant",
+        grantedAt: Math.floor(mem.grantedAt), expiresAt: Math.floor(mem.expiresAt),
+        cancelledAt: typeof mem.cancelledAt === "number" && Number.isFinite(mem.cancelledAt) ? Math.floor(mem.cancelledAt) : null,
+        revokedAt: typeof mem.revokedAt === "number" && Number.isFinite(mem.revokedAt) ? Math.floor(mem.revokedAt) : null,
+        grantedBy: typeof mem.grantedBy === "number" ? Math.floor(mem.grantedBy) : null,
+      };
+    }
+    const pass = rawCommercial.seasonPass;
+    if (pass && typeof pass === "object") {
+      const tiers = (v: unknown) => Array.isArray(v)
+        ? [...new Set(v.filter((t) => Number.isInteger(t) && SEASON.tiers.some((x) => x.tier === t)))] : [];
+      commercial.seasonPass = {
+        seasonId: typeof pass.seasonId === "string" ? pass.seasonId.slice(0, 60) : SEASON.id,
+        premium: pass.premium === true,
+        premiumSource: pass.premiumSource === "purchase" ? "purchase"
+          : pass.premiumSource === "admin_grant" ? "admin_grant" : null,
+        premiumGrantedAt: typeof pass.premiumGrantedAt === "number" && Number.isFinite(pass.premiumGrantedAt)
+          ? Math.floor(pass.premiumGrantedAt) : null,
+        claimedFree: tiers(pass.claimedFree), claimedPremium: tiers(pass.claimedPremium),
+      };
+      if (!commercial.seasonPass.premium) {
+        commercial.seasonPass.premiumSource = null;
+        commercial.seasonPass.premiumGrantedAt = null;
+      }
+    }
+    if (Array.isArray(rawCommercial.appearanceSlots)) {
+      commercial.appearanceSlots = rawCommercial.appearanceSlots
+        .filter((slot): slot is AppearanceSlot => !!slot && typeof slot === "object"
+          && typeof slot.name === "string" && typeof slot.outfit === "string"
+          && typeof slot.hair === "string" && typeof slot.pet === "string")
+        .slice(0, 5)
+        .map((slot) => ({ name: slot.name.slice(0, 24), outfit: slot.outfit.slice(0, 20),
+          hair: slot.hair.slice(0, 20), pet: slot.pet.slice(0, 20) }));
+    }
+  } else if (st.doneQuests.length > 0 || (st.counters.daily_claim ?? 0) > 0) {
+    commercial.onboarding.welcomedAt = st.createdAt || Date.now();
+    commercial.onboarding.dismissedAt = commercial.onboarding.welcomedAt;
+  }
+  st.commercial = commercial;
   return st;
 }
 
@@ -842,9 +922,14 @@ export const EVENT_BADGES: { id: string; name: string; icon: string; desc: strin
   { id: "badge_factory", name: "Gift Factory Maker", icon: "🏭", desc: "Contributed to a completed Gift Factory order." },
   { id: "badge_expedition", name: "Winter Explorer", icon: "🧭", desc: "Reached all six Winter Treasure Expedition checkpoints." },
   { id: "badge_guild", name: "Guild Contributor", icon: "🛡️", desc: "Claimed every guild contribution tier." },
+  // Commercial launch badges (cosmetic/social recognition only)
+  { id: "badge_member", name: "Kingdom Member", icon: "👑", desc: "Kingdom Membership holder (cosmetic/social only, no gameplay advantage)." },
+  { id: "badge_season_s1", name: "Eternal Winter Season 1", icon: "❄️", desc: "Eternal Winter Season 1 premium track holder." },
+  { id: "badge_founder", name: "Founder Supporter", icon: "⭐", desc: "Founder Supporter Pack holder. Recognition only — no financial benefit." },
 ];
 
-export type CosmeticCategory = "outfit" | "pet" | "mount" | "housing" | "character" | "bundle";
+export type CosmeticCategory = "outfit" | "pet" | "mount" | "housing" | "character" | "bundle"
+  | "weapon_skin" | "emote" | "theme" | "town";
 export interface CosmeticDef {
   id: string; name: string; icon: string; category: CosmeticCategory;
   price: number; // SNOW GOLD; 0 = earnable only, never sold
@@ -878,6 +963,33 @@ export const COSMETICS: CosmeticDef[] = [
     contains: ["cos_outfit_evergreen", "cos_house_wreath"], desc: "Evergreen Elf Outfit + Holly Wreath & Lanterns." },
   { id: "cos_bundle_royal", name: "Frost Royal Bundle", icon: "💎", category: "bundle", price: 2600,
     contains: ["cos_outfit_frost", "cos_pet_owl", "cos_char_crown"], desc: "Frost Royal Outfit + Snowy Owl + Frost Crown." },
+  // ---- Commercial launch expansion (SNOW GOLD store + earnable tracks) ----
+  // Weapon skins (appearance only; attack power never changes)
+  { id: "cos_weapon_candy", name: "Candy Cane Weapon Skin", icon: "🍭", category: "weapon_skin", price: 700, desc: "Peppermint stripes for your weapon. Appearance only — damage unchanged. Shown on your hero card; world weapon art is not redrawn yet." },
+  { id: "cos_weapon_aurora", name: "Aurora Weapon Skin", icon: "🌌", category: "weapon_skin", price: 1500, desc: "Northern-lights shimmer. Appearance only — damage unchanged. Shown on your hero card; world weapon art is not redrawn yet." },
+  { id: "cos_weapon_frost", name: "Frost Weapon Skin", icon: "❄️", category: "weapon_skin", price: 0, earnable: "Eternal Winter Season 1 premium track, tier 3", desc: "Season reward weapon appearance. Earned, never sold for SNOW GOLD." },
+  // Emotes (usable in the world via the Kingdom Plus panel; chat-visible)
+  { id: "cos_emote_wave", name: "Friendly Wave Emote", icon: "👋", category: "emote", price: 300, desc: "Wave to nearby heroes. Purely social." },
+  { id: "cos_emote_snowball_toss", name: "Snowball Toss Emote", icon: "☃️", category: "emote", price: 0, earnable: "Eternal Winter Season 1 premium track, tier 1", desc: "Season reward emote. Earned, never sold for SNOW GOLD." },
+  { id: "cos_emote_jingle", name: "Jingle Dance Emote", icon: "🔔", category: "emote", price: 0, earnable: "Eternal Winter Season 1 free track, tier 5", desc: "Free-track season reward emote. Earned by playing." },
+  { id: "cos_emote_member_wave", name: "Member Royal Wave", icon: "👑", category: "emote", price: 0, earnable: "Kingdom Membership (not yet on sale; staff test grants only)", desc: "Membership emote. Cosmetic/social only." },
+  { id: "cos_emote_snow_angel", name: "Snow Angel Emote", icon: "😇", category: "emote", price: 0, earnable: "Founder Supporter Pack (not yet on sale)", desc: "Supporter emote. Recognition only." },
+  // Profile themes (hero card / profile presentation)
+  { id: "cos_theme_evergreen", name: "Evergreen Profile Theme", icon: "🌲", category: "theme", price: 500, desc: "Deep evergreen and gold profile frame. Purely decorative." },
+  { id: "cos_theme_frost", name: "Frost Profile Theme", icon: "🧊", category: "theme", price: 0, earnable: "Eternal Winter Season 1 free track, tier 3", desc: "Free-track season reward theme. Earned by playing." },
+  { id: "cos_theme_aurora", name: "Aurora Profile Theme", icon: "🌠", category: "theme", price: 0, earnable: "Eternal Winter Season 1 premium track, tier 7", desc: "Season reward theme. Earned, never sold for SNOW GOLD." },
+  { id: "cos_theme_member", name: "Member Profile Theme", icon: "👑", category: "theme", price: 0, earnable: "Kingdom Membership (not yet on sale; staff test grants only)", desc: "Membership profile theme. Cosmetic only." },
+  { id: "cos_theme_founder", name: "Founder Profile Theme", icon: "⭐", category: "theme", price: 0, earnable: "Founder Supporter Pack (not yet on sale)", desc: "Supporter profile theme. Recognition only." },
+  // Town decorations (shown on hero card / profile; not placed in the shared world yet)
+  { id: "cos_town_garland", name: "Festival Garland", icon: "🎄", category: "town", price: 650, desc: "Garlands for your cottage front. Shown on your hero card; shared-world placement is not built yet." },
+  { id: "cos_town_lanterns", name: "Festival Lanterns", icon: "🏮", category: "town", price: 0, earnable: "Eternal Winter Season 1 free track, tier 7", desc: "Free-track season reward decoration. Earned by playing." },
+  // Membership / season / supporter exclusives (never sold for SNOW GOLD)
+  { id: "cos_member_outfit", name: "Member Royal Outfit", icon: "👑", category: "outfit", price: 0, outfitColor: "gold", earnable: "Kingdom Membership (not yet on sale; staff test grants only)", desc: "Membership outfit. Purely cosmetic." },
+  { id: "cos_mount_member", name: "Member Golden Sleigh", icon: "🛷", category: "mount", price: 0, earnable: "Annual Kingdom Membership (not yet on sale; staff test grants only)", desc: "Membership mount appearance. No speed advantage." },
+  { id: "cos_outfit_season_s1", name: "Eternal Winter Outfit", icon: "❄️", category: "outfit", price: 0, outfitColor: "blue", earnable: "Eternal Winter Season 1 premium track, tier 6", desc: "Season reward outfit. Earned, never sold for SNOW GOLD." },
+  { id: "cos_pet_snow_fox", name: "Snow Fox Companion", icon: "🦊", category: "pet", price: 0, petKind: "fox", earnable: "Eternal Winter Season 1 premium track, tier 4", desc: "Season reward companion appearance. Purely cosmetic." },
+  { id: "cos_mount_season_s1", name: "Eternal Winter Sleigh", icon: "🌠", category: "mount", price: 0, earnable: "Eternal Winter Season 1 premium track, tier 8", desc: "Season reward mount appearance. No speed advantage." },
+  { id: "cos_supporter_outfit", name: "Founder Supporter Outfit", icon: "⭐", category: "outfit", price: 0, outfitColor: "purple", earnable: "Founder Supporter Pack (not yet on sale)", desc: "Supporter outfit. Recognition only, no stats." },
 ];
 
 // Blockchain preparation (Phase 6: design only — nothing deployed, no wallet

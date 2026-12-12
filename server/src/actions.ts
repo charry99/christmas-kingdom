@@ -17,6 +17,15 @@ import {
   zoneAt, zoneRequirementMet,
   type CharState, type ZoneDef, type QuestDef, type CosmeticDef,
 } from "./game";
+import {
+  MEMBERSHIP_PLANS, ONBOARDING_STEPS, PAYMENTS_DISABLED_MESSAGE, PAYMENTS_ENABLED,
+  PRODUCT_CATALOG, REVENUE_DEFINITIONS, SEASON, SEASON_PASS_PRODUCT, SUPPORTER_PACKS,
+  appearanceSlotLimit, cancelMembership, createOrderDraft, encodeSponsorMeta,
+  grantMembership, handlePaymentWebhook, isMember, membershipStatus, netProfitByCurrency,
+  onboardingProgress, parseExpenses, parseSponsorMeta, productById, revokeMembership,
+  seasonClaimError, seasonMissionProgress, seasonPoints, sponsorDisplayable,
+  type OperatingExpense, type SponsorCampaignType,
+} from "./commercial";
 
 const result = z.object({
   ok: z.boolean(),
@@ -299,6 +308,7 @@ const PERMISSIONS: Record<string, StaffRole[]> = {
   events_manage: ["game_admin", "event_manager"],
   cosmetics_manage: ["game_admin", "economy_manager", "event_manager"],
   sponsors_manage: ["game_admin", "economy_manager"],
+  commercial_manage: ["game_admin", "economy_manager"],
   reports_manage: ["game_admin", "moderator", "support_agent"],
   chat_moderate: ["game_admin", "moderator"],
   security_view: ["game_admin"],
@@ -351,6 +361,12 @@ async function worldConfig(db: Db): Promise<WorldConfig> {
 // opens by itself.
 export const BETA_VERSION = "Beta 0.8.0 · Phase 8";
 export const RELEASE_NOTES = [
+  { version: "Commercial Launch · Beta", date: "2026-12-12", notes: [
+    "Premium onboarding with guided tutorial steps and starter-quest goals.",
+    "Kingdom Membership and Eternal Winter Season Pass architecture — cosmetic/social only, not yet on sale, payments disabled, revenue $0.",
+    "Expanded SNOW GOLD cosmetic store: weapon skins, emotes, profile themes and town decorations with purchase confirmation.",
+    "Sponsors are shown only with an approved agreement flag; business dashboard reports verified records only.",
+  ] },
   { version: "Beta 0.8.0 · Phase 8", date: "2026-12-12", notes: [
     "Controlled public beta: invite-code registration, terms/privacy/community rules, bug reporting and player support tickets.",
     "Public status page with maintenance notices and release notes.",
@@ -382,7 +398,7 @@ async function betaStatus(db: Db) {
     registeredAccounts: accounts.length,
     serverTime: new Date().toISOString(),
     releaseNotes: RELEASE_NOTES,
-    payments: "No payment provider is connected. Cosmetics cost SNOW GOLD earned in-game; real-money revenue is $0.",
+    payments: "Payments are not enabled and nothing is on sale for real money. Cosmetics cost SNOW GOLD earned in-game; membership and season pass are architecture only; real-money revenue is $0.",
   };
 }
 function newInviteCode(): string {
@@ -509,6 +525,22 @@ function grantCosmetic(st: CharState, cosmeticId: string): string {
   const c = COSMETICS.find((x) => x.id === cosmeticId);
   return c ? ` 🎀 Cosmetic unlocked: ${c.icon} ${c.name} (equip it in Shop → Cosmetics)!` : "";
 }
+// ---- Commercial launch helpers (no migration: settings + character JSON) ----
+async function loadExpenses(db: Db): Promise<OperatingExpense[]> {
+  return parseExpenses(await getSetting(db, "commercial_expenses"));
+}
+async function saveExpenses(db: Db, expenses: OperatingExpense[]) {
+  await setSetting(db, "commercial_expenses", JSON.stringify(expenses.slice(0, 200)));
+}
+function grantProductCosmetics(st: CharState, productId: string): string {
+  const product = productById(productId);
+  if (!product) return "";
+  let msg = "";
+  for (const id of product.grantsCosmetics) msg += grantCosmetic(st, id);
+  if (product.grantsBadge) msg += awardBadge(st, product.grantsBadge);
+  return msg;
+}
+
 // Dynamic NPC pricing from real supply/demand: merchant buys in the last
 // 7 days raise the buy price (cap +30%), marketplace supply lowers it
 // (cap -10%); heavy selling to the merchant lowers the sell price (cap -30%).
@@ -719,6 +751,7 @@ function heroSummary(h: HeroInfo, online: Map<number, typeof schema.presence.$in
     totalLevel: totalLevel(h.st), combatLevel: levelForXp(h.st.skills.combat ?? 0),
     hp: h.st.hp, maxHp: h.st.maxHp,
     guild: guildName, online: !!p, isYou: h.accountId === meId,
+    member: isMember(h.st.commercial.membership, Date.now()),
     lastSeenAt: p ? p.updatedAt.toISOString() : null,
   };
 }
@@ -904,6 +937,16 @@ async function fullState(ctx: Ctx, account: Account | null) {
     expedition: EXPEDITION, dragonTiers: DRAGON_TIERS, snowballTiers: SNOWBALL_TIERS,
     guildTiers: GUILD_TIERS, cosmetics: cosmeticsAll.filter((c) => c.available), badges: EVENT_BADGES,
     communityGoals: COMMUNITY_GOALS, chainPrep: CHAIN_PREP,
+    commercial: {
+      paymentsEnabled: PAYMENTS_ENABLED,
+      paymentsNote: PAYMENTS_DISABLED_MESSAGE,
+      membershipPlans: MEMBERSHIP_PLANS,
+      seasonPassProduct: SEASON_PASS_PRODUCT,
+      supporterPacks: SUPPORTER_PACKS,
+      products: PRODUCT_CATALOG,
+      season: SEASON,
+      onboardingSteps: ONBOARDING_STEPS,
+    },
   };
   if (!account) {
     const legacy = await db.select().from(schema.characters)
@@ -911,7 +954,7 @@ async function fullState(ctx: Ctx, account: Account | null) {
     const acctCount = (await db.select().from(schema.accounts)).length;
     return {
       character: null, listings: [], chat: [], settings: {}, catalog,
-      account: null, others: [], leaderboard: [], phase5: null, phase6: null,
+      account: null, others: [], leaderboard: [], phase5: null, phase6: null, commercial: null,
       phase7: { maintenance: wcfg.maintenance, maintenanceMessage: wcfg.maintenanceMessage, customEvents: [] },
       phase8: { ...(await betaStatus(db)), myTickets: [] },
       legacyAvailable: legacy.length > 0 && acctCount === 0,
@@ -972,6 +1015,7 @@ async function fullState(ctx: Ctx, account: Account | null) {
       dungeonClears: p.st.counters.dungeon_clear ?? 0,
       deliveries: p.st.counters.delivery_done ?? 0,
       zonesDiscovered: p.st.discoveredZones.length,
+      member: isMember(p.st.commercial.membership, Date.now()),
       isYou: p.accountId === account.id,
     }))
     .sort((a, b) => b.totalXp - a.totalXp)
@@ -1066,9 +1110,14 @@ async function fullState(ctx: Ctx, account: Account | null) {
     .where(eq(schema.rewardClaims.accountId, account.id)).orderBy(desc(schema.rewardClaims.id)).limit(30));
   const myPurchases = (await db.select().from(schema.purchases)
     .where(eq(schema.purchases.accountId, account.id)).orderBy(desc(schema.purchases.id)).limit(30));
+  // Commercial launch: a sponsor is shown only with an approved agreement
+  // flag, active status, and inside its campaign window. Never otherwise.
   const activeSponsors = (await db.select().from(schema.sponsorships))
-    .filter((sp) => sp.status === "active")
-    .map((sp) => ({ id: sp.id, brand: sp.brand }));
+    .filter((sp) => sponsorDisplayable(sp, Date.now()))
+    .map((sp) => {
+      const meta = parseSponsorMeta(sp.notes);
+      return { id: sp.id, brand: sp.brand, campaignType: meta.campaignType, placement: meta.placement };
+    });
   const phase6 = {
     config: cfg,
     shopPrices: prices.shop, sellPrices: prices.sellPrices, marketSupply: prices.market,
@@ -1131,6 +1180,54 @@ async function fullState(ctx: Ctx, account: Account | null) {
       sessionCount: mySessions.length,
     },
     others, leaderboard, phase5, phase6,
+    commercial: char ? (() => {
+      const st = char.st;
+      const now = Date.now();
+      const points = seasonPoints(st.counters);
+      const nextTier = SEASON.tiers.find((t) => points < t.points) ?? null;
+      const totalLvl = totalLevel(st);
+      return {
+        paymentsEnabled: PAYMENTS_ENABLED,
+        membership: {
+          status: membershipStatus(st.commercial.membership, now),
+          active: isMember(st.commercial.membership, now),
+          planId: st.commercial.membership?.planId ?? null,
+          source: st.commercial.membership?.source ?? null,
+          expiresAt: st.commercial.membership ? new Date(st.commercial.membership.expiresAt).toISOString() : null,
+          cancelledAt: st.commercial.membership?.cancelledAt ? new Date(st.commercial.membership.cancelledAt).toISOString() : null,
+        },
+        seasonPass: {
+          seasonId: st.commercial.seasonPass.seasonId,
+          premium: st.commercial.seasonPass.premium,
+          premiumSource: st.commercial.seasonPass.premiumSource,
+          points,
+          maxPoints: SEASON.missions.reduce((sum, m) => sum + m.points, 0),
+          missions: seasonMissionProgress(st.counters),
+          claimedFree: st.commercial.seasonPass.claimedFree,
+          claimedPremium: st.commercial.seasonPass.claimedPremium,
+          nextTier: nextTier ? { tier: nextTier.tier, points: nextTier.points, remaining: nextTier.points - points } : null,
+        },
+        onboarding: {
+          ...onboardingProgress(st.counters, st.commercial.onboarding),
+          welcomedAt: st.commercial.onboarding.welcomedAt,
+          dismissedAt: st.commercial.onboarding.dismissedAt,
+          completedAt: st.commercial.onboarding.completedAt,
+        },
+        appearanceSlots: st.commercial.appearanceSlots,
+        appearanceSlotLimit: appearanceSlotLimit(st.commercial.membership, now),
+        goals: {
+          totalLevel: totalLvl,
+          nextUnlocks: [
+            ...(totalLvl < 12 ? [{ label: "Frozen Mines unlock", detail: `Total level ${totalLvl}/12`, remaining: 12 - totalLvl }] : []),
+            ...(totalLvl < 20 ? [{ label: "Ice Kingdom unlock", detail: `Total level ${totalLvl}/20`, remaining: 20 - totalLvl }] : []),
+            ...(totalLvl >= 20 ? [{ label: "All regions unlocked", detail: "Royal Dungeon, co-op bosses and arena seasons await", remaining: 0 }] : []),
+          ],
+          dailyReady: st.lastDaily !== new Date().toISOString().slice(0, 10),
+          dailyStreak: st.dailyStreak,
+          dailyResetsAt: new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate() + 1)).toISOString(),
+        },
+      };
+    })() : null,
     phase7: {
       maintenance: wcfg.maintenance, maintenanceMessage: wcfg.maintenanceMessage,
       myRole: staffRole(account),
@@ -1389,10 +1486,13 @@ async function buildReport(db: Db, type: string): Promise<{ slug: string; title:
     const paymentRows = await db.select().from(schema.sponsorPayments);
     const impressionRows = await db.select().from(schema.sponsorImpressions);
     if (type === "sponsors") {
-      return { slug: "sponsors", title: "Sponsor report", note: "Impressions = unique player-days the sponsor credit was shown in Events.",
+      return { slug: "sponsors", title: "Sponsor report", note: "Impressions = unique player-days the sponsor credit was shown. Only approved-agreement, active, in-window sponsors are ever displayed.",
         rows: sponsorRows.map((sp) => {
           const payments = paymentRows.filter((pp) => pp.sponsorId === sp.id);
+          const meta = parseSponsorMeta(sp.notes);
           return { brand: sp.brand, status: sp.status, contact: sp.contact, valueNote: sp.valueNote,
+            agreementApproved: meta.agreementApproved, campaignType: meta.campaignType,
+            placement: meta.placement, displayable: sponsorDisplayable(sp, Date.now()),
             startsAt: sp.startsAt?.toISOString() ?? "", endsAt: sp.endsAt?.toISOString() ?? "",
             impressions: impressionRows.filter((i) => i.sponsorId === sp.id).length,
             verifiedPayments: payments.length,
@@ -1572,6 +1672,76 @@ async function adminOverview(
     suspicious,
     ...extra,
   };
+  if (can(role, "economy_view") || can(role, "commercial_manage")) {
+    // Business dashboard: verified records only. Membership/season counts
+    // are staff test grants (sales are 0 while payments are disabled);
+    // SNOW GOLD cosmetic sales stay separate from real money.
+    const expenses = await loadExpenses(db);
+    const memberHeroes = parsed.filter((pp) => isMember(pp.st.commercial.membership, now));
+    const premiumHeroes = parsed.filter((pp) => pp.st.commercial.seasonPass.premium);
+    const gross = validPayments.map((pp) => ({ currency: pp.currency, amountMinor: pp.amountMinor }));
+    const totals = netProfitByCurrency(gross, [], [], expenses);
+    data.commercial = {
+      paymentsEnabled: PAYMENTS_ENABLED,
+      paymentsNote: PAYMENTS_DISABLED_MESSAGE,
+      registeredUsers: accountRows.length,
+      heroes: charRows.length,
+      dau: dau.size, wau: wau.size, mau: mau.size,
+      retention7dPct: cohort.length ? Math.round((retained / cohort.length) * 100) : null,
+      retentionCohort: cohort.length,
+      retentionNote: cohort.length === 0
+        ? "No account is 7+ days old yet, so retention is not measurable."
+        : "Share of accounts created 7+ days ago that were active in the last 7 days.",
+      membership: {
+        activeMembers: memberHeroes.length,
+        byPlan: Object.fromEntries(MEMBERSHIP_PLANS.map((plan) => [
+          plan.id, memberHeroes.filter((pp) => pp.st.commercial.membership?.planId === plan.id).length])),
+        adminGrants: parsed.filter((pp) => pp.st.commercial.membership?.source === "admin_grant").length,
+        subscriptionsSold: 0,
+        note: "Membership is not on sale. Active members above are staff test grants only and are not revenue.",
+      },
+      seasonPass: {
+        premiumHolders: premiumHeroes.length,
+        adminGrants: premiumHeroes.filter((pp) => pp.st.commercial.seasonPass.premiumSource === "admin_grant").length,
+        passesSold: 0,
+        freeClaims: parsed.reduce((sum, pp) => sum + pp.st.commercial.seasonPass.claimedFree.length, 0),
+        premiumClaims: parsed.reduce((sum, pp) => sum + pp.st.commercial.seasonPass.claimedPremium.length, 0),
+        note: "Premium track is not on sale. Holders above are staff test grants only.",
+      },
+      onboarding: {
+        welcomed: parsed.filter((pp) => pp.st.commercial.onboarding.welcomedAt !== null).length,
+        completed: parsed.filter((pp) => pp.st.commercial.onboarding.completedAt !== null).length,
+        stepsClaimed: parsed.reduce((sum, pp) => sum + pp.st.commercial.onboarding.claimedSteps.length, 0),
+      },
+      cosmeticSalesGold: {
+        purchases: completedPurchases.length,
+        snowGold: completedPurchases.reduce((sum, pp) => sum + pp.priceGold, 0),
+        reversed: purchaseRows.filter((pp) => pp.status === "reversed").length,
+        note: "SNOW GOLD only — internal currency, never real-money revenue.",
+      },
+      sponsorship: {
+        records: sponsorRows.length,
+        displayable: sponsorRows.filter((sp) => sponsorDisplayable(sp, now)).length,
+        impressions: impressionRows.length,
+        verifiedIncome: Object.entries(revenueByCurrency).map(([currency, minor]) => ({ currency, amount: minor / 100 })),
+        note: "Sponsor income is separate from player revenue. Only approved-agreement, active, in-window sponsors are displayed.",
+      },
+      finances: {
+        totals: totals.map((t) => ({
+          currency: t.currency,
+          gross: t.grossMinor / 100, refunds: t.refundsMinor / 100,
+          fees: t.feesMinor / 100, expenses: t.expensesMinor / 100, net: t.netMinor / 100,
+        })),
+        grossRevenueNote: validPayments.length === 0
+          ? "Gross revenue $0 — no payment provider connected and no verified sponsorship payments recorded."
+          : "Gross revenue is verified sponsorship payments only; player payments are disabled.",
+        refundsNote: "Refunds $0 — payments are disabled. Sponsor payment reversal is gated on verified backup + migration.",
+        feesNote: "Payment fees $0 — no payment provider is connected.",
+        definitions: REVENUE_DEFINITIONS,
+      },
+      expenses: expenses.map((e) => ({ ...e, amount: e.amountMinor / 100 })),
+    };
+  }
   if (can(role, "players_view")) {
     const muteRows = await db.select().from(schema.chatMutes);
     const search = (args.search ?? "").toLowerCase();
@@ -1621,6 +1791,14 @@ async function adminOverview(
           doneQuests: st.doneQuests, activeQuests: Object.keys(st.activeQuests),
           claimedAchievements: st.claimedAchievements, counters: st.counters,
           discoveredZones: st.discoveredZones.length, arenaRating: st.arenaRating,
+          membership: {
+            status: membershipStatus(st.commercial.membership, now),
+            planId: st.commercial.membership?.planId ?? null,
+            source: st.commercial.membership?.source ?? null,
+            expiresAt: st.commercial.membership ? new Date(st.commercial.membership.expiresAt).toISOString() : null,
+          },
+          seasonPremium: st.commercial.seasonPass.premium,
+          seasonPoints: seasonPoints(st.counters),
         } : null,
         // Audit Fix Batch 1: financial history needs economy_view.
         ledgerRestricted: !can(role, "economy_view"),
@@ -1766,8 +1944,11 @@ async function adminOverview(
   if (can(role, "sponsors_manage") || can(role, "economy_view")) {
     data.sponsorships = sponsorRows.map((sp) => {
       const payments = paymentRows.filter((pp) => pp.sponsorId === sp.id);
+      const meta = parseSponsorMeta(sp.notes);
       return { id: sp.id, brand: sp.brand, contact: sp.contact, status: sp.status,
-        valueNote: sp.valueNote, notes: sp.notes,
+        valueNote: sp.valueNote, notes: meta.text,
+        agreementApproved: meta.agreementApproved, campaignType: meta.campaignType,
+        placement: meta.placement, displayable: sponsorDisplayable(sp, now),
         startsAt: sp.startsAt?.toISOString() ?? null, endsAt: sp.endsAt?.toISOString() ?? null,
         createdAt: sp.createdAt.toISOString(),
         impressions: impressionRows.filter((i) => i.sponsorId === sp.id).length,
@@ -1840,9 +2021,10 @@ async function adminOverview(
       })) : [],
       paymentReadiness: {
         provider: "none (not activated)",
-        model: "Cosmetics only, no pay-to-win, no gambling, no paid-entry competitions, no mandatory wallet/crypto.",
-        candidates: "Razorpay / Cashfree / PayU (India, UPI + cards, ~2% + GST) — see PHASE8-REPORT.md. Activation needs owner approval, business KYC, GST and compliance review.",
-        revenue: "Verified real-money revenue stays $0 until a provider transaction is verified.",
+        paymentsEnabled: PAYMENTS_ENABLED,
+        model: "Cosmetics only, no pay-to-win, no gambling, no paid-entry competitions, no mandatory wallet/crypto. Membership, season pass and supporter packs are catalogued with placeholder pricing and are not on sale.",
+        candidates: "Razorpay / Cashfree / PayU (India, UPI + cards) — see COMMERCIAL-LAUNCH-REPORT.md owner activation checklist: provider approval, pricing, KYC, GST/tax, terms, refund policy, webhook secret, and the gated orders/transactions migration.",
+        revenue: "Verified real-money revenue stays $0 until a provider transaction is verified. Staff membership/season grants are tests, never sales.",
       },
     };
   }
@@ -4335,6 +4517,181 @@ export const Actions = {
     },
   }),
 
+
+  commercialAction: defineAction({
+    description: "Commercial launch player actions: premium onboarding/tutorial step claims, Eternal Winter season pass free/premium track claims, membership cancellation (access continues to expiry), character appearance slots, equipped emotes, and real-money purchase attempts — which are honestly rejected because payments are not enabled and nothing is on sale. SNOW GOLD stays internal currency only.",
+    request: z.object({
+      ...auth,
+      action: z.enum(["welcome_dismiss", "tutorial_claim", "restart_onboarding",
+        "season_claim", "purchase", "cancel_membership",
+        "save_slot", "load_slot", "delete_slot", "use_emote"]),
+      stepId: z.string().max(60).optional(),
+      track: z.enum(["free", "premium"]).optional(),
+      tier: z.number().int().min(1).max(20).optional(),
+      productId: z.string().max(80).optional(),
+      slotIndex: z.number().int().min(0).max(4).optional(),
+      slotName: z.string().trim().max(24).optional(),
+    }),
+    response: result,
+    async handler(ctx, args) {
+      return guard(ctx, args, "commercialAction", async (db, account) => {
+        const char = await loadChar(db, account.id);
+        if (!char) return { ok: false, message: "Create a character first." };
+        const st = char.st;
+        const now = Date.now();
+        if (args.action === "purchase") {
+          // Architecture only: order creation is validated server-side and
+          // then rejected while payments are disabled. No charge, no
+          // entitlement, no simulated success — ever.
+          const draft = createOrderDraft(args.productId ?? "", account.id,
+            args.requestId ?? `purchase-${account.id}-${now}`, now);
+          await audit(db, account.id, "purchase_attempt_disabled",
+            `${args.productId ?? "unknown"} rejected: payments not enabled`);
+          return { ok: false, message: draft.error ?? PAYMENTS_DISABLED_MESSAGE };
+        }
+        if (args.action === "welcome_dismiss") {
+          if (st.commercial.onboarding.welcomedAt === null) {
+            st.commercial.onboarding.welcomedAt = now;
+          }
+          st.commercial.onboarding.dismissedAt = now;
+          await saveChar(db, char);
+          return { ok: true, message: "Welcome to Christmas Kingdom! Your guided tutorial is in Kingdom Plus whenever you want it." };
+        }
+        if (args.action === "restart_onboarding") {
+          st.commercial.onboarding.welcomedAt = null;
+          st.commercial.onboarding.dismissedAt = null;
+          await saveChar(db, char);
+          return { ok: true, message: "Tutorial restarted — the welcome guide will show again. Claimed step rewards stay claimed." };
+        }
+        if (args.action === "tutorial_claim") {
+          const step = ONBOARDING_STEPS.find((x) => x.id === args.stepId);
+          if (!step) return { ok: false, message: "That tutorial step does not exist." };
+          const progress = st.counters[step.counter] ?? 0;
+          if (progress < step.target) {
+            return { ok: false, message: `${step.title}: ${progress}/${step.target}. ${step.desc}` };
+          }
+          if (st.commercial.onboarding.claimedSteps.includes(step.id)) {
+            return { ok: false, message: "That tutorial reward is already claimed." };
+          }
+          if (!(await claimOnce(db, account.id, `onboarding:${step.id}`, "onboarding", step.title, step.rewardGold))) {
+            return { ok: false, message: "That tutorial reward is already claimed." };
+          }
+          st.commercial.onboarding.claimedSteps.push(step.id);
+          if (st.commercial.onboarding.welcomedAt === null) st.commercial.onboarding.welcomedAt = now;
+          const prog = onboardingProgress(st.counters, st.commercial.onboarding);
+          let msg = `Tutorial step complete: ${step.title}! +${step.rewardGold} SNOW GOLD. (${prog.doneCount}/${prog.total} steps)`;
+          if (prog.complete && st.commercial.onboarding.completedAt === null) {
+            st.commercial.onboarding.completedAt = now;
+            msg += " 🎓 Tutorial complete — the kingdom is yours. Next goals: Frozen Mines at total Lv 12, Ice Kingdom at total Lv 20.";
+          }
+          await gainGold(db, account.id, char.id, st, step.rewardGold, `Tutorial: ${step.title}`);
+          await audit(db, account.id, "onboarding_claim", step.id);
+          await saveChar(db, char);
+          return { ok: true, message: msg };
+        }
+        if (args.action === "season_claim") {
+          const track = args.track ?? "free";
+          const tier = args.tier ?? 0;
+          const points = seasonPoints(st.counters);
+          const error = seasonClaimError(st.commercial.seasonPass, track, tier, points);
+          if (error) return { ok: false, message: error };
+          const def = SEASON.tiers.find((t) => t.tier === tier);
+          if (!def) return { ok: false, message: "That season tier does not exist." };
+          const reward = track === "free" ? def.free : def.premium;
+          if (!(await claimOnce(db, account.id,
+            `season:${SEASON.id}:${track}:${tier}`, "season_pass",
+            `${SEASON.name} tier ${tier} ${track}`, reward.gold))) {
+            return { ok: false, message: "That season reward is already claimed." };
+          }
+          if (track === "free") st.commercial.seasonPass.claimedFree.push(tier);
+          else st.commercial.seasonPass.claimedPremium.push(tier);
+          let msg = `❄️ ${SEASON.name} tier ${tier} (${track}) claimed: ${reward.label}.`;
+          if (reward.gold > 0) {
+            await gainGold(db, account.id, char.id, st, reward.gold, `Season pass tier ${tier} ${track}`);
+          }
+          if (reward.item && ITEMS[reward.item]) give(st, reward.item);
+          if (reward.cosmeticId) msg += grantCosmetic(st, reward.cosmeticId);
+          await audit(db, account.id, "season_claim", `${track}:${tier}`);
+          await saveChar(db, char);
+          return { ok: true, message: msg };
+        }
+        if (args.action === "cancel_membership") {
+          const { ent, error } = cancelMembership(st.commercial.membership, now);
+          if (error) return { ok: false, message: error };
+          st.commercial.membership = ent;
+          await audit(db, account.id, "membership_cancel", ent?.planId ?? "");
+          await saveChar(db, char);
+          return { ok: true, message: `Membership cancelled. Cosmetic/social benefits continue until ${ent ? new Date(ent.expiresAt).toLocaleDateString() : "expiry"}; nothing renews and nothing was charged.` };
+        }
+        if (args.action === "save_slot") {
+          const limit = appearanceSlotLimit(st.commercial.membership, now);
+          const index = args.slotIndex ?? st.commercial.appearanceSlots.length;
+          if (index >= limit) {
+            return { ok: false, message: `You have ${limit} appearance slot${limit === 1 ? "" : "s"}${limit === 1 ? " — Kingdom Membership (not yet on sale) raises this to 5" : ""}.` };
+          }
+          const slot = {
+            name: (args.slotName || `Look ${index + 1}`).slice(0, 24),
+            outfit: st.outfit, hair: st.hair, pet: st.pet,
+          };
+          st.commercial.appearanceSlots[index] = slot;
+          await saveChar(db, char);
+          return { ok: true, message: `Appearance slot saved: ${slot.name}.` };
+        }
+        if (args.action === "load_slot") {
+          const slot = st.commercial.appearanceSlots[args.slotIndex ?? -1];
+          if (!slot) return { ok: false, message: "That appearance slot is empty." };
+          st.outfit = slot.outfit; st.hair = slot.hair; st.pet = slot.pet;
+          await saveChar(db, char);
+          return { ok: true, message: `Look loaded: ${slot.name}.` };
+        }
+        if (args.action === "delete_slot") {
+          const index = args.slotIndex ?? -1;
+          if (!st.commercial.appearanceSlots[index]) return { ok: false, message: "That appearance slot is empty." };
+          st.commercial.appearanceSlots.splice(index, 1);
+          await saveChar(db, char);
+          return { ok: true, message: "Appearance slot deleted." };
+        }
+        if (args.action === "use_emote") {
+          const emoteId = st.equippedCosmetics.emote;
+          if (!emoteId) {
+            return { ok: false, message: "Equip an emote first in Shop → Cosmetics → Emotes." };
+          }
+          const def = COSMETICS.find((c) => c.id === emoteId);
+          if (!def || !st.cosmetics.includes(emoteId)) {
+            return { ok: false, message: "That emote is not in your collection." };
+          }
+          await db.insert(schema.chatLog).values({
+            accountId: account.id, sender: st.name, channel: "local", world: st.world,
+            text: `${def.icon} ${st.name} uses ${def.name}.`,
+          });
+          bump(st, "emote_used");
+          await saveChar(db, char);
+          return { ok: true, message: `${def.icon} ${def.name} shown to heroes in ${st.world}.` };
+        }
+        return { ok: false, message: "Unknown commercial action." };
+      });
+    },
+  }),
+
+  paymentWebhook: defineAction({
+    description: "Payment provider webhook endpoint (architecture only). While payments are disabled it always rejects and grants nothing; signed-webhook validation activates only with an owner-approved provider.",
+    request: z.object({
+      payload: z.string().max(20000).optional(),
+      signature: z.string().max(200).optional(),
+    }),
+    response: result,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      if (rateLimited("paymentWebhook", 30, 60_000)) {
+        return { ok: false, message: "Too many webhook attempts.", state: null, sessionToken: null, recoveryCode: null };
+      }
+      const out = await handlePaymentWebhook(args.payload ?? "", args.signature ?? "");
+      await securityEvent(db, null, "payment_webhook_rejected",
+        "Webhook received while payments are disabled; rejected, nothing granted.");
+      return { ok: out.ok, message: out.error, state: null, sessionToken: null, recoveryCode: null };
+    },
+  }),
+
   reportPlayer: defineAction({
     description: "Reports another player to the moderation team with a reason; staff review it in the command center.",
     request: z.object({
@@ -4365,12 +4722,13 @@ export const Actions = {
   }),
 
   sponsorImpression: defineAction({
-    description: "Records that an active sponsor credit was shown to this player today (once per sponsor per day).",
+    description: "Records that an approved-agreement sponsor credit was shown to this player today (once per sponsor per day). Sponsors without an approved agreement are never shown or counted.",
     request: z.object({ ...auth }),
     response: result,
     async handler(ctx, args) {
       return guard(ctx, args, "sponsorImpression", async (db, account) => {
-        const active = (await db.select().from(schema.sponsorships)).filter((sp) => sp.status === "active");
+        const active = (await db.select().from(schema.sponsorships))
+          .filter((sp) => sponsorDisplayable(sp, Date.now()));
         const day = new Date().toISOString().slice(0, 10);
         for (const sp of active) {
           await db.insert(schema.sponsorImpressions)
@@ -4439,6 +4797,9 @@ export const Actions = {
         "report_resolve", "report_dismiss", "note_add",
         "backup_create", "backup_verify", "backup_restore_test", "backup_config",
         "beta_set_mode", "beta_invite_create", "beta_invite_revoke", "beta_announcement", "ticket_reply",
+        "membership_grant", "membership_revoke", "membership_cancel_admin",
+        "season_premium_grant", "season_premium_revoke",
+        "expense_add", "expense_delete",
         "integrity_check"]),
       eventId: z.string().max(60).optional(),
       messageId: z.number().int().optional(),
@@ -4496,6 +4857,13 @@ export const Actions = {
       ticketStatus: z.enum(["open", "in_progress", "resolved", "closed"]).optional(),
       reply: z.string().trim().max(2000).optional(),
       retentionDays: z.number().int().min(1).max(3650).optional(),
+      planId: z.string().max(60).optional(),
+      days: z.number().int().min(1).max(3650).optional(),
+      agreementApproved: z.boolean().optional(),
+      campaignType: z.enum(["seasonal_event", "brand_placement", "community_competition", "cosmetic_collection", "general"]).optional(),
+      placement: z.string().trim().max(80).optional(),
+      expenseId: z.string().max(60).optional(),
+      expenseCategory: z.string().trim().max(60).optional(),
     }),
     response: z.object({
       ok: z.boolean(), message: z.string(), state: z.any().nullable(),
@@ -4531,6 +4899,10 @@ export const Actions = {
         beta_set_mode: "beta_manage", beta_invite_create: "beta_manage",
         beta_invite_revoke: "beta_manage", beta_announcement: "beta_manage",
         ticket_reply: "tickets_manage",
+        membership_grant: "commercial_manage", membership_revoke: "commercial_manage",
+        membership_cancel_admin: "commercial_manage",
+        season_premium_grant: "commercial_manage", season_premium_revoke: "commercial_manage",
+        expense_add: "commercial_manage", expense_delete: "commercial_manage",
       };
       const DESTRUCTIVE = new Set(["reset_character", "sponsor_delete", "custom_event_delete",
         "reverse_purchase", "reverse_market", "sponsor_payment_add"]);
@@ -4967,12 +5339,18 @@ export const Actions = {
             if (!args.brand) return { ok: false, message: "Enter the brand / partner name." };
             await db.insert(schema.sponsorships).values({
               brand: args.brand, contact: args.contact ?? "", status: args.sponsorStatus ?? "prospect",
-              valueNote: args.valueNote ?? "", notes: args.notes ?? "",
+              valueNote: args.valueNote ?? "",
+              notes: encodeSponsorMeta({
+                agreementApproved: args.agreementApproved === true,
+                campaignType: (args.campaignType ?? "general") as SponsorCampaignType,
+                placement: args.placement ?? "", text: args.notes ?? "",
+              }),
               startsAt: args.startsAt ? new Date(args.startsAt) : args.sponsorStatus === "active" ? new Date() : null,
               endsAt: args.endsAt ? new Date(args.endsAt) : null,
             });
-            await audit(db, account.id, "admin_sponsor_add", args.brand);
-            return { ok: true, message: `Sponsorship record added: ${args.brand} (${args.sponsorStatus ?? "prospect"}).` };
+            await audit(db, account.id, "admin_sponsor_add",
+              `${args.brand} agreement=${args.agreementApproved === true ? "approved" : "not approved"}`);
+            return { ok: true, message: `Sponsorship record added: ${args.brand} (${args.sponsorStatus ?? "prospect"}). ${args.agreementApproved ? "Approved agreement recorded — it can be displayed while active and in window." : "No approved agreement flag — it will not be displayed to players."}` };
           }
           const rows = await db.select().from(schema.sponsorships)
             .where(eq(schema.sponsorships.id, args.sponsorId ?? -1)).limit(1);
@@ -5007,15 +5385,23 @@ export const Actions = {
             return { ok: true, message: `Verified sponsorship payment recorded for ${sponsor.brand}: ${(args.amountMinor / 100).toFixed(2)} ${(args.currency ?? "USD").toUpperCase()}.` };
           }
           const status = args.sponsorStatus ?? sponsor.status;
+          const priorMeta = parseSponsorMeta(sponsor.notes);
           await db.update(schema.sponsorships).set({
             brand: args.brand ?? sponsor.brand, contact: args.contact ?? sponsor.contact,
-            status, valueNote: args.valueNote ?? sponsor.valueNote, notes: args.notes ?? sponsor.notes,
+            status, valueNote: args.valueNote ?? sponsor.valueNote,
+            notes: encodeSponsorMeta({
+              agreementApproved: args.agreementApproved ?? priorMeta.agreementApproved,
+              campaignType: (args.campaignType ?? priorMeta.campaignType) as SponsorCampaignType,
+              placement: args.placement ?? priorMeta.placement,
+              text: args.notes ?? priorMeta.text,
+            }),
             startsAt: args.startsAt ? new Date(args.startsAt) : status === "active" && !sponsor.startsAt ? new Date() : sponsor.startsAt,
             endsAt: args.endsAt ? new Date(args.endsAt) : status === "ended" ? new Date() : sponsor.endsAt,
             updatedAt: new Date(),
           }).where(eq(schema.sponsorships.id, sponsor.id));
-          await audit(db, account.id, "admin_sponsor_update", `${sponsor.brand} -> ${status}`);
-          return { ok: true, message: `Sponsorship updated: ${args.brand ?? sponsor.brand} (${status}).` };
+          await audit(db, account.id, "admin_sponsor_update",
+            `${sponsor.brand} -> ${status} agreement=${(args.agreementApproved ?? priorMeta.agreementApproved) ? "approved" : "not approved"}`);
+          return { ok: true, message: `Sponsorship updated: ${args.brand ?? sponsor.brand} (${status}). Display to players requires approved agreement + active + in campaign window.` };
         }
         if (args.action === "reverse_purchase") {
           const rows = await db.select().from(schema.purchases)
@@ -5070,6 +5456,91 @@ export const Actions = {
           await audit(db, account.id, "admin_reverse_market",
             `#${tx.id} ${tx.qty}x ${ITEMS[tx.itemId]?.name} @ ${tx.price} fee ${tx.fee}`, tx.buyerId);
           return { ok: true, message: `Marketplace sale #${tx.id} reversed: item returned to seller, ${tx.price} SNOW GOLD refunded to buyer (fee included).` };
+        }
+
+        if (["membership_grant", "membership_revoke", "membership_cancel_admin",
+          "season_premium_grant", "season_premium_revoke"].includes(args.action)) {
+          const target = await targetAccount();
+          if (!target) return { ok: false, message: "Target account not found. Pick a player first." };
+          if (rankOfRole(staffRole(target)) > rankOfRole(role)) {
+            return { ok: false, message: "That account outranks your staff role." };
+          }
+          const hero = await loadChar(db, target.id);
+          if (!hero) return { ok: false, message: "That account has no hero yet." };
+          const nowMs = Date.now();
+          if (args.action === "membership_grant") {
+            const plan = MEMBERSHIP_PLANS.find((pl) => pl.id === args.planId) ?? MEMBERSHIP_PLANS[0];
+            if (!plan) return { ok: false, message: "Unknown membership plan." };
+            const days = args.days ?? plan.periodDays ?? 30;
+            hero.st.commercial.membership = grantMembership(
+              hero.st.commercial.membership, plan.id, days, account.id, nowMs);
+            const granted = grantProductCosmetics(hero.st, plan.id);
+            await audit(db, account.id, "admin_membership_grant",
+              `${target.username} ${plan.id} ${days}d (staff test grant, not a sale)`, target.id);
+            await saveChar(db, hero);
+            return { ok: true, message: `Membership test grant: ${target.username} has ${plan.name} for ${days} day(s), until ${new Date(hero.st.commercial.membership.expiresAt).toLocaleDateString()}. This is a staff grant for testing — not a sale, not revenue.${granted}` };
+          }
+          if (args.action === "membership_revoke") {
+            const { ent, error } = revokeMembership(hero.st.commercial.membership, nowMs);
+            if (error) return { ok: false, message: error };
+            hero.st.commercial.membership = ent;
+            await audit(db, account.id, "admin_membership_revoke", target.username, target.id);
+            await saveChar(db, hero);
+            return { ok: true, message: `Membership revoked for ${target.username}. Owned cosmetics stay owned; member benefits stop.` };
+          }
+          if (args.action === "membership_cancel_admin") {
+            const { ent, error } = cancelMembership(hero.st.commercial.membership, nowMs);
+            if (error) return { ok: false, message: error };
+            hero.st.commercial.membership = ent;
+            await audit(db, account.id, "admin_membership_cancel", target.username, target.id);
+            await saveChar(db, hero);
+            return { ok: true, message: `Membership cancelled for ${target.username}; benefits continue until ${ent ? new Date(ent.expiresAt).toLocaleDateString() : "expiry"}.` };
+          }
+          if (args.action === "season_premium_grant") {
+            hero.st.commercial.seasonPass = {
+              ...hero.st.commercial.seasonPass, seasonId: SEASON.id,
+              premium: true, premiumSource: "admin_grant", premiumGrantedAt: nowMs,
+            };
+            const granted = grantProductCosmetics(hero.st, SEASON_PASS_PRODUCT.id);
+            await audit(db, account.id, "admin_season_premium_grant",
+              `${target.username} ${SEASON.id} (staff test grant, not a sale)`, target.id);
+            await saveChar(db, hero);
+            return { ok: true, message: `Season premium test grant: ${target.username} can claim the ${SEASON.name} premium track. Staff grant for testing — not a sale, not revenue.${granted}` };
+          }
+          hero.st.commercial.seasonPass = {
+            ...hero.st.commercial.seasonPass, premium: false,
+            premiumSource: null, premiumGrantedAt: null,
+          };
+          await audit(db, account.id, "admin_season_premium_revoke", target.username, target.id);
+          await saveChar(db, hero);
+          return { ok: true, message: `Season premium revoked for ${target.username}. Already-claimed rewards stay claimed.` };
+        }
+        if (args.action === "expense_add") {
+          if (!args.amountMinor || !args.expenseCategory) {
+            return { ok: false, message: "Expense needs a category and an amount. Record only real operating expenses." };
+          }
+          const expenses = await loadExpenses(db);
+          const expense: OperatingExpense = {
+            id: `exp_${Date.now().toString(36)}_${expenses.length}`,
+            category: args.expenseCategory.slice(0, 60),
+            note: (args.notes ?? "").slice(0, 300),
+            amountMinor: args.amountMinor,
+            currency: (args.currency ?? "USD").toUpperCase().slice(0, 8),
+            at: new Date().toISOString(), recordedBy: account.id,
+          };
+          expenses.unshift(expense);
+          await saveExpenses(db, expenses);
+          await audit(db, account.id, "admin_expense_add",
+            `${expense.category} ${(expense.amountMinor / 100).toFixed(2)} ${expense.currency}`);
+          return { ok: true, message: `Operating expense recorded: ${expense.category} ${(expense.amountMinor / 100).toFixed(2)} ${expense.currency}. Net profit updates in the Business tab.` };
+        }
+        if (args.action === "expense_delete") {
+          const expenses = await loadExpenses(db);
+          const next = expenses.filter((e) => e.id !== args.expenseId);
+          if (next.length === expenses.length) return { ok: false, message: "Expense not found." };
+          await saveExpenses(db, next);
+          await audit(db, account.id, "admin_expense_delete", args.expenseId ?? "");
+          return { ok: true, message: "Operating expense deleted. Net profit updates in the Business tab." };
         }
         if (args.action === "beta_set_mode") {
           if (!args.betaMode) return { ok: false, message: "Choose a beta mode: invite, open or closed." };
