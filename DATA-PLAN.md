@@ -1,3 +1,25 @@
+# Data Plan — Global Launch & Marketing System (2026-12-12)
+NO schema migration (verified admin backup still pending owner Super Admin
+action), invite-only beta unchanged, payments disabled, revenue $0, nothing
+publishes externally (60-item content library is owner-approval drafts in
+Admin -> Growth; the game never posts to X/YouTube/Instagram/TikTok/Discord).
+New state in existing structures only: settings key `launch_state_v1` JSON
+(content approval status, launch-event activation windows, official social
+links staff set themselves — none invented, final-check checklist marks, and
+anonymous landing-visitor counters: one count per browser session per day,
+only a SHA-256 hash of the client session id stored, dedupe keys pruned after
+14 days, day buckets after 180 days, no IP/user-agent/trackers; counting
+starts with this update, never backfilled) and once-only `reward_claims`
+gates + SNOW GOLD ledger for launch-event gifts (celebration 200, welcome
+100). Staff launch actions require growth_manage and are audit-logged. SEO:
+meta/OG/Twitter/JSON-LD in client/index.html with honest free price and no
+fabricated ratings; no canonical/og:url/og:image until the owner hosts on a
+public domain with a real gameplay capture. Full detail + QA evidence:
+GLOBAL-LAUNCH-PLAN.md, BRAND-GUIDELINES.md, TRAILER-STORYBOARD.md,
+30-DAY-CONTENT-CALENDAR.md, CREATOR-PARTNERSHIP-GUIDE.md,
+DISCORD-COMMUNITY-GUIDE.md, FINAL-LAUNCH-CHECKLIST.md,
+LAUNCH-READINESS-REPORT.md.
+
 # Data Plan — Global Player Growth Engine (2026-12-12)
 NO schema migration (verified admin backup still pending owner Super Admin
 action), invite-only beta unchanged (a referral code never bypasses a beta

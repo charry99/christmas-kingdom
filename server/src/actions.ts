@@ -36,6 +36,12 @@ import {
   socialDraftText, validateSocialLink, weekEndsAt, weeklyChallengesFor,
   type GrowthState, type ReferredFacts,
 } from "./growth";
+import {
+  BRAND, CONTENT_LIBRARY, DISCORD_CHANNELS, DISCORD_MODERATION, LAUNCH_CHECKLIST,
+  LAUNCH_EVENTS, contentById, launchEventById, launchEventLive, parseLaunchState,
+  pruneLaunchState, recordVisit, validateLaunchLink, visitorsInDays,
+  type LaunchState,
+} from "./marketing";
 
 const result = z.object({
   ok: z.boolean(),
@@ -376,8 +382,15 @@ async function worldConfig(db: Db): Promise<WorldConfig> {
 // required), "open" (public beta), "closed" (no new accounts). The Super
 // Admin switches modes in the command center; public registration never
 // opens by itself.
-export const BETA_VERSION = "Beta 0.9.0 · Growth Engine";
+export const BETA_VERSION = "Beta 0.10.0 · Global Launch";
 export const RELEASE_NOTES = [
+  { version: "Global Launch & Marketing · Beta 0.10.0", date: "2026-12-12", notes: [
+    "Brand identity refresh on the landing page: kingdom crest, live-renderer region preview, launch events with published rules, searchable quest/world guides and the official Discord channel structure.",
+    "Launch events (celebration, welcome rewards, community boss challenge, guild competition, seasonal collection, creator showcase) activate only when staff switch them on; celebration/welcome gifts pay SNOW GOLD once per account.",
+    "Marketing command center: 60-item content library (30 launch posts, 10 short-video scripts, 10 highlights, 5 announcements, 5 developer updates) with owner approval — nothing is ever posted automatically.",
+    "Launch analytics: anonymous landing-visitor counts (no trackers, no third-party analytics), registration conversion, official social links and the final launch checklist.",
+    "Registration stays invite-only; payments stay disabled; real-money revenue $0.",
+  ] },
   { version: "Growth Engine · Beta 0.9.0", date: "2026-12-12", notes: [
     "Public landing page for visitors with honest invite-only beta status, invite requests and referral-code entry.",
     "Referral program: unique code per player, verified SNOW GOLD milestone rewards, monthly cap, anti-abuse review — a referral code never replaces a beta invite.",
@@ -586,6 +599,41 @@ async function saveGrowth(db: Db, state: GrowthState) {
 }
 function newGrowthId(prefix: string): string {
   return `${prefix}_${randomHex(6)}`;
+}
+
+// ---- Global Launch & Marketing helpers (no migration: settings JSON) ----
+// Content drafts, launch-event windows, official social links, anonymous
+// landing-visitor counters and the final-check checklist live under one
+// settings key; payouts reuse reward_claims + ledger. Nothing publishes
+// externally — approval here only marks a draft ready for manual posting.
+const LAUNCH_SETTING_KEY = "launch_state_v1";
+async function loadLaunch(db: Db): Promise<LaunchState> {
+  return parseLaunchState(await getSetting(db, LAUNCH_SETTING_KEY));
+}
+async function saveLaunch(db: Db, state: LaunchState) {
+  await setSetting(db, LAUNCH_SETTING_KEY, JSON.stringify(pruneLaunchState(state, Date.now())));
+}
+/** Public launch surface: brand, events with live status, official links
+ *  (only ones staff actually set), Discord channel structure. */
+function publicLaunch(state: LaunchState, claimedKeys: Set<string> | null) {
+  const now = Date.now();
+  return {
+    brand: { name: BRAND.name, subtitle: BRAND.subtitle, tagline: BRAND.tagline, promise: BRAND.promise },
+    events: LAUNCH_EVENTS.map((def) => {
+      const cfg = state.events[def.id];
+      return {
+        ...def,
+        live: launchEventLive(state, def.id, now),
+        active: cfg?.active ?? false,
+        startsAt: cfg?.startsAt ? new Date(cfg.startsAt).toISOString() : null,
+        endsAt: cfg?.endsAt ? new Date(cfg.endsAt).toISOString() : null,
+        claimed: claimedKeys ? claimedKeys.has(`launch:${def.id}`) : false,
+      };
+    }),
+    links: state.links,
+    discordChannels: DISCORD_CHANNELS,
+    discordModeration: DISCORD_MODERATION,
+  };
 }
 /** Ensure the account has a unique referral code (generated once, stored). */
 function ensureReferralCode(state: GrowthState, accountId: number): string {
@@ -1104,6 +1152,7 @@ async function fullState(ctx: Ctx, account: Account | null) {
     return {
       character: null, listings: [], chat: [], settings: {}, catalog,
       account: null, others: [], leaderboard: [], phase5: null, phase6: null, commercial: null,
+      launch: publicLaunch(await loadLaunch(db), null),
       growth: {
         announcements: activeAnnouncements(growthAnon, Date.now()).map((a) => ({
           id: a.id, title: a.title, body: a.body,
@@ -1556,6 +1605,7 @@ async function fullState(ctx: Ctx, account: Account | null) {
     },
     phase8: { ...(await betaStatus(db)), myTickets },
     growth,
+    launch: publicLaunch(await loadLaunch(db), claimedKeys),
     legacyAvailable: false,
     accountCount: (await db.select().from(schema.accounts)).length,
   };
@@ -2434,6 +2484,15 @@ async function adminOverview(
       `Real-money revenue: ${validPayments.length === 0 ? "$0 (payments disabled)" : "verified sponsorship payments only — see Business tab"}`,
       alerts.length ? `Alerts: ${alerts.map((a) => a.detail).join(" ")}` : "Alerts: none.",
     ].join("\n");
+    const launch = await loadLaunch(db);
+    const launchVisitors7d = visitorsInDays(launch, 7, now);
+    const launchVisitors30d = visitorsInDays(launch, 30, now);
+    const registrationsSinceTracking = launch.visitors.firstAt === null ? 0
+      : accountRows.filter((a) => a.createdAt.getTime() >= (launch.visitors.firstAt as number)).length;
+    const contentCounts = { draft: 0, approved: 0, discarded: 0 };
+    for (const item of CONTENT_LIBRARY) {
+      contentCounts[launch.content[item.id]?.status ?? "draft"] += 1;
+    }
     data.growth = {
       registrations: accountRows.length,
       heroes: charRows.length,
@@ -2540,6 +2599,57 @@ async function adminOverview(
       adSpend: can(role, "growth_manage") ? growth.adSpend
         .sort((a, b) => b.at - a.at)
         .map((a) => ({ ...a, amount: a.amountMinor / 100, at: new Date(a.at).toISOString() })) : [],
+      launch: {
+        visitors: {
+          total: launch.visitors.total, last7d: launchVisitors7d, last30d: launchVisitors30d,
+          bySource: launch.visitors.bySource,
+          trackingSince: launch.visitors.firstAt ? new Date(launch.visitors.firstAt).toISOString() : null,
+          note: launch.visitors.firstAt === null
+            ? "Landing-visitor counting starts with the Global Launch update; no history exists yet and none is backfilled. Counts are anonymous (one per browser session per day, hashed session key, no trackers)."
+            : "Anonymous landing visits: one count per browser session per day (hashed session key stored, no IP, no trackers, no third-party analytics).",
+        },
+        conversion: {
+          registrationsSinceTracking,
+          pct: launch.visitors.total > 0
+            ? Math.round((registrationsSinceTracking / launch.visitors.total) * 1000) / 10 : null,
+          note: "Registrations since visitor tracking began, divided by counted landing visits. Invite-only beta caps conversion by design.",
+        },
+        newPlayers7d: accountRows.filter((a) => now - a.createdAt.getTime() < 7 * 24 * 3600_000).length,
+        returning7d: wau.size - newActive7d,
+        referralSources: sourceCounts,
+        activePlayers: { dau: dau.size, wau: wau.size, mau: mau.size },
+        payingCustomers: 0,
+        verifiedRevenueNote: "Payments disabled; verified real-money revenue $0 (sponsorship payments, if any, are in the Business tab).",
+        content: can(role, "growth_manage") ? {
+          counts: contentCounts, total: CONTENT_LIBRARY.length,
+          items: CONTENT_LIBRARY.map((item) => ({
+            ...item,
+            status: launch.content[item.id]?.status ?? "draft",
+            reviewedAt: launch.content[item.id]?.at
+              ? new Date(launch.content[item.id]?.at as number).toISOString() : null,
+          })),
+        } : { counts: contentCounts, total: CONTENT_LIBRARY.length, items: [] },
+        events: LAUNCH_EVENTS.map((def) => ({
+          id: def.id, name: def.name, rewardLabel: def.rewardLabel, claimGold: def.claimGold,
+          live: launchEventLive(launch, def.id, now),
+          active: launch.events[def.id]?.active ?? false,
+          startsAt: launch.events[def.id]?.startsAt
+            ? new Date(launch.events[def.id]?.startsAt as number).toISOString() : null,
+          endsAt: launch.events[def.id]?.endsAt
+            ? new Date(launch.events[def.id]?.endsAt as number).toISOString() : null,
+          claims: claimRows.filter((c) => c.claimKey === `launch:${def.id}`).length,
+          goldPaid: claimRows.filter((c) => c.claimKey === `launch:${def.id}`)
+            .reduce((s, c) => s + c.gold, 0),
+        })),
+        links: launch.links,
+        checklist: LAUNCH_CHECKLIST.map((item) => ({
+          ...item,
+          done: launch.checklist[item.id]?.done ?? false,
+          note: launch.checklist[item.id]?.note ?? "",
+          at: launch.checklist[item.id]?.at
+            ? new Date(launch.checklist[item.id]?.at as number).toISOString() : null,
+        })),
+      },
       alerts,
       weeklyReport,
     };
@@ -5387,18 +5497,39 @@ export const Actions = {
   }),
 
   growthPublic: defineAction({
-    description: "Public growth endpoints for logged-out visitors: check a referral code (shows the inviting hero's public name) or request a beta invite. Registration itself stays invite-only — requesting an invite never grants instant access.",
+    description: "Public growth endpoints for logged-out visitors: check a referral code (shows the inviting hero's public name), request a beta invite, or record one anonymous landing visit for launch analytics (hashed session key, no trackers). Registration itself stays invite-only — requesting an invite never grants instant access.",
     request: z.object({
-      action: z.enum(["validate_referral", "request_invite"]),
+      action: z.enum(["validate_referral", "request_invite", "landing_visit"]),
       referralCode: z.string().trim().max(24).optional(),
       contact: z.string().trim().max(120).optional(),
       desiredUsername: z.string().trim().max(20).optional(),
       message: z.string().trim().max(300).optional(),
       source: z.string().trim().max(30).optional(),
+      visitSession: z.string().trim().max(80).optional(),
     }),
     response: result,
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
+      if (args.action === "landing_visit") {
+        // Anonymous launch analytics: one count per browser session per day.
+        // Only a SHA-256 hash of the client session id is stored (pruned
+        // after 14 days); no IP, user agent, or third-party tracker.
+        if (rateLimited("landingVisit:global", 300, 60_000)) {
+          return respond(ctx, null, { ok: true, message: "", noState: true });
+        }
+        const session = (args.visitSession ?? "").trim();
+        if (session.length < 8) {
+          return respond(ctx, null, { ok: true, message: "", noState: true });
+        }
+        const sessionKey = (await sha256Hex(session)).slice(0, 24);
+        return exclusive(async () => {
+          const launch = await loadLaunch(db);
+          if (recordVisit(launch, sessionKey, sanitizeSource(args.source, false), Date.now())) {
+            await saveLaunch(db, launch);
+          }
+          return respond(ctx, null, { ok: true, message: "", noState: true });
+        });
+      }
       if (rateLimited("growthPublic:global", 60, 60_000)) {
         return respond(ctx, null, { ok: false, message: "Too many requests. Try again in a minute.", noState: true });
       }
@@ -5465,12 +5596,13 @@ export const Actions = {
   }),
 
   growthAction: defineAction({
-    description: "Growth Engine player actions: get your referral code, claim verified referral milestone rewards (once each, monthly-capped, flagged referrals withheld), referred welcome gift, weekly challenges, guild mission, returning-player gift, creator application, public profile with validated social links, guild recruitment board and join requests.",
+    description: "Growth Engine player actions: get your referral code, claim verified referral milestone rewards (once each, monthly-capped, flagged referrals withheld), referred welcome gift, weekly challenges, guild mission, returning-player gift, launch-event gifts (once per account while staff keep the event live), creator application, public profile with validated social links, guild recruitment board and join requests.",
     request: z.object({
       ...auth,
       action: z.enum(["ensure_code", "claim_referral", "claim_welcome", "claim_weekly",
-        "claim_guild_mission", "claim_returning", "apply_creator", "update_profile",
+        "claim_guild_mission", "claim_returning", "claim_launch_event", "apply_creator", "update_profile",
         "guild_recruitment_set", "guild_join_request", "guild_join_review"]),
+      launchEventId: z.string().max(60).optional(),
       referredAccountId: z.number().int().optional(),
       milestoneId: z.string().max(40).optional(),
       challengeId: z.string().max(40).optional(),
@@ -5639,6 +5771,29 @@ export const Actions = {
           await saveChar(db, char);
           return { ok: true, message: `🎄 Welcome back! +${RETURNING_REWARD_GOLD} SNOW GOLD and full energy. Check Events and this week's challenges to catch up.` };
         }
+        if (args.action === "claim_launch_event") {
+          const char = await loadChar(db, account.id);
+          if (!char) return { ok: false, message: "Create your hero first — launch gifts are for your hero." };
+          const def = launchEventById(args.launchEventId ?? "");
+          if (!def) return { ok: false, message: "Unknown launch event." };
+          if (def.claimGold <= 0) {
+            return { ok: false, message: `${def.name} pays through its own system (${def.where}). Reward: ${def.rewardLabel}.` };
+          }
+          const launch = await loadLaunch(db);
+          if (!launchEventLive(launch, def.id, Date.now())) {
+            return { ok: false, message: `${def.name} is not live right now. It opens when staff switch it on — watch announcements for the exact window.` };
+          }
+          if (!(await claimOnce(db, account.id, `launch:${def.id}`, "launch_event",
+            def.name, def.claimGold))) {
+            return { ok: false, message: `${def.name} gift already claimed — once per account.` };
+          }
+          await gainGold(db, account.id, char.id, char.st, def.claimGold,
+            `Launch event: ${def.name}`);
+          bump(char.st, "launch_event_claim");
+          await saveChar(db, char);
+          await audit(db, account.id, "launch_event_claim", `${def.id}: +${def.claimGold}`);
+          return { ok: true, message: `🎄 ${def.name}: +${def.claimGold} SNOW GOLD claimed. Welcome to the celebration!` };
+        }
         if (args.action === "apply_creator") {
           const existing = growth.creators[String(account.id)];
           if (existing?.status === "approved") return { ok: false, message: "You are already an approved creator." };
@@ -5801,6 +5956,8 @@ export const Actions = {
         "creator_review", "creator_payout_approve",
         "ad_spend_add", "ad_spend_delete",
         "social_draft_generate", "social_draft_update",
+        "launch_content_update", "launch_event_update", "launch_link_update",
+        "launch_checklist_update",
         "integrity_check"]),
       eventId: z.string().max(60).optional(),
       messageId: z.number().int().optional(),
@@ -5876,6 +6033,11 @@ export const Actions = {
       draftKind: z.string().trim().max(40).optional(),
       draftStatus: z.enum(["draft", "approved", "discarded"]).optional(),
       campaign: z.string().trim().max(80).optional(),
+      contentId: z.string().max(60).optional(),
+      launchEventId: z.string().max(60).optional(),
+      linkKind: z.string().trim().max(20).optional(),
+      linkUrl: z.string().trim().max(300).optional(),
+      checklistId: z.string().max(60).optional(),
     }),
     response: z.object({
       ok: z.boolean(), message: z.string(), state: z.any().nullable(),
@@ -5921,6 +6083,8 @@ export const Actions = {
         creator_review: "creator_manage", creator_payout_approve: "creator_manage",
         ad_spend_add: "growth_manage", ad_spend_delete: "growth_manage",
         social_draft_generate: "growth_manage", social_draft_update: "growth_manage",
+        launch_content_update: "growth_manage", launch_event_update: "growth_manage",
+        launch_link_update: "growth_manage", launch_checklist_update: "growth_manage",
       };
       const DESTRUCTIVE = new Set(["reset_character", "sponsor_delete", "custom_event_delete",
         "reverse_purchase", "reverse_market", "sponsor_payment_add"]);
@@ -6022,7 +6186,7 @@ export const Actions = {
         if (args.action.startsWith("announcement_") || args.action === "invite_request_update"
           || args.action === "referral_review" || args.action === "creator_review"
           || args.action === "creator_payout_approve" || args.action.startsWith("ad_spend_")
-          || args.action.startsWith("social_draft_")) {
+          || args.action.startsWith("social_draft_") || args.action.startsWith("launch_")) {
           const growth = await loadGrowth(db);
           if (args.action === "announcement_create" || args.action === "announcement_update") {
             const title = (args.title ?? "").trim();
@@ -6214,6 +6378,82 @@ export const Actions = {
             return { ok: true, message: draft.status === "approved"
               ? "Draft approved by staff. Post it manually through your own channels — the game never publishes externally."
               : `Draft marked ${draft.status}.` };
+          }
+          // ---- Global Launch & Marketing staff actions ----
+          if (args.action === "launch_content_update") {
+            const item = contentById(args.contentId ?? "");
+            if (!item) return { ok: false, message: "Unknown content item." };
+            const status = args.draftStatus ?? "draft";
+            const launch = await loadLaunch(db);
+            launch.content[item.id] = { status, by: account.id, at: Date.now() };
+            await saveLaunch(db, launch);
+            await audit(db, account.id, "admin_launch_content", `${item.id} (${item.kind}/${item.platform}) -> ${status}`);
+            return { ok: true, message: status === "approved"
+              ? `Approved: "${item.title}". Post it manually on ${item.platform} — the game never publishes externally.`
+              : `"${item.title}" marked ${status}.` };
+          }
+          if (args.action === "launch_event_update") {
+            const def = launchEventById(args.launchEventId ?? "");
+            if (!def) return { ok: false, message: "Unknown launch event." };
+            const launch = await loadLaunch(db);
+            const prev = launch.events[def.id];
+            const parseDate = (raw: string | undefined, fallback: number | null) => {
+              if (raw === undefined) return fallback;
+              if (!raw) return null;
+              const t = Date.parse(raw);
+              return Number.isFinite(t) ? t : fallback;
+            };
+            const startsAt = parseDate(args.startsAt, prev?.startsAt ?? null);
+            const endsAt = parseDate(args.endsAt, prev?.endsAt ?? null);
+            if (startsAt !== null && endsAt !== null && endsAt <= startsAt) {
+              return { ok: false, message: "Launch event end must be after its start." };
+            }
+            launch.events[def.id] = {
+              active: args.active ?? prev?.active ?? false,
+              startsAt, endsAt, by: account.id, at: Date.now(),
+            };
+            await saveLaunch(db, launch);
+            const live = launchEventLive(launch, def.id, Date.now());
+            await audit(db, account.id, "admin_launch_event",
+              `${def.id} active=${launch.events[def.id]?.active} live=${live}`);
+            return { ok: true, message: live
+              ? `${def.name} is LIVE. Rules and reward (${def.rewardLabel}) are published on the landing page and Events panel.`
+              : `${def.name} saved (${launch.events[def.id]?.active ? "scheduled" : "switched off"}).` };
+          }
+          if (args.action === "launch_link_update") {
+            const kind = (args.linkKind ?? "").trim().toLowerCase();
+            if (!["x", "youtube", "instagram", "tiktok", "discord"].includes(kind)) {
+              return { ok: false, message: "Link kind must be x, youtube, instagram, tiktok or discord." };
+            }
+            const launch = await loadLaunch(db);
+            const raw = (args.linkUrl ?? "").trim();
+            if (!raw) {
+              delete launch.links[kind];
+              await saveLaunch(db, launch);
+              await audit(db, account.id, "admin_launch_link", `${kind} cleared`);
+              return { ok: true, message: `Official ${kind} link removed from the landing page.` };
+            }
+            const valid = validateLaunchLink(kind, raw);
+            if (!valid) {
+              return { ok: false, message: `That is not a valid https ${kind} link. Only official ${kind} hosts are accepted.` };
+            }
+            launch.links[kind] = valid;
+            await saveLaunch(db, launch);
+            await audit(db, account.id, "admin_launch_link", `${kind} set`);
+            return { ok: true, message: `Official ${kind} link is now shown on the landing page and Community Hub.` };
+          }
+          if (args.action === "launch_checklist_update") {
+            const item = LAUNCH_CHECKLIST.find((c) => c.id === args.checklistId);
+            if (!item) return { ok: false, message: "Unknown checklist item." };
+            const launch = await loadLaunch(db);
+            launch.checklist[item.id] = {
+              done: args.active ?? false, by: account.id, at: Date.now(),
+              note: (args.notes ?? "").slice(0, 300),
+            };
+            await saveLaunch(db, launch);
+            await audit(db, account.id, "admin_launch_checklist",
+              `${item.id} -> ${launch.checklist[item.id]?.done ? "done" : "open"}`);
+            return { ok: true, message: `Checklist: "${item.label}" marked ${launch.checklist[item.id]?.done ? "done" : "open"}.` };
           }
         }
 

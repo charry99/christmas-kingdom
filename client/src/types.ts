@@ -155,6 +155,22 @@ export interface GameState {
   };
   commercial?: CommercialState | null;
   growth?: GrowthState | null;
+  launch?: LaunchState | null;
+}
+
+// ---- Global Launch & Marketing ----
+export interface LaunchEventState {
+  id: string; name: string; icon: string; desc: string;
+  rules: string[]; rewardLabel: string; claimGold: number; where: string;
+  live: boolean; active: boolean;
+  startsAt: string | null; endsAt: string | null; claimed: boolean;
+}
+export interface LaunchState {
+  brand: { name: string; subtitle: string; tagline: string; promise: string };
+  events: LaunchEventState[];
+  links: Record<string, string>;
+  discordChannels: { name: string; purpose: string; whoPosts: string; rules: string }[];
+  discordModeration: string[];
 }
 
 // ---- Growth Engine ----

@@ -1292,6 +1292,31 @@ function capturedReferral(): { code: string; source: string } {
   } catch { return { code: "", source: "landing" }; }
 }
 
+// Brand crest (procedural SVG, no external assets): gold-rimmed emerald
+// shield, crimson banner, pine + star. Used on the landing page only.
+function KingdomCrest({ size = 56 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 64 64" role="img"
+      aria-label="Christmas Kingdom crest" className="mx-auto drop-shadow-[0_6px_16px_rgba(0,0,0,0.6)]">
+      <path d="M32 3 L55 10 V30 C55 45 45 55 32 61 C19 55 9 45 9 30 V10 Z"
+        fill="#0e2a26" stroke="#f2b63c" strokeWidth="2.5" />
+      <path d="M32 8 L50 13.5 V30 C50 42 42.5 50.5 32 55.5 C21.5 50.5 14 42 14 30 V13.5 Z"
+        fill="none" stroke="rgba(255,233,168,0.5)" strokeWidth="1" />
+      <path d="M32 14 L38 26 H35.5 L41 35 H23 L28.5 26 H26 Z" fill="#1e8a4c" />
+      <rect x="30.4" y="35" width="3.2" height="5" rx="1" fill="#8a5a2b" />
+      <path d="M32 9.5 l1.7 3.4 3.8.5 -2.7 2.6.6 3.7 -3.4-1.8 -3.4 1.8.6-3.7 -2.7-2.6 3.8-.5 Z" fill="#ffe9a8" />
+      <circle cx="27" cy="29" r="1.6" fill="#d63a2f" />
+      <circle cx="36.5" cy="31.5" r="1.6" fill="#f2b63c" />
+      <circle cx="31" cy="33.5" r="1.4" fill="#7dd3fc" />
+      <path d="M18 45 Q32 40 46 45 L46 49 Q32 44 18 49 Z" fill="#b91c1c" />
+      <circle cx="21" cy="20" r="1.1" fill="#f4fbf7" opacity="0.85" />
+      <circle cx="44" cy="22" r="1.1" fill="#f4fbf7" opacity="0.85" />
+      <circle cx="24" cy="38" r="1" fill="#f4fbf7" opacity="0.7" />
+      <circle cx="42" cy="39" r="1" fill="#f4fbf7" opacity="0.7" />
+    </svg>
+  );
+}
+
 function LoggedOutScreen({ state }: { state: GameState }) {
   const captured = useMemo(capturedReferral, []);
   const [view, setView] = useState<"landing" | "auth">(
@@ -1320,6 +1345,26 @@ function LandingPage({ state, referral, setReferral, source, onAuth }: {
   const [referralCheck, setReferralCheck] = useState<{ ok: boolean; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [faqOpen, setFaqOpen] = useState<string | null>(null);
+  const [previewWorld, setPreviewWorld] = useState("village");
+  const [guideQuery, setGuideQuery] = useState("");
+  const [guideKind, setGuideKind] = useState<"quests" | "areas" | "skills">("quests");
+  // Anonymous launch analytics: one count per browser session per day.
+  // The server stores only a hash of this session id — no trackers.
+  useEffect(() => {
+    try {
+      let sid = sessionStorage.getItem("ck-visit-session");
+      if (!sid) {
+        sid = typeof crypto !== "undefined" && "randomUUID" in crypto
+          ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`;
+        sessionStorage.setItem("ck-visit-session", sid);
+      }
+      if (sessionStorage.getItem("ck-visit-counted") === sid) return;
+      sessionStorage.setItem("ck-visit-counted", sid);
+      void api.growthPublic({ action: "landing_visit", visitSession: sid, source })
+        .catch(() => undefined);
+    } catch { /* analytics never blocks the landing page */ }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const preview: CharState = useMemo(() => ({
     name: "Hero", outfit: "red", hair: "brown", pet: "penguin", world: "village", x: 7, y: 7,
     hp: 100, maxHp: 100, gold: 50, skills: {}, inventory: {}, bank: {}, equipment: {},
@@ -1379,7 +1424,7 @@ function LandingPage({ state, referral, setReferral, source, onAuth }: {
     ["Are character classes playable?",
       "Not yet. Six classes (Frost Knight, Arcane Mage, Shadow Ranger, Winter Paladin, Beast Tamer, Crystal Assassin) are planned for Premium Phase 3. Today every hero progresses through the nine skills, equipment and cosmetics — we would rather say that plainly than advertise classes that do not exist."],
     ["What data do you collect?",
-      "Only what the game needs: username, hashed password, hero progress, chat, and security logs. No advertising trackers, no third-party analytics. An invite request stores your contact only so we can send an invite."],
+      "Only what the game needs: username, hashed password, hero progress, chat, and security logs. No advertising trackers and no third-party analytics — the landing page counts anonymous visits (one per browser session per day, hashed session key, no IP stored) so we can measure launch interest honestly. An invite request stores your contact only so we can send an invite."],
   ];
   return (
     <div className="h-dvh overflow-y-auto bg-[#071a24] text-white">
@@ -1388,8 +1433,8 @@ function LandingPage({ state, referral, setReferral, source, onAuth }: {
           <WorldCanvas state={state} character={preview} target={{ x: 7, y: 7 }}
             snowOn quality="balanced" onTileClick={() => {}} onArrive={() => {}} />
           <div className="pointer-events-none absolute inset-x-0 top-0 bg-gradient-to-b from-[#04120f]/95 via-[#04120f]/78 to-transparent px-4 pb-16 pt-safe text-center [text-shadow:0_2px_10px_rgba(0,0,0,0.9)]">
-            <p className="pt-4 text-[11px] font-black tracking-[0.42em] text-emerald-100/85" aria-hidden>✦ ✦ ✦</p>
-            <h1 className="ck-gold-text font-serif text-4xl font-black sm:text-6xl">Christmas Kingdom</h1>
+            <div className="pt-4"><KingdomCrest size={54} /></div>
+            <h1 className="ck-gold-text mt-1 font-serif text-4xl font-black sm:text-6xl">Christmas Kingdom</h1>
             <p className="mt-0.5 text-xs font-black tracking-[0.38em] text-emerald-50 drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]">ETERNAL WINTER</p>
             <p className="mx-auto mt-2 max-w-xl text-sm font-medium text-emerald-50 drop-shadow-[0_1px_4px_rgba(0,0,0,0.8)] sm:text-base">
               A living Christmas fantasy MMORPG in your browser — gather, craft, quest,
@@ -1445,6 +1490,22 @@ function LandingPage({ state, referral, setReferral, source, onAuth }: {
         </div>
       </header>
 
+      <nav aria-label="Landing page sections"
+        className="sticky top-0 z-20 border-b border-amber-300/20 bg-[#071a24]/92 px-3 py-2 backdrop-blur">
+        <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-center gap-1.5">
+          {([["#regions", "Regions"], ["#gameplay", "Gameplay"], ["#launch-events", "Launch events"],
+            ["#guides", "Guides"], ["#community", "Community"], ["#request-invite", "Play now"]] as const).map(([href, label]) => (
+            <a key={href} href={href}
+              className={`rounded-full px-3.5 py-1.5 text-sm font-bold ${href === "#request-invite"
+                ? "ck-btn-primary text-white" : "bg-white/10 text-emerald-50 hover:bg-white/20"}`}>
+              {label}
+            </a>
+          ))}
+          <button className="rounded-full bg-white/10 px-3.5 py-1.5 text-sm font-bold text-emerald-50 hover:bg-white/20"
+            onClick={() => onAuth("login")}>Log in</button>
+        </div>
+      </nav>
+
       <main className="mx-auto flex max-w-5xl flex-col gap-10 px-4 pb-16 pt-8 sm:px-6">
         {(state.growth?.announcements.length ?? 0) > 0 && (
           <section aria-label="Kingdom announcements" className="flex flex-col gap-2">
@@ -1459,7 +1520,7 @@ function LandingPage({ state, referral, setReferral, source, onAuth }: {
           </section>
         )}
 
-        <section aria-labelledby="landing-regions">
+        <section id="regions" aria-labelledby="landing-regions" className="scroll-mt-16">
           <h2 id="landing-regions" className="ck-gold-text font-serif text-3xl font-black">Six regions to explore</h2>
           <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-white/75">
             Every region is playable today with its own zones, gathering nodes, monsters and NPCs.
@@ -1479,7 +1540,34 @@ function LandingPage({ state, referral, setReferral, source, onAuth }: {
           </div>
         </section>
 
-        <section aria-labelledby="landing-play">
+        <section aria-labelledby="landing-preview">
+          <h2 id="landing-preview" className="ck-gold-text font-serif text-3xl font-black">Inside the kingdom</h2>
+          <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-white/75">
+            This is the real game renderer running live in your browser — not a screenshot and
+            not concept art. Switch regions to preview each one exactly as heroes see it.
+          </p>
+          <div className="mt-3 flex flex-wrap gap-1.5" role="group" aria-label="Preview region">
+            {cat.worlds.map((w) => (
+              <button key={w.id} type="button" aria-pressed={previewWorld === w.id}
+                onClick={() => setPreviewWorld(w.id)}
+                className={`ck-tab rounded-full px-3.5 py-2 text-sm font-bold ${previewWorld === w.id ? "ck-tab-active" : "bg-white/10"}`}>
+                {w.name}
+              </button>
+            ))}
+          </div>
+          <div className="relative mt-3 h-[320px] overflow-hidden rounded-3xl border border-amber-300/30 sm:h-[400px]">
+            <WorldCanvas state={state} character={{ ...preview, world: previewWorld }}
+              target={{ x: 7, y: 7 }} snowOn quality="low"
+              onTileClick={() => {}} onArrive={() => {}} />
+            <p className="ck-chip pointer-events-none absolute bottom-3 left-3 rounded-full px-3 py-1.5 text-xs font-black text-amber-200">
+              Live renderer preview · {cat.worlds.find((w) => w.id === previewWorld)?.name}
+              {(cat.worlds.find((w) => w.id === previewWorld)?.minTotalLevel ?? 0) > 0
+                ? ` · unlocks at total level ${cat.worlds.find((w) => w.id === previewWorld)?.minTotalLevel}` : ""}
+            </p>
+          </div>
+        </section>
+
+        <section id="gameplay" aria-labelledby="landing-play" className="scroll-mt-16">
           <h2 id="landing-play" className="ck-gold-text font-serif text-3xl font-black">How the kingdom plays</h2>
           <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
             {[
@@ -1538,6 +1626,144 @@ function LandingPage({ state, referral, setReferral, source, onAuth }: {
               </ul>
             </div>
           )}
+        </section>
+
+        <section id="launch-events" aria-labelledby="landing-launch" className="scroll-mt-16">
+          <h2 id="landing-launch" className="ck-gold-text font-serif text-3xl font-black">Launch events</h2>
+          <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-white/75">
+            The launch celebration programme, with rules and rewards published exactly as they
+            run in-game. Events marked LIVE are running now; the rest open when staff switch
+            them on — no dates are promised before then.
+          </p>
+          <div className="mt-4 grid gap-3 sm:grid-cols-2">
+            {(state.launch?.events ?? []).map((ev) => (
+              <article key={ev.id} className="ck-card rounded-3xl p-4">
+                <h3 className="flex flex-wrap items-center gap-2 font-serif text-lg font-black text-amber-100">
+                  <Icon name={ev.icon as IconName} size={20} className="text-amber-300" /> {ev.name}
+                  {ev.live
+                    ? <span className="rounded-full bg-emerald-400/25 px-2 py-0.5 text-[11px] font-black text-emerald-200">LIVE</span>
+                    : <span className="rounded-full bg-white/10 px-2 py-0.5 text-[11px] font-black text-white/60">NOT YET LIVE</span>}
+                </h3>
+                <p className="mt-1 text-sm leading-relaxed text-white/80">{ev.desc}</p>
+                <ul className="mt-2 flex list-disc flex-col gap-1 pl-5 text-xs leading-relaxed text-white/70">
+                  {ev.rules.map((r) => <li key={r}>{r}</li>)}
+                </ul>
+                <p className="mt-2.5 flex items-center gap-1.5 text-sm font-black text-amber-300">
+                  <Coin size={15} /> {ev.rewardLabel}
+                </p>
+                <p className="mt-0.5 text-xs text-white/55">
+                  Where: {ev.where}
+                  {ev.live && ev.endsAt ? ` · ends ${new Date(ev.endsAt).toLocaleString()}` : ""}
+                </p>
+              </article>
+            ))}
+          </div>
+        </section>
+
+        <section id="guides" aria-labelledby="landing-guides" className="scroll-mt-16">
+          <h2 id="landing-guides" className="ck-gold-text font-serif text-3xl font-black">Kingdom guides</h2>
+          <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-white/75">
+            Search the real quest book, areas and skills — straight from the live game catalog.
+          </p>
+          <div className="mt-3 flex flex-wrap items-end gap-2">
+            <div className="min-w-52 flex-1">
+              <label className="text-sm font-semibold" htmlFor="guide-search">Search guides</label>
+              <input id="guide-search" value={guideQuery} maxLength={60}
+                onChange={(e) => setGuideQuery(e.target.value)}
+                placeholder="e.g. dragon, mining, forest…" className={inputCls} />
+            </div>
+            <div className="flex gap-1.5" role="group" aria-label="Guide type">
+              {([["quests", "Quests"], ["areas", "Areas"], ["skills", "Skills"]] as const).map(([k, label]) => (
+                <button key={k} type="button" aria-pressed={guideKind === k} onClick={() => setGuideKind(k)}
+                  className={`ck-tab rounded-full px-3.5 py-2.5 text-sm font-bold ${guideKind === k ? "ck-tab-active" : "bg-white/10"}`}>
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+          {(() => {
+            const q = guideQuery.trim().toLowerCase();
+            const match = (text: string) => !q || text.toLowerCase().includes(q);
+            if (guideKind === "quests") {
+              const rows = cat.quests.filter((x) => match(`${x.name} ${x.desc} ${x.category} ${x.skill}`)).slice(0, 12);
+              return rows.length === 0
+                ? <p className="mt-3 text-sm text-white/65">No quests match “{guideQuery}”. Try a skill or region name.</p>
+                : <ul className="mt-3 grid gap-2 sm:grid-cols-2">{rows.map((x) => (
+                  <li key={x.id} className="ck-card rounded-2xl p-3.5">
+                    <p className="font-serif font-black text-amber-100">{x.name}</p>
+                    <p className="mt-0.5 text-sm text-white/78">{x.desc}</p>
+                    <p className="mt-1 text-xs font-bold text-emerald-100/80">
+                      {x.category} · {x.skill} · +{x.xp} XP · +{x.gold} SNOW GOLD{x.region ? ` · ${x.region}` : ""}
+                    </p>
+                  </li>))}</ul>;
+            }
+            if (guideKind === "areas") {
+              const rows = cat.zones.filter((x) => match(`${x.name} ${x.desc} ${x.world}`)).slice(0, 12);
+              return rows.length === 0
+                ? <p className="mt-3 text-sm text-white/65">No areas match “{guideQuery}”.</p>
+                : <ul className="mt-3 grid gap-2 sm:grid-cols-2">{rows.map((x) => (
+                  <li key={x.id} className="ck-card rounded-2xl p-3.5">
+                    <p className="font-serif font-black text-amber-100">{x.name}</p>
+                    <p className="mt-0.5 text-sm text-white/78">{x.desc}</p>
+                    <p className="mt-1 text-xs font-bold text-emerald-100/80">
+                      {cat.worlds.find((w) => w.id === x.world)?.name ?? x.world}
+                      {x.reqSkill ? ` · needs ${x.reqSkill} Lv ${x.reqLevel}` : ""}
+                    </p>
+                  </li>))}</ul>;
+            }
+            const rows = SKILLS.filter((s) => match(s));
+            return rows.length === 0
+              ? <p className="mt-3 text-sm text-white/65">No skills match “{guideQuery}”.</p>
+              : <ul className="mt-3 grid gap-2 sm:grid-cols-3">{rows.map((s) => (
+                <li key={s} className="ck-card rounded-2xl p-3.5">
+                  <p className="flex items-center gap-2 font-serif font-black capitalize text-amber-100">
+                    <SkillIcon skill={s} size={18} className="text-amber-300" /> {s}
+                  </p>
+                  <p className="mt-0.5 text-xs text-white/70">
+                    {cat.quests.filter((x) => x.skill === s).length} quests · levels 1–50
+                  </p>
+                </li>))}</ul>;
+          })()}
+        </section>
+
+        <section id="community" aria-labelledby="landing-community" className="scroll-mt-16">
+          <h2 id="landing-community" className="ck-gold-text font-serif text-3xl font-black">Community & Discord</h2>
+          <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-white/75">
+            The in-game Community Hub runs announcements, guild recruitment, player profiles and
+            the event calendar today. The official Discord mirrors it with the channel structure
+            below.
+            {state.launch?.links.discord
+              ? " Join us there:"
+              : " The Discord invite link appears here as soon as the owner opens the server — we won't link a fake one."}
+          </p>
+          {Object.keys(state.launch?.links ?? {}).length > 0 && (
+            <div className="mt-3 flex flex-wrap gap-2">
+              {Object.entries(state.launch?.links ?? {}).map(([kind, url]) => (
+                <a key={kind} href={url} target="_blank" rel="noreferrer"
+                  className="ck-chip flex items-center gap-1.5 rounded-full px-4 py-2 text-sm font-black capitalize text-emerald-50">
+                  <Icon name="globe" size={15} className="text-amber-300" />
+                  {kind === "x" ? "X" : kind} ↗
+                </a>
+              ))}
+            </div>
+          )}
+          <div className="mt-4 grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+            {(state.launch?.discordChannels ?? []).map((c) => (
+              <article key={c.name} className="ck-card rounded-2xl p-3.5">
+                <h3 className="font-serif font-black text-amber-100">{c.name}</h3>
+                <p className="mt-0.5 text-sm text-white/78">{c.purpose}</p>
+                <p className="mt-1 text-xs text-white/55">{c.whoPosts} · {c.rules}</p>
+              </article>
+            ))}
+          </div>
+          <details className="ck-card mt-3 rounded-2xl p-4">
+            <summary className="cursor-pointer font-serif font-black text-amber-100">
+              Moderation & anti-spam rules
+            </summary>
+            <ul className="mt-2 flex list-disc flex-col gap-1.5 pl-5 text-sm leading-relaxed text-white/80">
+              {(state.launch?.discordModeration ?? []).map((r) => <li key={r}>{r}</li>)}
+            </ul>
+          </details>
         </section>
 
         <section aria-labelledby="landing-referral" className="ck-card rounded-3xl p-5">
@@ -2898,6 +3124,37 @@ function EventsPanel({ state, ch, run, mp, setPanel }: PanelProps) {
         </button>
       </div>
       <p className="text-sm text-white/70">Daily streak: {ch.dailyStreak} day(s). Event milestones pay SNOW GOLD; final milestones add a bonus item.</p>
+      {(state.launch?.events ?? []).length > 0 && (
+        <div className="ck-card rounded-2xl p-3">
+          <p className="flex items-center gap-2 font-serif text-lg font-bold">
+            <Icon name="tree" size={20} className="text-amber-300" /> Launch events
+          </p>
+          <div className="mt-2 flex flex-col gap-2">
+            {(state.launch?.events ?? []).map((ev) => (
+              <div key={ev.id} className="rounded-2xl bg-black/25 px-3.5 py-3">
+                <p className="flex flex-wrap items-center gap-2 font-bold">
+                  <Icon name={ev.icon as IconName} size={17} className="text-amber-300" /> {ev.name}
+                  {ev.live
+                    ? <span className="rounded-full bg-emerald-400/25 px-2 py-0.5 text-[11px] font-black text-emerald-200">LIVE</span>
+                    : <span className="rounded-full bg-white/10 px-2 py-0.5 text-[11px] font-black text-white/55">NOT YET LIVE</span>}
+                </p>
+                <p className="mt-0.5 text-sm text-white/75">{ev.desc}</p>
+                <p className="mt-1 text-xs font-bold text-amber-200">{ev.rewardLabel} · {ev.where}
+                  {ev.live && ev.endsAt ? ` · ends ${new Date(ev.endsAt).toLocaleString()}` : ""}</p>
+                {ev.claimGold > 0 && (
+                  ev.claimed
+                    ? <span className="mt-2 inline-block rounded-full bg-emerald-500 px-3.5 py-1.5 text-xs font-black">✓ Claimed</span>
+                    : <button aria-label={`Claim ${ev.name} gift`} disabled={!ev.live}
+                        onClick={() => void run(api.growthAction({ action: "claim_launch_event", launchEventId: ev.id }))}
+                        className="ck-btn-primary mt-2 rounded-full px-4 py-2 text-sm font-black disabled:opacity-40">
+                        Claim +{ev.claimGold} SNOW GOLD
+                      </button>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
       {ch.world === "arena" && cat.coopBosses[0]
         ? <BossCard mp={mp} run={run} bossId={cat.coopBosses[0].id} def={cat.coopBosses[0]} />
         : (
@@ -4180,6 +4437,11 @@ function AdminPanel({ state, run, admin, setAdmin, toast }: PanelProps) {
   const [annForm, setAnnForm] = useState({ title: "", body: "", startsAt: "", endsAt: "" });
   const [draftKind, setDraftKind] = useState("weekly_update");
   const [adForm, setAdForm] = useState({ campaign: "", amount: "", currency: "USD", notes: "" });
+  const [contentKind, setContentKind] = useState("all");
+  const [contentStatus, setContentStatus] = useState("all");
+  const [contentSearch, setContentSearch] = useState("");
+  const [linkForm, setLinkForm] = useState<Record<string, string>>({});
+  const [launchDates, setLaunchDates] = useState<Record<string, { startsAt: string; endsAt: string }>>({});
 
   const load = useCallback(async (extraArgs: AnyRec = {}) => {
     try {
@@ -5457,6 +5719,186 @@ function AdminPanel({ state, run, admin, setAdmin, toast }: PanelProps) {
                 sub={Object.entries(g.community?.chatByChannel7d ?? {}).map(([k, v]) => `${k} ${String(v)}`).join(" · ")} />
             </div>
             <p className="text-xs text-white/60">{ret.note} {g.sessionDuration?.note} {g.paying?.note}</p>
+            {g.launch && (
+              <div className="ck-card rounded-2xl p-3">
+                <p className="font-serif text-lg font-black text-amber-100">Global launch & marketing</p>
+                <div className="mt-2 grid grid-cols-3 gap-2">
+                  <Stat label="Landing visitors (total)" value={g.launch.visitors?.total ?? 0}
+                    sub={g.launch.visitors?.trackingSince ? `since ${new Date(g.launch.visitors.trackingSince).toLocaleDateString()}` : "counting starts now"} />
+                  <Stat label="Visitors 7d / 30d" value={`${g.launch.visitors?.last7d ?? 0} / ${g.launch.visitors?.last30d ?? 0}`} />
+                  <Stat label="Registration conversion"
+                    value={g.launch.conversion?.pct === null || g.launch.conversion?.pct === undefined ? "No data yet" : `${g.launch.conversion.pct}%`}
+                    sub={`${g.launch.conversion?.registrationsSinceTracking ?? 0} registrations since tracking`} />
+                  <Stat label="New players (7d)" value={g.launch.newPlayers7d ?? 0} />
+                  <Stat label="Returning (7d)" value={g.launch.returning7d ?? 0} />
+                  <Stat label="Paying customers" value={g.launch.payingCustomers ?? 0} sub="payments disabled · revenue $0" />
+                </div>
+                <p className="mt-1.5 text-xs text-white/60">{g.launch.visitors?.note} {g.launch.conversion?.note}</p>
+                <p className="mt-1 text-xs text-white/75">
+                  Visitor sources: {Object.entries(g.launch.visitors?.bySource ?? {}).length === 0
+                    ? "none counted yet"
+                    : Object.entries(g.launch.visitors?.bySource ?? {}).map(([k, v]) => `${k} ${String(v)}`).join(" · ")}
+                </p>
+
+                <p className="mt-4 font-bold">Launch events (staff switch — rules publish automatically)</p>
+                {(g.launch.events ?? []).map((ev: AnyRec) => (
+                  <div key={ev.id} className="mt-1.5 rounded-xl bg-black/25 px-3 py-2.5 text-xs">
+                    <p className="flex flex-wrap items-center gap-2">
+                      <b className="text-sm">{ev.name}</b>
+                      {ev.live
+                        ? <span className="rounded-full bg-emerald-400/25 px-2 py-0.5 font-black text-emerald-200">LIVE</span>
+                        : <span className="rounded-full bg-white/10 px-2 py-0.5 font-black text-white/55">{ev.active ? "SCHEDULED" : "OFF"}</span>}
+                      <span className="text-white/65">{ev.rewardLabel} · claims {ev.claims} · paid {ev.goldPaid} SNOW GOLD</span>
+                    </p>
+                    {can("growth_manage") && (
+                      <span className="mt-2 flex flex-wrap items-end gap-2">
+                        <span>
+                          <label className={labelCls} htmlFor={`launch-start-${ev.id}`}>Starts (empty = now)</label>
+                          <input id={`launch-start-${ev.id}`} type="datetime-local" className={inputCls}
+                            value={launchDates[ev.id]?.startsAt ?? ""}
+                            onChange={(e) => setLaunchDates({ ...launchDates, [ev.id]: { startsAt: e.target.value, endsAt: launchDates[ev.id]?.endsAt ?? "" } })} />
+                        </span>
+                        <span>
+                          <label className={labelCls} htmlFor={`launch-end-${ev.id}`}>Ends (empty = open)</label>
+                          <input id={`launch-end-${ev.id}`} type="datetime-local" className={inputCls}
+                            value={launchDates[ev.id]?.endsAt ?? ""}
+                            onChange={(e) => setLaunchDates({ ...launchDates, [ev.id]: { startsAt: launchDates[ev.id]?.startsAt ?? "", endsAt: e.target.value } })} />
+                        </span>
+                        <button aria-label={`Activate launch event ${ev.name}`} className="ck-btn-primary rounded-full px-4 py-2 font-black"
+                          onClick={() => void act({
+                            action: "launch_event_update", launchEventId: ev.id, active: true,
+                            startsAt: launchDates[ev.id]?.startsAt ? new Date(launchDates[ev.id]?.startsAt as string).toISOString() : "",
+                            endsAt: launchDates[ev.id]?.endsAt ? new Date(launchDates[ev.id]?.endsAt as string).toISOString() : "",
+                          })}>Switch on</button>
+                        <button aria-label={`Deactivate launch event ${ev.name}`} className={smallBtn}
+                          onClick={() => void act({ action: "launch_event_update", launchEventId: ev.id, active: false })}>
+                          Switch off
+                        </button>
+                      </span>
+                    )}
+                  </div>
+                ))}
+
+                {can("growth_manage") && (
+                  <>
+                    <p className="mt-4 font-bold">Official social links (shown on landing + Community Hub)</p>
+                    <p className="text-xs text-white/60">
+                      Paste only real official accounts you control. Empty = hidden; the game never
+                      invents a handle. Discord uses the invite link from your server.
+                    </p>
+                    {(["x", "youtube", "instagram", "tiktok", "discord"] as const).map((kind) => (
+                      <div key={kind} className="mt-2 flex flex-wrap items-end gap-2">
+                        <div className="min-w-52 flex-1">
+                          <label className={labelCls} htmlFor={`launch-link-${kind}`}>
+                            {kind === "x" ? "X" : kind} link{g.launch.links?.[kind] ? ` · current: ${g.launch.links[kind]}` : " · not set"}
+                          </label>
+                          <input id={`launch-link-${kind}`} {...FIELDS.admin.linkUrl} className={inputCls}
+                            placeholder={`https://${kind === "discord" ? "discord.gg/…" : `${kind}.com/…`}`}
+                            value={linkForm[kind] ?? ""}
+                            onChange={(e) => setLinkForm({ ...linkForm, [kind]: e.target.value })} />
+                        </div>
+                        <button aria-label={`Save official ${kind} link`} className={smallBtn}
+                          onClick={() => void act({ action: "launch_link_update", linkKind: kind, linkUrl: (linkForm[kind] ?? "").trim() })
+                            .then((r) => { if (r?.ok) setLinkForm({ ...linkForm, [kind]: "" }); })}>
+                          Save link
+                        </button>
+                        {g.launch.links?.[kind] && (
+                          <button aria-label={`Remove official ${kind} link`} className={smallBtn}
+                            onClick={() => void act({ action: "launch_link_update", linkKind: kind, linkUrl: "" })}>
+                            Remove
+                          </button>
+                        )}
+                      </div>
+                    ))}
+
+                    <p className="mt-4 font-bold">
+                      Content library — owner approval ({g.launch.content?.counts?.approved ?? 0} approved ·{" "}
+                      {g.launch.content?.counts?.draft ?? 0} draft · {g.launch.content?.counts?.discarded ?? 0} discarded
+                      of {g.launch.content?.total ?? 0})
+                    </p>
+                    <p className="text-xs text-white/60">
+                      30 launch posts, 10 short-video scripts, 10 highlights, 5 announcements, 5 developer
+                      updates. Approval only marks a draft ready — post manually, never auto-published.
+                    </p>
+                    <div className="mt-2 flex flex-wrap items-end gap-2">
+                      <div>
+                        <label className={labelCls} htmlFor="content-kind">Kind</label>
+                        <select id="content-kind" value={contentKind} onChange={(e) => setContentKind(e.target.value)} className={inputCls}>
+                          <option value="all">All kinds</option>
+                          <option value="launch_post">Launch posts (30)</option>
+                          <option value="short_video">Short-video scripts (10)</option>
+                          <option value="highlight">Gameplay highlights (10)</option>
+                          <option value="announcement">Announcements (5)</option>
+                          <option value="dev_update">Developer updates (5)</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className={labelCls} htmlFor="content-status">Status</label>
+                        <select id="content-status" value={contentStatus} onChange={(e) => setContentStatus(e.target.value)} className={inputCls}>
+                          <option value="all">All statuses</option>
+                          <option value="draft">Draft</option>
+                          <option value="approved">Approved</option>
+                          <option value="discarded">Discarded</option>
+                        </select>
+                      </div>
+                      <div className="min-w-44 flex-1">
+                        <label className={labelCls} htmlFor="content-search">Search content</label>
+                        <input id="content-search" value={contentSearch} maxLength={60} className={inputCls}
+                          placeholder="boss, guild, tiktok…" onChange={(e) => setContentSearch(e.target.value)} />
+                      </div>
+                    </div>
+                    {((g.launch.content?.items ?? []) as AnyRec[])
+                      .filter((item) => (contentKind === "all" || item.kind === contentKind)
+                        && (contentStatus === "all" || item.status === contentStatus)
+                        && (!contentSearch.trim() || `${item.title} ${item.body} ${item.platform} ${item.kind}`
+                          .toLowerCase().includes(contentSearch.trim().toLowerCase())))
+                      .slice(0, 30)
+                      .map((item) => (
+                        <div key={item.id} className="mt-1.5 rounded-xl bg-black/25 px-3 py-2.5 text-xs">
+                          <p className="flex flex-wrap items-center gap-2">
+                            <b className="text-sm">Day {item.day} · {item.title}</b>
+                            <span className="rounded-full bg-white/10 px-2 py-0.5 font-black uppercase">{item.platform}</span>
+                            <span className="rounded-full bg-white/10 px-2 py-0.5 font-black">{item.kind.replace(/_/g, " ")}</span>
+                            <span className={`rounded-full px-2 py-0.5 font-black ${item.status === "approved"
+                              ? "bg-emerald-400/25 text-emerald-200" : item.status === "discarded"
+                                ? "bg-red-500/25 text-red-200" : "bg-amber-400/25 text-amber-200"}`}>{item.status}</span>
+                          </p>
+                          <p className="mt-1 leading-relaxed text-white/85">{item.body}</p>
+                          <p className="mt-1 text-white/55">Asset: {item.asset}</p>
+                          <span className="mt-1.5 flex flex-wrap gap-1.5">
+                            <button aria-label={`Copy content ${item.title}`} className={smallBtn}
+                              onClick={() => { void navigator.clipboard?.writeText(item.body).then(() => toast("Content copied. Post manually only after owner approval.")); }}>
+                              Copy
+                            </button>
+                            {([["approved", "Approve"], ["draft", "Back to draft"], ["discarded", "Discard"]] as const).map(([s, label]) => (
+                              <button key={s} aria-label={`${label}: ${item.title}`} className={smallBtn}
+                                onClick={() => void act({ action: "launch_content_update", contentId: item.id, draftStatus: s })}>
+                                {label}
+                              </button>
+                            ))}
+                          </span>
+                        </div>
+                      ))}
+
+                    <p className="mt-4 font-bold">Final launch checklist</p>
+                    {(g.launch.checklist ?? []).map((item: AnyRec) => (
+                      <div key={item.id} className="mt-1.5 flex flex-wrap items-center gap-2 rounded-xl bg-black/25 px-3 py-2.5 text-xs">
+                        <span className="min-w-52 flex-1">
+                          <b className="text-sm">{item.done ? "✓ " : ""}{item.label}</b>
+                          {item.ownerOnly && <span className="ml-1.5 rounded-full bg-amber-400/25 px-2 py-0.5 font-black text-amber-200">OWNER</span>}
+                          <span className="block text-white/65">{item.how}</span>
+                          {item.at && <span className="text-white/45">Marked {new Date(item.at).toLocaleString()}</span>}
+                        </span>
+                        <button aria-label={`${item.done ? "Reopen" : "Mark done"}: ${item.label}`} className={smallBtn}
+                          onClick={() => void act({ action: "launch_checklist_update", checklistId: item.id, active: !item.done })}>
+                          {item.done ? "Reopen" : "Mark done"}
+                        </button>
+                      </div>
+                    ))}
+                  </>
+                )}
+              </div>
+            )}
             <div className="ck-card rounded-2xl p-3">
               <p className="font-bold">Registration sources</p>
               {Object.entries(g.sources ?? {}).length === 0
@@ -6663,6 +7105,34 @@ function CommunityPanel({ state, ch, run, setPanel }: PanelProps) {
               Discussion happens in the real chat channels (global, local, guild, party, private) with
               mute/block/report tools. Moderators review reports in the command center.
             </p>
+          </div>
+          <div className="ck-card rounded-3xl p-4">
+            <h3 className="flex items-center gap-2 font-serif font-black text-amber-100">
+              <Icon name="globe" size={18} className="text-amber-300" /> Official channels & Discord
+            </h3>
+            {Object.keys(state.launch?.links ?? {}).length > 0 ? (
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {Object.entries(state.launch?.links ?? {}).map(([kind, url]) => (
+                  <a key={kind} href={url} target="_blank" rel="noreferrer"
+                    className="ck-chip rounded-full px-3.5 py-1.5 text-xs font-black capitalize text-emerald-50">
+                    {kind === "x" ? "X" : kind} ↗
+                  </a>
+                ))}
+              </div>
+            ) : (
+              <p className="mt-1 text-sm text-white/75">
+                Official social and Discord links appear here once the owner opens those accounts —
+                beware impostors; staff never DM asking for your password or recovery code.
+              </p>
+            )}
+            <ul className="mt-2.5 grid gap-1.5 text-sm text-white/80 sm:grid-cols-2">
+              {(state.launch?.discordChannels ?? []).map((c) => (
+                <li key={c.name} className="rounded-xl bg-black/25 px-3 py-2">
+                  <b>{c.name}</b>
+                  <span className="block text-xs text-white/65">{c.purpose}</span>
+                </li>
+              ))}
+            </ul>
           </div>
         </>
       )}
