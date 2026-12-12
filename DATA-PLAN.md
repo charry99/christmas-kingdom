@@ -1,3 +1,23 @@
+# Data Plan — Live Operations & Game Management (2026-12-12)
+NO schema migration (verified admin backup still pending owner Super Admin
+action), invite-only beta unchanged, payments disabled, revenue $0. New state
+in existing structures only: settings key `liveops_state_v1` JSON (two-person
+approval requests with hash-verified stored args — session tokens/request ids
+never stored, alert acknowledgements, ticket triage meta incl. staff-only
+internal notes, custom-event kind/badge/cosmetic meta, config snapshots of
+economy/world/maintenance settings, generated daily/weekly ops reports;
+bounded/pruned on save) and `security_events` kinds `action_error` /
+`suspicious_movement` / approval + rollback events. API response-time samples
+are process-local memory only (labelled, reset on restart). Daily/weekly
+reports and due scheduled backups generate on staff open (no background
+scheduler in this runtime). Two-person approval defaults ON but only bites
+with >=2 staff accounts; sole-operator bypass is audit-logged. Daily/weekly
+challenge progress baselines are stored in reward_claims detail. Balances
+never change without ledger + audit. Full detail + QA evidence:
+LIVE-OPERATIONS-REPORT.md, GAME-ECONOMY-REPORT.md, ANTI-CHEAT-REPORT.md,
+PLAYER-SUPPORT-GUIDE.md, BUSINESS-INTELLIGENCE-REPORT.md,
+BACKUP-RECOVERY-GUIDE.md.
+
 # Data Plan — Global Launch & Marketing System (2026-12-12)
 NO schema migration (verified admin backup still pending owner Super Admin
 action), invite-only beta unchanged, payments disabled, revenue $0, nothing

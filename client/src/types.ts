@@ -319,6 +319,9 @@ export interface CustomEventDef {
   id: string; name: string; icon: string; desc: string; rules: string;
   counter: string; target: number; gold: number; itemId: string | null;
   startsAt: string; endsAt: string; live: boolean;
+  kind?: string; kindLabel?: string;
+  rewardBadge?: string | null; rewardCosmetic?: string | null;
+  progress?: number; claimed?: boolean;
 }
 export interface Phase7State {
   maintenance: boolean; maintenanceMessage: string;

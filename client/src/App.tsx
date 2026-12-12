@@ -3195,19 +3195,21 @@ function EventsPanel({ state, ch, run, mp, setPanel }: PanelProps) {
         );
       })}
       {(state.phase7?.customEvents ?? []).map((ev) => {
-        const progress = ch.counters[ev.counter] ?? 0;
+        const progress = ev.progress ?? ch.counters[ev.counter] ?? 0;
         return (
           <div key={ev.id} className="rounded-2xl border border-amber-300/40 bg-amber-400/10 p-3">
             <p className="flex items-center gap-2 font-serif text-lg font-bold"><CatalogIcon id={ev.id} name={ev.name} size={22} className="text-amber-300" /> {ev.name}{ev.live ? " · LIVE" : ""}</p>
+            <p className="text-xs font-bold text-amber-200">{ev.kindLabel ?? "Seasonal campaign"}{ev.kind === "guild_tournament" ? " · guild members only" : ev.kind === "daily_challenge" ? " · resets daily" : ev.kind === "weekly_challenge" ? " · resets weekly" : ""}</p>
             <p className="text-sm text-white/75">{ev.desc}</p>
             {ev.rules && <p className="text-xs text-amber-200">{ev.rules}</p>}
             <p className="mt-1 text-xs text-white/70">
-              Progress {Math.min(progress, ev.target)}/{ev.target} · reward +{ev.gold} SNOW GOLD ·
+              Progress {Math.min(progress, ev.target)}/{ev.target} · reward +{ev.gold} SNOW GOLD
+              {ev.rewardBadge ? ` · badge: ${ev.rewardBadge}` : ""}{ev.rewardCosmetic ? ` · cosmetic: ${ev.rewardCosmetic}` : ""} ·
               {new Date(ev.startsAt).toLocaleDateString()} → {new Date(ev.endsAt).toLocaleDateString()}
             </p>
-            <button aria-label={`Claim event ${ev.name}`} disabled={!ev.live || progress < ev.target}
+            <button aria-label={`Claim event ${ev.name}`} disabled={!ev.live || progress < ev.target || ev.claimed}
               onClick={() => void run(api.seasonAction({ action: "claim_custom_event", targetId: ev.id }))}
-              className="mt-2 rounded-full bg-[#1e8a4c] px-4 py-2 font-bold disabled:opacity-35">Claim reward</button>
+              className="mt-2 rounded-full bg-[#1e8a4c] px-4 py-2 font-bold disabled:opacity-35">{ev.claimed ? "Claimed ✓" : "Claim reward"}</button>
           </div>
         );
       })}
@@ -4421,7 +4423,9 @@ function AdminPanel({ state, run, admin, setAdmin, toast }: PanelProps) {
   const [noteText, setNoteText] = useState("");
   const [cfgInputs, setCfgInputs] = useState<Record<string, string>>({});
   const [questForm, setQuestForm] = useState({ name: "", description: "", counter: "gather_wood", target: "5", xp: "80", gold: "60", skill: "exploration", region: "village", category: "Admin" });
-  const [eventForm, setEventForm] = useState({ name: "", description: "", rules: "", counter: "deliver_present", target: "3", gold: "150", startsAt: "", endsAt: "" });
+  const [eventForm, setEventForm] = useState({ name: "", description: "", rules: "", counter: "deliver_present", target: "3", gold: "150", startsAt: "", endsAt: "", kind: "seasonal_campaign", rewardBadge: "", rewardCosmetic: "" });
+  const [snapshotLabel, setSnapshotLabel] = useState("");
+  const [ticketNotes, setTicketNotes] = useState<Record<number, string>>({});
   const [cosForm, setCosForm] = useState({ name: "", description: "", category: "character", priceGold: "500", icon: "✦" });
   const [sponsorForm, setSponsorForm] = useState({ brand: "", contact: "", valueNote: "" });
   const [paymentForm, setPaymentForm] = useState<Record<number, { amount: string; currency: string; reference: string }>>({});
@@ -4479,6 +4483,7 @@ function AdminPanel({ state, run, admin, setAdmin, toast }: PanelProps) {
 
   const tabs: [string, string, boolean][] = [
     ["overview", " Command", true],
+    ["liveops", " Live Ops", can("liveops_view")],
     ["players", " Players", can("players_view")],
     ["world", " World", can("world_config") || can("maintenance")],
     ["economy", "Economy", can("economy_view") || can("economy_config")],
@@ -4529,7 +4534,7 @@ function AdminPanel({ state, run, admin, setAdmin, toast }: PanelProps) {
           <button key={id} aria-label={`Open ${label} section`} aria-pressed={tab === id}
             onClick={() => setTab(id)}
             className={`rounded-full px-3 py-1.5 text-xs font-bold ${tab === id ? "bg-amber-400 text-black" : "bg-white/15"}`}>
-            {label}{id === "community" && cmd.openReports > 0 ? ` (${cmd.openReports})` : ""}{id === "beta" && (a.beta?.openTickets ?? 0) > 0 ? ` (${a.beta.openTickets})` : ""}
+            {label}{id === "community" && cmd.openReports > 0 ? ` (${cmd.openReports})` : ""}{id === "beta" && (a.beta?.openTickets ?? 0) > 0 ? ` (${a.beta.openTickets})` : ""}{id === "liveops" && (a.liveops?.dashboard?.openAlerts ?? 0) > 0 ? ` (${a.liveops.dashboard.openAlerts})` : ""}
           </button>
         ))}
         <button aria-label="Refresh command center data" className={smallBtn} onClick={() => void load()}>↻ Refresh</button>
@@ -4592,6 +4597,294 @@ function AdminPanel({ state, run, admin, setAdmin, toast }: PanelProps) {
           )}
         </div>
       )}
+
+      {tab === "liveops" && (() => {
+        const lo = a.liveops ?? {};
+        const dash = lo.dashboard ?? {};
+        const sevColor = (sev: string) => sev === "critical" ? "bg-rose-600"
+          : sev === "high" ? "bg-rose-500/70" : sev === "medium" ? "bg-amber-500/80" : "bg-white/25";
+        const maxDailyNet = Math.max(1, ...(lo.economy?.dailyNet ?? []).map((d: AnyRec) => Math.abs(d.net)));
+        return (
+          <div className="flex flex-col gap-3">
+            <div className="rounded-2xl bg-gradient-to-br from-[#0e3a5c] to-[#14532d] p-3">
+              <p className="font-serif text-lg font-black">Live Operations</p>
+              <p className="text-xs text-white/80">
+                Real records only. Revenue stays $0 while payments are disabled; SNOW GOLD is internal
+                currency. Alerts carry evidence and never punish automatically — review before acting.
+                {dash.maintenance ? " Maintenance mode is ON." : ""}
+              </p>
+            </div>
+            <div className="grid grid-cols-3 gap-2">
+              <Stat label="Online now" value={dash.online ?? "…"} sub={`${dash.activeSessions ?? 0} active sessions`} />
+              <Stat label="Registrations 24h / 7d / 30d" value={`${dash.registrations24h ?? 0} / ${dash.registrations7d ?? 0} / ${dash.registrations30d ?? 0}`} sub={`${dash.accounts ?? 0} accounts · ${dash.heroes ?? 0} heroes`} />
+              <Stat label="DAU / WAU / MAU" value={`${dash.dau ?? 0} / ${dash.wau ?? 0} / ${dash.mau ?? 0}`} />
+              <Stat label="SNOW GOLD circulation" value={(dash.circulation ?? 0).toLocaleString()} sub={`inflation 7d ${dash.inflation7dPct ?? 0}%`} />
+              <Stat label="Open alerts" value={dash.openAlerts ?? 0} sub={`${dash.pendingApprovals ?? 0} pending approvals`} />
+              <Stat label="Open tickets" value={dash.openTickets ?? 0} sub={`${dash.slaBreaches ?? 0} past SLA`} />
+            </div>
+
+            <div className="ck-card rounded-2xl p-3">
+              <p className="font-bold">Risk alerts — evidence before action</p>
+              {(lo.alerts ?? []).length === 0 && <p className="text-xs text-white/60">No risk alerts. Integrity, economy, marketplace, referral, movement, backup and support checks are clean.</p>}
+              {(lo.alerts ?? []).map((al: AnyRec) => (
+                <div key={al.key} className={`mt-2 rounded-xl bg-black/25 px-3 py-2 text-xs ${al.acknowledged ? "opacity-60" : ""}`}>
+                  <p className="flex flex-wrap items-center gap-1.5">
+                    <span className={`rounded-full px-2 py-0.5 font-black uppercase ${sevColor(al.severity)}`}>{al.severity}</span>
+                    <b>{al.title}</b>
+                    <span className="text-white/50">{String(al.kind).replace(/_/g, " ")} · {new Date(al.at).toLocaleString()}</span>
+                  </p>
+                  <p className="mt-0.5 text-white/85">{al.evidence}</p>
+                  {al.acknowledged
+                    ? <p className="mt-0.5 text-emerald-300">Acknowledged by {al.ack?.byName} {al.ack?.at ? new Date(al.ack.at).toLocaleString() : ""}{al.ack?.note ? `: ${al.ack.note}` : ""}</p>
+                    : can("alert_ack") && (
+                      <button aria-label={`Acknowledge alert ${al.title}`} className={smallBtn + " mt-1"}
+                        onClick={() => void act({ action: "alert_ack", alertKey: al.key })}>
+                        Acknowledge</button>
+                    )}
+                </div>
+              ))}
+            </div>
+
+            <div className="ck-card rounded-2xl p-3">
+              <p className="font-bold">Two-person approval</p>
+              <p className="text-xs text-white/70">{lo.approvals?.note}</p>
+              <p className="text-xs text-white/60">
+                Status: {lo.approvals?.twoPersonEnabled ? "ON" : "OFF"}
+                {lo.approvals?.active ? " (active)" : ""} · {lo.approvals?.staffCount ?? 0} staff account(s)
+              </p>
+              {can("roles_manage") && (lo.approvals?.twoPersonEnabled
+                ? <ConfirmBtn label="Switch two-person approval OFF" ariaLabel="Switch two-person approval off"
+                    onConfirm={() => void act({ action: "two_person_toggle", enabled: false })} />
+                : <button aria-label="Switch two-person approval on" className={smallBtn}
+                    onClick={() => void act({ action: "two_person_toggle", enabled: true })}>
+                    Switch ON</button>)}
+              {(lo.approvals?.requests ?? []).map((req: AnyRec) => (
+                <div key={req.id} className="mt-2 rounded-xl bg-black/25 px-3 py-2 text-xs">
+                  <p><b>{req.summary}</b> <span className="text-amber-200">{req.status}</span></p>
+                  <p className="text-white/60">
+                    Requested by {req.requestedByName} · {new Date(req.at).toLocaleString()} ·
+                    expires {new Date(req.expiresAt).toLocaleString()}
+                    {req.decidedByName ? ` · decided by ${req.decidedByName}` : ""}
+                    {req.decisionNote ? ` · “${req.decisionNote}”` : ""}
+                  </p>
+                  <div className="mt-1 flex flex-wrap gap-1.5">
+                    {req.status === "pending" && can("approvals_decide") && !req.mine && (
+                      <>
+                        <button aria-label={`Approve ${req.summary}`} className={smallBtn}
+                          onClick={() => void act({ action: "approval_decide", approvalId: req.id, decision: "approved" })}>
+                          Approve</button>
+                        <button aria-label={`Reject ${req.summary}`} className={smallBtn}
+                          onClick={() => void act({ action: "approval_decide", approvalId: req.id, decision: "rejected" })}>
+                          Reject</button>
+                      </>
+                    )}
+                    {req.status === "pending" && req.mine && (
+                      <span className="text-white/55">Waiting for a second staff member (you cannot approve your own request).</span>
+                    )}
+                    {req.status === "approved" && req.args && (
+                      <ConfirmBtn label="Execute approved action" ariaLabel={`Execute approved action ${req.summary}`}
+                        onConfirm={() => void act({ ...req.args, approvalId: req.id })} />
+                    )}
+                  </div>
+                </div>
+              ))}
+              {(lo.approvals?.requests ?? []).length === 0 && (
+                <p className="mt-1 text-xs text-white/55">No approval requests yet.</p>)}
+            </div>
+
+            <div className="ck-card rounded-2xl p-3">
+              <p className="font-bold">API response times & error monitoring</p>
+              <p className="text-xs text-white/65">{lo.api?.note} Since {lo.api?.since ? new Date(lo.api.since).toLocaleString() : "—"}.</p>
+              <p className="text-xs text-white/80">
+                Overall: {lo.api?.overall?.count ?? 0} calls · avg {lo.api?.overall?.avgMs ?? "—"}ms ·
+                p50 {lo.api?.overall?.p50Ms ?? "—"}ms · p95 {lo.api?.overall?.p95Ms ?? "—"}ms · max {lo.api?.overall?.maxMs ?? "—"}ms
+              </p>
+              {(lo.api?.perAction ?? []).slice(0, 12).map((row: AnyRec) => (
+                <p key={row.action} className="text-xs text-white/70">
+                  {row.action}: {row.count} calls · avg {row.avgMs}ms · p95 {row.p95Ms}ms · max {row.maxMs}ms
+                </p>
+              ))}
+              <p className="mt-1.5 text-xs text-white/80">
+                Security events 24h: {lo.errors?.security24h ?? 0} · 7d: {lo.errors?.security7d ?? 0} ·
+                failed logins 24h: {lo.errors?.failedLogins24h ?? 0} ·
+                action errors 24h: {lo.errors?.actionErrors24h ?? 0}
+                {Object.keys(lo.errors?.byKind24h ?? {}).length > 0
+                  ? ` · by kind: ${Object.entries(lo.errors.byKind24h).map(([k, v]) => `${k} ${String(v)}`).join(" · ")}` : ""}
+              </p>
+              {(lo.api?.recentErrors ?? []).map((e: AnyRec, i: number) => (
+                <p key={i} className="text-xs text-rose-200">{e.action}: {e.message} <span className="text-white/45">({new Date(e.at).toLocaleString()})</span></p>
+              ))}
+            </div>
+
+            <div className="ck-card rounded-2xl p-3">
+              <p className="font-bold">Server & database health</p>
+              <p className="text-xs text-white/75">
+                Server time {dash.serverTime ? new Date(dash.serverTime).toLocaleString() : "…"} ·
+                beta mode {dash.betaMode ?? "…"} · maintenance {dash.maintenance ? "ON" : "off"} ·
+                sessions {dash.activeSessions ?? 0} active / {dash.totalSessions ?? 0} total
+              </p>
+              <p className="text-xs text-white/65">
+                Rows: {Object.entries(lo.database?.tables ?? {}).map(([k, v]) => `${k} ${String(v)}`).join(" · ")}
+              </p>
+              <p className={`text-xs font-bold ${lo.database?.integrity?.healthy ? "text-emerald-300" : "text-rose-300"}`}>
+                Integrity: {lo.database?.integrity?.healthy ? "healthy" : "PROBLEMS FOUND"} —
+                negative balances {lo.database?.integrity?.negativeBalances ?? 0} ·
+                duplicate claim keys {lo.database?.integrity?.duplicateClaimKeys ?? 0} ·
+                ledger mismatches {lo.database?.integrity?.ledgerMismatches ?? 0} ·
+                orphan heroes {lo.database?.integrity?.orphanChars ?? 0}
+              </p>
+              <p className="text-xs text-white/65">{lo.database?.integrity?.note}</p>
+              <p className="text-xs text-white/75">
+                Backup: {lo.database?.backup?.count ?? 0} record(s) · schedule {lo.database?.backup?.schedule ?? "off"} ·
+                newest {lo.database?.backup?.lastAt ? `${new Date(lo.database.backup.lastAt).toLocaleString()} (${lo.database.backup.ageDays}d old, verified: ${lo.database.backup.lastVerified ? "yes" : "no"})` : "none yet — create one in Backup tab"}
+              </p>
+            </div>
+
+            {lo.economy ? (
+              <div className="ck-card rounded-2xl p-3">
+                <p className="font-bold">Economy control — SNOW GOLD sources & sinks</p>
+                <p className="text-xs text-white/60">{lo.economy.note}</p>
+                {(lo.economy.categories ?? []).map((c: AnyRec) => (
+                  <p key={c.category} className="text-xs text-white/80">
+                    <b>{String(c.category).replace(/_/g, " ")}</b>: +{c.source7.toLocaleString()} / −{c.sink7.toLocaleString()} (7d, net {c.net7 >= 0 ? "+" : ""}{c.net7.toLocaleString()}) ·
+                    30d net {c.net30 >= 0 ? "+" : ""}{c.net30.toLocaleString()} · {c.tx30} tx
+                  </p>
+                ))}
+                {(lo.economy.categories ?? []).length === 0 && <p className="text-xs text-white/55">No ledger activity in 30 days.</p>}
+                <p className="mt-2 text-xs font-bold text-white/80">Daily net issuance (14d, inflation trend)</p>
+                <div className="mt-1 flex items-end gap-1" aria-label="Daily net SNOW GOLD issuance chart">
+                  {(lo.economy.dailyNet ?? []).map((d: AnyRec) => (
+                    <div key={d.day} className="flex flex-1 flex-col items-center gap-0.5">
+                      <div className={`w-full rounded-t ${d.net >= 0 ? "bg-emerald-400/80" : "bg-rose-400/80"}`}
+                        style={{ height: `${Math.max(3, Math.round((Math.abs(d.net) / maxDailyNet) * 44))}px` }}
+                        title={`${d.day}: earned ${d.earned}, spent ${d.spent}, net ${d.net}`} />
+                      <span className="text-[9px] text-white/45">{String(d.day).slice(8)}</span>
+                    </div>
+                  ))}
+                </div>
+                <p className="mt-2 text-xs font-bold text-white/80">Reward distribution (30d)</p>
+                {(lo.economy.rewardDistribution30d ?? []).map((r: AnyRec) => (
+                  <p key={r.kind} className="text-xs text-white/75">
+                    {r.kind}: {r.claims} claim(s) by {r.players} player(s) · {r.gold.toLocaleString()} SNOW GOLD
+                  </p>
+                ))}
+                {(lo.economy.rewardDistribution30d ?? []).length === 0 && <p className="text-xs text-white/55">No reward claims in 30 days.</p>}
+                <p className="mt-2 text-xs font-bold text-white/80">Marketplace prices</p>
+                {(lo.economy.marketPrices?.items ?? []).slice(0, 10).map((m: AnyRec) => (
+                  <p key={m.itemId} className="text-xs text-white/75">
+                    {m.itemId}: {m.listings} listing(s), {m.units} units · min {m.min} · median {m.median} · max {m.max}
+                    {m.npcSell !== null ? ` · NPC sell ${m.npcSell}` : ""}
+                  </p>
+                ))}
+                {(lo.economy.marketPrices?.items ?? []).length === 0 && <p className="text-xs text-white/55">No active listings.</p>}
+                {(lo.economy.marketPrices?.outliers ?? []).map((o: AnyRec) => (
+                  <p key={o.listingId} className="text-xs text-amber-200">
+                    Outlier listing #{o.listingId} ({o.itemId}): {o.reason}
+                  </p>
+                ))}
+                <p className="mt-1 text-xs text-white/60">
+                  Balancing tools are in the Economy tab (fee, reward %, NPC prices, reward cap).
+                  Snapshot the config below before changing them.
+                </p>
+              </div>
+            ) : (
+              <div className="ck-card rounded-2xl p-3 text-xs text-white/65">
+                Economy analytics need the Economy Manager, Game Administrator or Super Admin role.
+              </div>
+            )}
+
+            <div className="ck-card rounded-2xl p-3">
+              <p className="font-bold">Config snapshots — safe rollback</p>
+              <p className="text-xs text-white/65">
+                Snapshots capture economy/world/maintenance settings only, never player data.
+                Restore writes those settings back; anything not in the snapshot is unchanged.
+              </p>
+              {can("config_rollback") && (
+                <div className="mt-1.5 flex gap-1.5">
+                  <input aria-label="Config snapshot label" {...FIELDS.admin.name} className={inputCls}
+                    placeholder="Label (e.g. before fee change)" value={snapshotLabel}
+                    onChange={(e) => setSnapshotLabel(e.target.value)} />
+                  <button aria-label="Create config snapshot" className={smallBtn}
+                    onClick={() => { void act({ action: "config_snapshot_create", name: snapshotLabel.trim() || undefined }); setSnapshotLabel(""); }}>
+                    Snapshot now</button>
+                </div>
+              )}
+              {(lo.configSnapshots ?? []).map((snap: AnyRec) => (
+                <div key={snap.id} className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs">
+                  <span className="flex-1"><b>{snap.label}</b> · {snap.keys} settings · by {snap.byName} · {new Date(snap.at).toLocaleString()}</span>
+                  {can("config_rollback") && (
+                    <ConfirmBtn label="Restore" ariaLabel={`Restore config snapshot ${snap.label}`}
+                      onConfirm={() => void act({ action: "config_snapshot_restore", snapshotId: snap.id, confirm: "CONFIRM" })} />
+                  )}
+                </div>
+              ))}
+              {(lo.configSnapshots ?? []).length === 0 && <p className="mt-1 text-xs text-white/55">No snapshots yet.</p>}
+            </div>
+
+            {lo.businessIntelligence ? (
+              <div className="ck-card rounded-2xl p-3">
+                <p className="font-bold">Business intelligence — verified only</p>
+                {(lo.businessIntelligence.lines ?? []).map((line: AnyRec) => (
+                  <p key={line.currency} className="text-xs text-white/85">
+                    {line.currency}: gross {line.gross.toFixed(2)} · refunds {line.refunds.toFixed(2)} ·
+                    fees {line.fees.toFixed(2)} · expenses {line.expenses.toFixed(2)} ·
+                    <b> net {line.net.toFixed(2)}</b>
+                  </p>
+                ))}
+                {(lo.businessIntelligence.lines ?? []).length === 0 && (
+                  <p className="text-xs text-white/80">Gross revenue $0 · refunds $0 · fees $0 · expenses $0 recorded · net $0.</p>)}
+                <p className="text-xs text-white/70">
+                  Membership revenue $0 — {lo.businessIntelligence.membershipNote}<br />
+                  Season pass revenue $0 — {lo.businessIntelligence.seasonPassNote}<br />
+                  Cosmetic real-money revenue $0 — {lo.businessIntelligence.cosmeticNote}
+                  ({(lo.businessIntelligence.cosmeticSnowGold ?? 0).toLocaleString()} SNOW GOLD of cosmetic sales).<br />
+                  Sponsorship income: {(lo.businessIntelligence.sponsorshipIncome ?? []).length === 0
+                    ? "$0 verified" : (lo.businessIntelligence.sponsorshipIncome as AnyRec[])
+                      .map((x) => `${x.amount.toFixed(2)} ${x.currency}`).join(", ")}.<br />
+                  Paying conversion: {lo.businessIntelligence.conversionPct ?? "—"}% — {lo.businessIntelligence.conversionNote}<br />
+                  Retention (7d): {lo.businessIntelligence.retention7dPct === null ? "not measurable yet" : `${lo.businessIntelligence.retention7dPct}%`}
+                  {" "}(cohort {lo.businessIntelligence.retentionCohort ?? 0}).
+                </p>
+                <p className="text-xs text-white/55">{lo.businessIntelligence.note}</p>
+              </div>
+            ) : (
+              <div className="ck-card rounded-2xl p-3 text-xs text-white/65">
+                Business intelligence needs the Economy Manager, Game Administrator or Super Admin role.
+              </div>
+            )}
+
+            <div className="ck-card rounded-2xl p-3">
+              <p className="font-bold">Daily & weekly operations reports</p>
+              <p className="text-xs text-white/65">{lo.reports?.note}</p>
+              {can("ops_reports") && (
+                <div className="mt-1.5 flex flex-wrap gap-1.5">
+                  {(["daily", "weekly"] as const).map((kind) => (
+                    <button key={kind} aria-label={`Generate ${kind} operations report`} className={smallBtn}
+                      onClick={async () => {
+                        const r = await act({ action: "ops_report_generate", reportKind: kind });
+                        const payload = r?.admin?.exportPayload;
+                        if (payload) download(payload.filename, payload.content, payload.mime);
+                      }}>
+                      Generate {kind} report</button>
+                  ))}
+                </div>
+              )}
+              {(["daily", "weekly"] as const).map((kind) => lo.reports?.[kind] && (
+                <details key={kind} className="mt-2 rounded-xl bg-black/25 px-3 py-2">
+                  <summary className="cursor-pointer text-xs font-bold">
+                    Latest {kind} report · {new Date(lo.reports[kind].at).toLocaleString()} · {lo.reports[kind].generatedBy}
+                  </summary>
+                  <pre className="mt-1.5 whitespace-pre-wrap text-[11px] leading-relaxed text-white/80">{lo.reports[kind].text}</pre>
+                </details>
+              ))}
+              <p className="mt-1.5 text-xs text-white/55">
+                History: {(lo.reports?.history ?? []).slice(0, 8)
+                  .map((h: AnyRec) => `${h.kind} ${new Date(h.at).toLocaleDateString()}`).join(" · ") || "none yet"}
+              </p>
+            </div>
+          </div>
+        );
+      })()}
 
       {tab === "players" && (
         <div className="flex flex-col gap-2">
@@ -4940,7 +5233,46 @@ function AdminPanel({ state, run, admin, setAdmin, toast }: PanelProps) {
             <p className="text-xs text-white/65">Community goals: {(a.events?.communityGoals ?? []).map((g: AnyRec) => `${g.name} ${g.progress}/${g.goal} (${g.status})`).join(" · ") || "none"}</p>
           </div>
           <div className="ck-card rounded-2xl p-3 flex flex-col gap-2">
-            <p className="font-bold">Create seasonal event</p>
+            <p className="font-bold">Create event (campaign, boss competition, guild tournament, daily/weekly challenge)</p>
+            <div className="grid grid-cols-2 gap-1.5">
+              <div>
+                <label className={labelCls} htmlFor="event-kind">Event type</label>
+                <select id="event-kind" className={inputCls} value={eventForm.kind}
+                  onChange={(e) => setEventForm({ ...eventForm, kind: e.target.value })}>
+                  {(a.events?.kinds ?? [
+                    { id: "seasonal_campaign", label: "Seasonal campaign" },
+                    { id: "boss_competition", label: "Boss competition" },
+                    { id: "guild_tournament", label: "Guild tournament" },
+                    { id: "daily_challenge", label: "Daily challenge" },
+                    { id: "weekly_challenge", label: "Weekly challenge" },
+                    { id: "community_event", label: "Community event" },
+                  ]).map((k: AnyRec) => <option key={k.id} value={k.id}>{k.label}</option>)}
+                </select>
+              </div>
+              <div>
+                <label className={labelCls} htmlFor="event-badge">Badge reward (optional)</label>
+                <select id="event-badge" className={inputCls} value={eventForm.rewardBadge}
+                  onChange={(e) => setEventForm({ ...eventForm, rewardBadge: e.target.value })}>
+                  <option value="">No badge</option>
+                  {(a.events?.badgeOptions ?? []).map((b: AnyRec) => (
+                    <option key={b.id} value={b.id}>{b.name}</option>))}
+                </select>
+              </div>
+              <div>
+                <label className={labelCls} htmlFor="event-cosmetic">Cosmetic reward (optional)</label>
+                <select id="event-cosmetic" className={inputCls} value={eventForm.rewardCosmetic}
+                  onChange={(e) => setEventForm({ ...eventForm, rewardCosmetic: e.target.value })}>
+                  <option value="">No cosmetic</option>
+                  {(a.events?.cosmeticOptions ?? []).map((c: AnyRec) => (
+                    <option key={c.id} value={c.id}>{c.name}</option>))}
+                </select>
+              </div>
+            </div>
+            <p className="text-xs text-white/60">
+              Daily/weekly challenges repeat each period with progress measured from the last claim.
+              Guild tournaments are claimable by guild members only. Boss competitions usually use the
+              boss_win or coop_boss_win counter. Rewards are capped at 1,000 SNOW GOLD per claim.
+            </p>
             <input aria-label="New event name" {...FIELDS.admin.name} className={inputCls} placeholder="Event name"
               value={eventForm.name} onChange={(e) => setEventForm({ ...eventForm, name: e.target.value })} />
             <input aria-label="New event description" {...FIELDS.admin.description} className={inputCls} placeholder="Description"
@@ -4980,6 +5312,9 @@ function AdminPanel({ state, run, admin, setAdmin, toast }: PanelProps) {
               onClick={() => void act({ action: "custom_event_create", name: eventForm.name.trim(),
                 description: eventForm.description.trim(), rules: eventForm.rules.trim(),
                 counter: eventForm.counter, target: Number(eventForm.target), amount: Number(eventForm.gold),
+                eventKind: eventForm.kind,
+                rewardBadge: eventForm.rewardBadge || undefined,
+                rewardCosmetic: eventForm.rewardCosmetic || undefined,
                 startsAt: eventForm.startsAt ? new Date(eventForm.startsAt).toISOString() : undefined,
                 endsAt: eventForm.endsAt ? new Date(eventForm.endsAt).toISOString() : undefined })}>
               Create event</button>
@@ -4987,12 +5322,21 @@ function AdminPanel({ state, run, admin, setAdmin, toast }: PanelProps) {
           <div className="flex flex-col gap-1.5">
             {(a.events?.custom ?? []).map((ev: AnyRec) => (
               <div key={ev.id} className="ck-card rounded-2xl p-3">
-                <p className="font-semibold text-xs">{ev.name} {ev.live ? "· LIVE" : ev.active ? "· scheduled/ended" : "· OFF"}</p>
+                <p className="font-semibold text-xs">{ev.name} · {ev.kindLabel ?? "Seasonal campaign"} {ev.live ? "· LIVE" : ev.active ? "· scheduled/ended" : "· OFF"}</p>
                 <p className="text-xs text-white/65">
-                  {ev.counter} × {ev.target} · +{ev.gold} SNOW GOLD · {new Date(ev.startsAt).toLocaleDateString()} → {new Date(ev.endsAt).toLocaleDateString()} ·
-                  {ev.claims} claims by {ev.participants} player(s)
+                  {ev.counter} × {ev.target} · +{ev.gold} SNOW GOLD
+                  {ev.rewardBadge ? ` · badge ${ev.rewardBadge}` : ""}{ev.rewardCosmetic ? ` · cosmetic ${ev.rewardCosmetic}` : ""} ·
+                  {new Date(ev.startsAt).toLocaleDateString()} → {new Date(ev.endsAt).toLocaleDateString()} ·
+                  {ev.claims} claims by {ev.participants} player(s) · {(ev.goldPaid ?? 0).toLocaleString()} SNOW GOLD paid · {ev.claims7d ?? 0} claims in 7d
+                  {(ev.topGuilds ?? []).length > 0 ? ` · top guilds: ${(ev.topGuilds as AnyRec[]).map((g) => `${g.guild} (${g.claims})`).join(", ")}` : ""}
                 </p>
                 <div className="mt-1.5 flex flex-wrap gap-1.5">
+                  <button aria-label={`Start event ${ev.name} now`} className={smallBtn}
+                    onClick={() => void act({ action: "custom_event_update", customEventId: ev.id, active: true, startsAt: new Date().toISOString() })}>
+                    Start now</button>
+                  <button aria-label={`End event ${ev.name} now`} className={smallBtn}
+                    onClick={() => void act({ action: "custom_event_update", customEventId: ev.id, endsAt: new Date().toISOString() })}>
+                    End now</button>
                   <button aria-label={`${ev.active ? "Disable" : "Enable"} event ${ev.name}`} className={smallBtn}
                     onClick={() => void act({ action: "custom_event_update", customEventId: ev.id, active: !ev.active })}>
                     {ev.active ? "Disable" : "Enable"}</button>
@@ -5499,6 +5843,16 @@ function AdminPanel({ state, run, admin, setAdmin, toast }: PanelProps) {
           )}
           <div className="ck-card rounded-2xl p-3">
             <p className="font-bold"> Support & bug tickets ({a.beta?.openTickets ?? 0} open)</p>
+            {a.liveops?.support && (
+              <p className="text-xs text-white/65">
+                {a.liveops.support.total} total · {a.liveops.support.resolved} resolved/closed ·
+                {a.liveops.support.unassigned} open unassigned ·
+                {a.liveops.support.slaBreaches} past SLA ·
+                oldest open {a.liveops.support.oldestOpenHours ?? "—"}h ·
+                median resolution {a.liveops.support.medianResolutionHours ?? "—"}h.
+                Categories: {Object.entries(a.liveops.support.byCategory ?? {}).map(([k, v]) => `${k.replace(/_/g, " ")} ${String(v)}`).join(" · ") || "none yet"}.
+              </p>
+            )}
             {!can("tickets_manage") && <p className="text-xs text-white/55">Your role cannot reply to tickets.</p>}
             {(a.beta?.tickets ?? []).map((t: AnyRec) => (
               <div key={t.id} className="mt-2 rounded-xl bg-black/25 px-3 py-2 text-xs">
@@ -5506,9 +5860,48 @@ function AdminPanel({ state, run, admin, setAdmin, toast }: PanelProps) {
                   {t.kind === "bug" ? "" : ""} #{t.id} {t.title}{" "}
                   <span className="text-amber-200">{t.status.replace(/_/g, " ")}</span>
                 </p>
-                <p className="text-white/65">by {t.account} · {t.category} · {new Date(t.createdAt).toLocaleString()}</p>
+                <p className="text-white/65">by {t.account} · {String(t.category).replace(/_/g, " ")} · {new Date(t.createdAt).toLocaleString()} · {t.ageHours ?? 0}h old</p>
+                <p className="text-white/65">
+                  Priority: <b className={t.priority === "urgent" || t.priority === "high" ? "text-rose-300" : "text-amber-200"}>{t.priority ?? "normal"}</b>
+                  {t.prioritySetByStaff ? "" : " (auto by category)"} · Assignee: {t.assignee ?? "unassigned"}
+                </p>
                 {t.detail && <p className="mt-0.5 text-white/85">{t.detail}</p>}
                 {t.staffReply && <p className="mt-1 rounded-lg bg-emerald-500/15 px-2.5 py-1.5 text-emerald-100"> {t.staffReply}</p>}
+                {(t.internalNotes ?? []).map((n: AnyRec, ni: number) => (
+                  <p key={ni} className="mt-1 rounded-lg bg-white/5 px-2.5 py-1.5 text-white/70">
+                    Internal note by {n.byName} ({new Date(n.at).toLocaleString()}): {n.text}
+                  </p>
+                ))}
+                {can("tickets_manage") && (
+                  <div className="mt-1.5 flex flex-wrap items-end gap-1.5">
+                    <div>
+                      <label className={labelCls} htmlFor={`ticket-priority-${t.id}`}>Priority</label>
+                      <select id={`ticket-priority-${t.id}`} className={inputCls} value={t.priority ?? "normal"}
+                        onChange={(e) => void act({ action: "ticket_meta_update", ticketId: t.id, priority: e.target.value })}>
+                        {["low", "normal", "high", "urgent"].map((pr) => (
+                          <option key={pr} value={pr}>{pr}</option>))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className={labelCls} htmlFor={`ticket-assignee-${t.id}`}>Assign to</label>
+                      <select id={`ticket-assignee-${t.id}`} className={inputCls} value={String(t.assigneeId ?? 0)}
+                        onChange={(e) => void act({ action: "ticket_meta_update", ticketId: t.id, assigneeId: Number(e.target.value) })}>
+                        <option value="0">Unassigned</option>
+                        {(a.roles?.staff ?? []).map((st: AnyRec) => (
+                          <option key={st.accountId} value={String(st.accountId)}>{st.username} ({String(st.role).replace(/_/g, " ")})</option>))}
+                      </select>
+                    </div>
+                    <input aria-label={`Internal note for ticket ${t.id}`} {...FIELDS.admin.notes}
+                      className={inputCls + " min-w-[160px] flex-1"} placeholder="Internal note (staff only)…"
+                      value={ticketNotes[t.id] ?? ""}
+                      onChange={(e) => setTicketNotes((s2) => ({ ...s2, [t.id]: e.target.value }))} />
+                    <button aria-label={`Save internal note on ticket ${t.id}`} className={smallBtn}
+                      onClick={() => {
+                        void act({ action: "ticket_meta_update", ticketId: t.id, notes: (ticketNotes[t.id] ?? "").trim() });
+                        setTicketNotes((s2) => ({ ...s2, [t.id]: "" }));
+                      }}>Add note</button>
+                  </div>
+                )}
                 {can("tickets_manage") && (
                   <div className="mt-1.5 flex flex-wrap gap-1.5">
                     <input aria-label={`Reply to ticket ${t.id}`} {...FIELDS.admin.reply} className={inputCls + " min-w-[180px] flex-1"}
@@ -6215,11 +6608,21 @@ function SupportSection({ state, run }: PanelProps) {
       <select id="ticket-category" value={category} onChange={(e) => setCategory(e.target.value)} className={inputCls}>
         <option value="gameplay">Gameplay</option>
         <option value="account">Account</option>
+        <option value="account_recovery">Account recovery (lost password / recovery code)</option>
         <option value="economy">SNOW GOLD / marketplace</option>
+        <option value="purchase_dispute">Purchase dispute</option>
+        <option value="refund_request">Refund request</option>
+        <option value="moderation_appeal">Moderation appeal (mute / suspension)</option>
         <option value="multiplayer">Multiplayer / chat</option>
         <option value="technical">Technical / loading</option>
         <option value="other">Other</option>
       </select>
+      {(category === "purchase_dispute" || category === "refund_request") && (
+        <p className="mt-1 text-sm text-amber-200">Payments are not enabled and nothing is on sale for real money, so there is no real-money charge to dispute or refund. If SNOW GOLD is missing, tell us the item and time and staff will check your ledger.</p>
+      )}
+      {category === "account_recovery" && (
+        <p className="mt-1 text-sm text-amber-200">Staff can never see or reset your password. If you still have your recovery code, use “Forgot password” on the login screen. Never share your password or recovery code in a ticket.</p>
+      )}
       <label className="mt-3 block text-sm font-semibold" htmlFor="ticket-title">Title</label>
       <input id="ticket-title" {...FIELDS.supportTicket.title} value={title}
         onChange={(e) => { setTitle(e.target.value); setError(""); }}
@@ -6236,7 +6639,7 @@ function SupportSection({ state, run }: PanelProps) {
           if (title.trim().length < 3) { setError("Give your report a short title (3+ characters)."); return; }
           void run(api.supportTicket({
             action: "create", kind,
-            category: category as "gameplay" | "account" | "economy" | "multiplayer" | "technical" | "other",
+            category: category as "gameplay" | "account" | "account_recovery" | "economy" | "purchase_dispute" | "refund_request" | "moderation_appeal" | "multiplayer" | "technical" | "other",
             title: title.trim(), detail: detail.trim(),
           })).then((r) => { if (r?.ok) { setTitle(""); setDetail(""); } });
         }}>

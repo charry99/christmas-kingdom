@@ -42,6 +42,14 @@ import {
   pruneLaunchState, recordVisit, validateLaunchLink, visitorsInDays,
   type LaunchState,
 } from "./marketing";
+import {
+  EVENT_KINDS, EVENT_KIND_LABELS, SNAPSHOT_SETTING_KEYS, SUPPORT_CATEGORIES,
+  approvalSummary, buildOpsReport, defaultTicketPriority, detectRiskAlerts,
+  economyBreakdown, isSensitiveAdminAction, marketPriceStats, parseLiveOpsState,
+  pruneLiveOpsState, rewardDistribution, stableStringify, storableApprovalArgs,
+  supportStats, timingStats,
+  type EventKind, type LiveOpsState, type TicketPriority,
+} from "./liveops";
 
 const result = z.object({
   ok: z.boolean(),
@@ -340,6 +348,15 @@ const PERMISSIONS: Record<string, StaffRole[]> = {
   growth_manage: ["game_admin", "event_manager"],
   referral_review: ["game_admin", "moderator"],
   creator_manage: ["game_admin", "economy_manager"],
+  // Live Operations least-privilege: dashboard read for all staff, alert
+  // acknowledgement for moderation/economy roles, two-person approval
+  // decisions and config rollback for Game Administrator (Super Admin
+  // implicitly), operations reports for economy/event roles.
+  liveops_view: ALL_STAFF,
+  alert_ack: ["game_admin", "moderator", "economy_manager"],
+  approvals_decide: ["game_admin"],
+  ops_reports: ["game_admin", "economy_manager", "event_manager"],
+  config_rollback: ["game_admin"],
 };
 function can(role: StaffRole | null, permission: string): boolean {
   if (!role) return false;
@@ -382,8 +399,16 @@ async function worldConfig(db: Db): Promise<WorldConfig> {
 // required), "open" (public beta), "closed" (no new accounts). The Super
 // Admin switches modes in the command center; public registration never
 // opens by itself.
-export const BETA_VERSION = "Beta 0.10.0 · Global Launch";
+export const BETA_VERSION = "Beta 0.11.0 · Live Operations";
 export const RELEASE_NOTES = [
+  { version: "Live Operations · Beta 0.11.0", date: "2026-12-12", notes: [
+    "Live Operations command tab: real-time online players and sessions, registrations, server/database health, API response times, error monitoring, economy and revenue/expense overview — all from verified records.",
+    "Risk alerts with evidence (abnormal transactions, automated farming, duplicate rewards, marketplace manipulation, referral abuse, suspicious movement, backup health) and staff acknowledgement; no automatic punishment.",
+    "Two-person approval for sensitive staff actions when at least two staff accounts exist, config snapshots with safe rollback, and daily/weekly operations reports generated from real records.",
+    "Event management: seasonal campaigns, boss competitions, guild tournaments and daily/weekly challenges with badge/cosmetic rewards and participation analytics.",
+    "Player support: account recovery, purchase dispute, refund request and moderation appeal categories with priority, assignment, internal notes and SLA tracking.",
+    "Registration stays invite-only; payments stay disabled; real-money revenue $0.",
+  ] },
   { version: "Global Launch & Marketing · Beta 0.10.0", date: "2026-12-12", notes: [
     "Brand identity refresh on the landing page: kingdom crest, live-renderer region preview, launch events with published rules, searchable quest/world guides and the official Discord channel structure.",
     "Launch events (celebration, welcome rewards, community boss challenge, guild competition, seasonal collection, creator showcase) activate only when staff switch them on; celebration/welcome gifts pay SNOW GOLD once per account.",
@@ -635,6 +660,51 @@ function publicLaunch(state: LaunchState, claimedKeys: Set<string> | null) {
     discordModeration: DISCORD_MODERATION,
   };
 }
+// ---- Live Operations helpers (no migration: settings JSON) ----
+// Approvals, alert acknowledgements, ticket triage meta, event meta, config
+// snapshots and generated operations reports live under one settings key.
+// All mutations run inside exclusive(), so load-modify-save cannot race.
+const LIVEOPS_SETTING_KEY = "liveops_state_v1";
+async function loadLiveOps(db: Db): Promise<LiveOpsState> {
+  return parseLiveOpsState(await getSetting(db, LIVEOPS_SETTING_KEY));
+}
+async function saveLiveOps(db: Db, state: LiveOpsState) {
+  await setSetting(db, LIVEOPS_SETTING_KEY,
+    JSON.stringify(pruneLiveOpsState(state, Date.now())));
+}
+// In-memory API metrics for the Live Ops dashboard: per-action response-time
+// samples (bounded) and the latest unhandled errors. Process-local by
+// design — they reset on restart and are labelled as such; durable error
+// history lives in security_events (kind action_error).
+const apiSamples = new Map<string, number[]>();
+const apiErrors: { action: string; message: string; at: number }[] = [];
+let apiStartedAt = Date.now();
+function recordApiSample(action: string, ms: number) {
+  const arr = apiSamples.get(action) ?? [];
+  arr.push(Math.round(ms));
+  if (arr.length > 200) arr.splice(0, arr.length - 200);
+  apiSamples.set(action, arr);
+}
+function recordApiError(action: string, message: string) {
+  apiErrors.unshift({ action, message: message.slice(0, 300), at: Date.now() });
+  if (apiErrors.length > 50) apiErrors.length = 50;
+}
+function apiMetrics() {
+  const perAction = [...apiSamples.entries()].map(([action, samples]) => ({
+    action, ...timingStats(samples),
+  })).sort((a, b) => b.count - a.count);
+  const all = [...apiSamples.values()].flat();
+  return {
+    since: new Date(apiStartedAt).toISOString(),
+    note: "Measured in this server process since it started (resets on restart). Durable error history is in security events.",
+    overall: timingStats(all),
+    perAction: perAction.slice(0, 25),
+    recentErrors: apiErrors.slice(0, 20).map((e) => ({
+      action: e.action, message: e.message, at: new Date(e.at).toISOString(),
+    })),
+  };
+}
+
 /** Ensure the account has a unique referral code (generated once, stored). */
 function ensureReferralCode(state: GrowthState, accountId: number): string {
   const existing = state.codes[String(accountId)];
@@ -1596,12 +1666,41 @@ async function fullState(ctx: Ctx, account: Account | null) {
     phase7: {
       maintenance: wcfg.maintenance, maintenanceMessage: wcfg.maintenanceMessage,
       myRole: staffRole(account),
-      customEvents: customEventRows.filter((e) => e.active === 1).map((e) => ({
-        id: e.id, name: e.name, icon: e.icon, desc: e.description, rules: e.rules,
-        counter: e.counter, target: e.target, gold: e.gold, itemId: e.itemId,
-        startsAt: e.startsAt.toISOString(), endsAt: e.endsAt.toISOString(),
-        live: Date.now() >= e.startsAt.getTime() && Date.now() <= e.endsAt.getTime(),
-      })),
+      customEvents: await (async () => {
+        const liveops = await loadLiveOps(db);
+        const nowMs = Date.now();
+        return customEventRows.filter((e) => e.active === 1).map((e) => {
+          const meta = liveops.eventMeta[e.id];
+          const kind = meta?.kind ?? "seasonal_campaign";
+          const recurring = kind === "daily_challenge" || kind === "weekly_challenge";
+          const periodSuffix = kind === "daily_challenge"
+            ? `:${new Date(nowMs).toISOString().slice(0, 10)}`
+            : kind === "weekly_challenge" ? `:${isoWeekKey(nowMs)}` : "";
+          const mine = myClaimRows
+            .filter((c) => c.claimKey === `custom_event:${e.id}`
+              || c.claimKey.startsWith(`custom_event:${e.id}:`))
+            .sort((a, b) => b.id - a.id);
+          let baseline = 0;
+          if (recurring && mine[0]) {
+            const match = /@(\d+)$/.exec(mine[0].detail);
+            baseline = match ? Number(match[1]) : 0;
+          }
+          const counterValue = char?.st.counters[e.counter] ?? 0;
+          return {
+            id: e.id, name: e.name, icon: e.icon, desc: e.description, rules: e.rules,
+            counter: e.counter, target: e.target, gold: e.gold, itemId: e.itemId,
+            kind, kindLabel: EVENT_KIND_LABELS[kind],
+            rewardBadge: meta?.rewardBadge
+              ? EVENT_BADGES.find((b) => b.id === meta.rewardBadge)?.name ?? null : null,
+            rewardCosmetic: meta?.rewardCosmetic
+              ? COSMETICS.find((c) => c.id === meta.rewardCosmetic)?.name ?? null : null,
+            progress: Math.max(0, counterValue - baseline),
+            claimed: claimedKeys.has(`custom_event:${e.id}${periodSuffix}`),
+            startsAt: e.startsAt.toISOString(), endsAt: e.endsAt.toISOString(),
+            live: nowMs >= e.startsAt.getTime() && nowMs <= e.endsAt.getTime(),
+          };
+        });
+      })(),
     },
     phase8: { ...(await betaStatus(db)), myTickets },
     growth,
@@ -1656,7 +1755,27 @@ async function guard(
         return respond(ctx, account, { ok: prior[0].ok === 1, message: prior[0].message });
       }
     }
-    const out = await fn(db, account);
+    const startedAt = Date.now();
+    let out: Outcome;
+    try {
+      out = await fn(db, account);
+    } catch (error) {
+      // Error monitoring: record durably (throttled) + in memory, and fail
+      // the single action instead of crashing the request. The idempotency
+      // key is not stored, so the player can safely retry.
+      const message = error instanceof Error ? error.message : String(error);
+      recordApiError(actionName, message);
+      recordApiSample(actionName, Date.now() - startedAt);
+      if (!rateLimited(`action_error:${actionName}`, 5, 3600_000)) {
+        await securityEvent(db, account.id, "action_error",
+          `${actionName} failed for ${account.username}: ${message.slice(0, 200)}`);
+      }
+      return respond(ctx, account, {
+        ok: false,
+        message: "Something went wrong on the kingdom servers. Your progress is safe — please try again.",
+      });
+    }
+    recordApiSample(actionName, Date.now() - startedAt);
     if (args.requestId && actionName !== "move" && actionName !== "sync") {
       await db.insert(schema.processedRequests).values({
         accountId: account.id, requestId: args.requestId, action: actionName,
@@ -1888,6 +2007,110 @@ async function buildReport(db: Db, type: string): Promise<{ slug: string; title:
   return { slug: "ledger", title: "SNOW GOLD ledger report", note: "Every currency movement with balance-after.",
     rows: ledgerRows.map((l) => ({ id: l.id, account: nameOf(l.accountId), kind: l.kind, amount: l.amount,
       balanceAfter: l.balanceAfter, note: l.note, at: l.createdAt.toISOString() })) };
+}
+
+/** Build a daily/weekly operations report from verified rows. Used by the
+ *  Live Ops auto-generation on staff open and the manual generate action. */
+async function generateOpsReport(
+  db: Db, kind: "daily" | "weekly", generatedBy: string,
+  openAlerts: { severity: string; title: string }[] = [],
+): Promise<string> {
+  const now = Date.now();
+  const periodMs = kind === "daily" ? 24 * 3600_000 : 7 * 24 * 3600_000;
+  const since = now - periodMs;
+  const inPeriod = (at: number) => at >= since;
+  const accountRows = await db.select().from(schema.accounts);
+  const charRows = await db.select().from(schema.characters);
+  const sessionRows = await db.select().from(schema.sessions);
+  const ledgerRows = await db.select().from(schema.ledger);
+  const claimRows = await db.select().from(schema.rewardClaims);
+  const marketRows = await db.select().from(schema.marketTransactions);
+  const ticketRows = await db.select().from(schema.supportTickets);
+  const securityRows = await db.select().from(schema.securityEvents);
+  const backupRows = await db.select().from(schema.backupRecords)
+    .orderBy(desc(schema.backupRecords.id)).limit(5);
+  const sponsorRows = await db.select().from(schema.sponsorships);
+  const paymentRows = (await db.select().from(schema.sponsorPayments))
+    .filter((pp) => sponsorRows.some((sp) => sp.id === pp.sponsorId));
+  const expenses = await loadExpenses(db);
+  const liveops = await loadLiveOps(db);
+  const support = supportStats(ticketRows.map((t) => ({
+    id: t.id, kind: t.kind, category: t.category, status: t.status,
+    createdAt: t.createdAt.getTime(), updatedAt: t.updatedAt.getTime(),
+  })), liveops.ticketMeta, now);
+  const online = await onlineMap(db);
+  const wcfg = await worldConfig(db);
+  const circulation = charRows.reduce((sum, c) =>
+    sum + (normalizeCharacter(JSON.parse(c.state) as CharState).gold ?? 0), 0);
+  const activeSince = (days: number) => {
+    const from = now - days * 24 * 3600_000;
+    const ids = new Set<number>();
+    for (const r of sessionRows) if (r.lastSeenAt.getTime() >= from) ids.add(r.accountId);
+    for (const r of ledgerRows) if (r.accountId !== null && r.createdAt.getTime() >= from) ids.add(r.accountId);
+    for (const a of accountRows) if (a.lastLoginAt && a.lastLoginAt.getTime() >= from) ids.add(a.id);
+    return ids.size;
+  };
+  const periodClaims = claimRows.filter((c) => inPeriod(c.createdAt.getTime()));
+  const topKinds = new Map<string, { claims: number; gold: number }>();
+  for (const c of periodClaims) {
+    const entry = topKinds.get(c.kind) ?? { claims: 0, gold: 0 };
+    entry.claims += 1; entry.gold += c.gold; topKinds.set(c.kind, entry);
+  }
+  const revenueByCurrency: Record<string, number> = {};
+  for (const pp of paymentRows) {
+    revenueByCurrency[pp.currency] = (revenueByCurrency[pp.currency] ?? 0) + pp.amountMinor;
+  }
+  const expensesByCurrency: Record<string, number> = {};
+  for (const e of expenses) {
+    expensesByCurrency[e.currency] = (expensesByCurrency[e.currency] ?? 0) + e.amountMinor;
+  }
+  const metrics = apiMetrics();
+  const backupSchedule = (await getSetting(db, "backup_schedule")) ?? "off";
+  return buildOpsReport({
+    kind, now, generatedBy,
+    accounts: accountRows.length, heroes: charRows.length,
+    online: online.size,
+    activeSessions: sessionRows.filter((sRow) => sRow.expiresAt.getTime() > now).length,
+    registrations24h: accountRows.filter((a) => now - a.createdAt.getTime() < 24 * 3600_000).length,
+    registrations7d: accountRows.filter((a) => now - a.createdAt.getTime() < 7 * 24 * 3600_000).length,
+    dau: activeSince(1), wau: activeSince(7), mau: activeSince(30),
+    circulation,
+    earnedPeriod: ledgerRows.filter((l) => inPeriod(l.createdAt.getTime()) && l.amount > 0)
+      .reduce((sum, l) => sum + l.amount, 0),
+    spentPeriod: ledgerRows.filter((l) => inPeriod(l.createdAt.getTime()) && l.amount < 0)
+      .reduce((sum, l) => sum - l.amount, 0),
+    marketVolumePeriod: marketRows
+      .filter((t) => t.status === "completed" && inPeriod(t.createdAt.getTime()))
+      .reduce((sum, t) => sum + t.price, 0),
+    marketSalesPeriod: marketRows
+      .filter((t) => t.status === "completed" && inPeriod(t.createdAt.getTime())).length,
+    openTickets: support.open,
+    ticketsPeriod: ticketRows.filter((t) => inPeriod(t.createdAt.getTime())).length,
+    slaBreaches: support.slaBreaches,
+    securityEventsPeriod: securityRows.filter((e) => inPeriod(e.createdAt.getTime())).length,
+    failedLoginsPeriod: securityRows.filter((e) =>
+      e.kind === "login_failed" && inPeriod(e.createdAt.getTime())).length,
+    actionErrorsPeriod: securityRows.filter((e) =>
+      e.kind === "action_error" && inPeriod(e.createdAt.getTime())).length,
+    eventClaimsPeriod: periodClaims.length,
+    topEvents: [...topKinds.entries()]
+      .map(([kindName, v]) => ({ kind: kindName, claims: v.claims, gold: v.gold }))
+      .sort((a, b) => b.claims - a.claims).slice(0, 5),
+    alerts: openAlerts,
+    revenueNote: paymentRows.length === 0
+      ? "Gross real-money revenue $0 — payments disabled, no verified sponsorship payments. Membership, season pass and cosmetic real-money sales are $0 (not on sale); SNOW GOLD sales are internal currency only."
+      : `Verified gross revenue is sponsorship payments only: ${Object.entries(revenueByCurrency).map(([c, minor]) => `${(minor / 100).toFixed(2)} ${c}`).join(", ")}. Player payments remain disabled.`,
+    expensesNote: expenses.length === 0
+      ? "Operating expenses: none recorded. Record actual expenses in the Business tab."
+      : `Operating expenses recorded: ${Object.entries(expensesByCurrency).map(([c, minor]) => `${(minor / 100).toFixed(2)} ${c}`).join(", ")} across ${expenses.length} entr${expenses.length === 1 ? "y" : "ies"}. Net by currency is in Live Ops → Business intelligence.`,
+    backupNote: backupRows.length === 0
+      ? "No backup exists yet — create and verify one in Admin → Backup. Migrations and payment activation stay gated."
+      : `Newest backup ${backupRows[0]?.createdAt.toISOString()} (verified: ${backupRows[0]?.verified === 1 ? "yes" : "no"}, schedule: ${backupSchedule}).`,
+    maintenance: wcfg.maintenance,
+    apiNote: metrics.overall.count === 0
+      ? "API response times: no samples yet in this server process."
+      : `API response times since ${metrics.since}: ${metrics.overall.count} calls, avg ${metrics.overall.avgMs}ms, p95 ${metrics.overall.p95Ms}ms, max ${metrics.overall.maxMs}ms.`,
+  });
 }
 
 async function adminOverview(
@@ -2248,17 +2471,40 @@ async function adminOverview(
     const eventOff = (id: string) => settingRows.find((r) => r.key === `event_${id}`)?.value === "off";
     const customEventRows = await db.select().from(schema.customEvents);
     const goalRows = await db.select().from(schema.communityGoals).orderBy(desc(schema.communityGoals.id)).limit(6);
+    const liveopsForEvents = await loadLiveOps(db);
+    const guildMemberRowsForEvents = await db.select().from(schema.guildMembers);
+    const guildNameRows = await db.select().from(schema.guilds);
     data.events = {
+      kinds: Object.entries(EVENT_KIND_LABELS).map(([id, label]) => ({ id, label })),
+      badgeOptions: EVENT_BADGES.map((b) => ({ id: b.id, name: b.name, icon: b.icon })),
+      cosmeticOptions: COSMETICS.map((c) => ({ id: c.id, name: c.name, icon: c.icon })),
       season: SEASON_EVENTS.map((ev) => ({ id: ev.id, name: ev.name, icon: ev.icon, on: !eventOff(ev.id) })),
       legacy: EVENTS.map((ev) => ({ id: ev.id, name: ev.name, icon: ev.icon, on: !eventOff(ev.id),
         participants: parsed.filter((pp) => (pp.st.eventClaims[ev.id] ?? 0) > 0).length })),
       custom: customEventRows.map((ev) => {
-        const claims = claimRows.filter((c) => c.claimKey === `custom_event:${ev.id}`);
+        // Recurring daily/weekly challenges claim under suffixed keys.
+        const claims = claimRows.filter((c) =>
+          c.claimKey === `custom_event:${ev.id}` || c.claimKey.startsWith(`custom_event:${ev.id}:`));
+        const meta = liveopsForEvents.eventMeta[ev.id];
+        const guildClaims = new Map<number, number>();
+        for (const c of claims) {
+          const member = guildMemberRowsForEvents.find((m) => m.accountId === c.accountId);
+          if (member) guildClaims.set(member.guildId, (guildClaims.get(member.guildId) ?? 0) + 1);
+        }
         return { id: ev.id, name: ev.name, icon: ev.icon, description: ev.description, rules: ev.rules,
           counter: ev.counter, target: ev.target, gold: ev.gold, itemId: ev.itemId,
+          kind: meta?.kind ?? "seasonal_campaign",
+          kindLabel: EVENT_KIND_LABELS[meta?.kind ?? "seasonal_campaign"],
+          rewardBadge: meta?.rewardBadge ?? null, rewardCosmetic: meta?.rewardCosmetic ?? null,
           startsAt: ev.startsAt.toISOString(), endsAt: ev.endsAt.toISOString(), active: ev.active === 1,
           live: ev.active === 1 && now >= ev.startsAt.getTime() && now <= ev.endsAt.getTime(),
-          claims: claims.length, participants: new Set(claims.map((c) => c.accountId)).size };
+          claims: claims.length, participants: new Set(claims.map((c) => c.accountId)).size,
+          goldPaid: claims.reduce((sum, c) => sum + c.gold, 0),
+          claims7d: claims.filter((c) => now - c.createdAt.getTime() < 7 * 24 * 3600_000).length,
+          topGuilds: [...guildClaims.entries()]
+            .map(([guildId, n]) => ({
+              guild: guildNameRows.find((g) => g.id === guildId)?.name ?? `#${guildId}`, claims: n,
+            })).sort((a, b) => b.claims - a.claims).slice(0, 5) };
       }),
       communityGoals: goalRows.map((g) => ({ id: g.id, kind: g.kind, name: g.name, goal: g.goal,
         progress: g.progress, status: g.status, cycle: g.cycle })),
@@ -2381,11 +2627,25 @@ async function adminOverview(
         createdBy: nameOf(i.createdBy), createdAt: i.createdAt.toISOString(),
       })) : [],
       openTickets: ticketRows.filter((t) => t.status === "open" || t.status === "in_progress").length,
-      tickets: can(role, "tickets_manage") ? ticketRows.map((t) => ({
-        id: t.id, account: nameOf(t.accountId), kind: t.kind, category: t.category,
-        title: t.title, detail: t.detail, status: t.status, staffReply: t.staffReply,
-        createdAt: t.createdAt.toISOString(), updatedAt: t.updatedAt.toISOString(),
-      })) : [],
+      tickets: can(role, "tickets_manage") ? await (async () => {
+        const liveops = await loadLiveOps(db);
+        return ticketRows.map((t) => {
+          const meta = liveops.ticketMeta[String(t.id)];
+          return {
+            id: t.id, account: nameOf(t.accountId), kind: t.kind, category: t.category,
+            title: t.title, detail: t.detail, status: t.status, staffReply: t.staffReply,
+            priority: meta?.priority ?? defaultTicketPriority(t.category, t.kind),
+            prioritySetByStaff: meta?.priority != null,
+            assigneeId: meta?.assigneeId ?? null,
+            assignee: meta?.assigneeId ? nameOf(meta.assigneeId) : null,
+            internalNotes: (meta?.internalNotes ?? []).map((n) => ({
+              byName: n.byName, at: new Date(n.at).toISOString(), text: n.text,
+            })),
+            ageHours: Math.round((now - t.createdAt.getTime()) / 3600_000),
+            createdAt: t.createdAt.toISOString(), updatedAt: t.updatedAt.toISOString(),
+          };
+        });
+      })() : [],
       paymentReadiness: {
         provider: "none (not activated)",
         paymentsEnabled: PAYMENTS_ENABLED,
@@ -2654,6 +2914,261 @@ async function adminOverview(
       weeklyReport,
     };
   }
+  if (can(role, "liveops_view")) {
+    // ---- Live Operations platform (Beta 0.11.0) ----
+    // Dashboard, API/error monitoring, database health, economy analytics,
+    // risk alerts with evidence, two-person approvals, config snapshots,
+    // support statistics, business intelligence and daily/weekly reports.
+    // Every number derives from real rows; revenue stays $0 while payments
+    // are disabled. Daily/weekly reports auto-generate on staff open when
+    // stale (this runtime has no background scheduler — stated in the UI).
+    const liveops = await loadLiveOps(db);
+    const listingRowsLO = await db.select().from(schema.listings);
+    const ticketRowsLO = await db.select().from(schema.supportTickets)
+      .orderBy(desc(schema.supportTickets.id)).limit(200);
+    const backupRowsLO = await db.select().from(schema.backupRecords)
+      .orderBy(desc(schema.backupRecords.id)).limit(30);
+    const growthLO = await loadGrowth(db);
+    const expensesLO = await loadExpenses(db);
+    const baseSell: Record<string, number> = Object.fromEntries(
+      Object.entries(ITEMS).map(([id, def]) => [id, def.sell]));
+    const ledgerLike = ledgerRows.map((l) => ({
+      accountId: l.accountId, amount: l.amount, note: l.note, at: l.createdAt.getTime(),
+    }));
+    const claimLike = claimRows.map((c) => ({
+      accountId: c.accountId, claimKey: c.claimKey, kind: c.kind, gold: c.gold,
+      at: c.createdAt.getTime(),
+    }));
+    const support = supportStats(
+      ticketRowsLO.map((t) => ({
+        id: t.id, kind: t.kind, category: t.category, status: t.status,
+        createdAt: t.createdAt.getTime(), updatedAt: t.updatedAt.getTime(),
+      })), liveops.ticketMeta, now);
+    // Cheap integrity signals (full check stays in Security → integrity).
+    const negativeBalances = parsed.filter((pp) => pp.st.gold < 0).length;
+    const claimKeyCounts = new Map<string, number>();
+    for (const c of claimRows) {
+      const k = `${c.accountId}:${c.claimKey}`;
+      claimKeyCounts.set(k, (claimKeyCounts.get(k) ?? 0) + 1);
+    }
+    const duplicateClaimKeys = [...claimKeyCounts.values()].filter((n) => n > 1).length;
+    const ledgerByCharLO = new Map<number, { sum: number; lastBalance: number | null; lastId: number }>();
+    for (const l of ledgerRows) {
+      if (l.characterId === null) continue;
+      const entry = ledgerByCharLO.get(l.characterId) ?? { sum: 0, lastBalance: null, lastId: 0 };
+      entry.sum += l.amount;
+      if (l.id > entry.lastId) { entry.lastId = l.id; entry.lastBalance = l.balanceAfter; }
+      ledgerByCharLO.set(l.characterId, entry);
+    }
+    const ledgerMismatches = parsed.filter((pp) => {
+      const entry = ledgerByCharLO.get(pp.row.id);
+      if (!entry) return pp.st.gold !== 0;
+      return entry.sum !== pp.st.gold
+        || (entry.lastBalance !== null && entry.lastBalance !== pp.st.gold);
+    }).length;
+    const orphanChars = charRows.filter((c) =>
+      c.accountId !== null && !accountRows.some((a) => a.id === c.accountId)).length;
+    const backupSchedule = (await getSetting(db, "backup_schedule")) ?? "off";
+    const alerts = detectRiskAlerts({
+      now, ledger: ledgerLike, claims: claimLike,
+      market: marketRows.map((t) => ({
+        sellerId: t.sellerId, buyerId: t.buyerId, price: t.price,
+        at: t.createdAt.getTime(), status: t.status,
+      })),
+      listings: listingRowsLO.map((l) => ({
+        id: l.id, accountId: l.accountId, itemId: l.itemId, qty: l.qty, price: l.price,
+      })),
+      baseSell,
+      security: securityRows.map((e) => ({
+        accountId: e.accountId, kind: e.kind, detail: e.detail, at: e.createdAt.getTime(),
+      })),
+      referralFlagged: Object.values(growthLO.referrals)
+        .filter((r) => r.review === "flagged").length,
+      negativeBalances, duplicateClaimKeys, ledgerMismatches,
+      backup: {
+        count: backupRowsLO.length,
+        lastAt: backupRowsLO[0]?.createdAt.getTime() ?? null,
+        lastVerified: backupRowsLO[0]?.verified === 1,
+        schedule: backupSchedule,
+      },
+      maintenance: wcfg.maintenance,
+      openTickets: support.open, slaBreaches: support.slaBreaches,
+      nameOf,
+    }).map((a) => {
+      const ack = liveops.alertAcks[a.key];
+      return {
+        ...a, at: new Date(a.at).toISOString(),
+        acknowledged: ack !== undefined,
+        ack: ack ? { byName: ack.byName, at: new Date(ack.at).toISOString(), note: ack.note } : null,
+      };
+    });
+    const staffCount = accountRows.filter((a) => staffRole(a) !== null).length;
+    const expensesByCurrency: Record<string, number> = {};
+    for (const e of expensesLO) {
+      expensesByCurrency[e.currency] = (expensesByCurrency[e.currency] ?? 0) + e.amountMinor;
+    }
+    const grossLO = validPayments.map((pp) => ({ currency: pp.currency, amountMinor: pp.amountMinor }));
+    const financeTotals = netProfitByCurrency(grossLO, [], [], expensesLO);
+    const memberCountLO = parsed.filter((pp) => isMember(pp.st.commercial.membership, now)).length;
+    const premiumCountLO = parsed.filter((pp) => pp.st.commercial.seasonPass.premium).length;
+    // Auto-generate stale daily/weekly reports on staff open.
+    let reportsChanged = false;
+    for (const kind of ["daily", "weekly"] as const) {
+      const latest = [...liveops.reports].reverse().find((r) => r.kind === kind);
+      const staleMs = kind === "daily" ? 24 * 3600_000 : 7 * 24 * 3600_000;
+      if (!latest || now - latest.at >= staleMs) {
+        liveops.reports.push({
+          kind, at: now, generatedBy: "auto (generated on staff open; no background scheduler)",
+          text: await generateOpsReport(db, kind,
+            "auto (generated on staff open; no background scheduler)",
+            alerts.filter((a) => !a.acknowledged)
+              .map((a) => ({ severity: a.severity, title: a.title }))),
+        });
+        reportsChanged = true;
+      }
+    }
+    if (reportsChanged) await saveLiveOps(db, liveops);
+    const latestReport = (kind: "daily" | "weekly") =>
+      [...liveops.reports].reverse().find((r) => r.kind === kind) ?? null;
+    data.liveops = {
+      dashboard: {
+        online: online.size,
+        activeSessions: sessionRows.filter((sRow) => sRow.expiresAt.getTime() > now).length,
+        totalSessions: sessionRows.length,
+        accounts: accountRows.length, heroes: charRows.length,
+        registrations24h: accountRows.filter((a) => now - a.createdAt.getTime() < 24 * 3600_000).length,
+        registrations7d: accountRows.filter((a) => now - a.createdAt.getTime() < 7 * 24 * 3600_000).length,
+        registrations30d: accountRows.filter((a) => now - a.createdAt.getTime() < 30 * 24 * 3600_000).length,
+        dau: dau.size, wau: wau.size, mau: mau.size,
+        maintenance: wcfg.maintenance, betaMode: await betaMode(db),
+        serverTime: new Date(now).toISOString(),
+        circulation, earned7d: earned7, spent7d: spent7,
+        inflation7dPct: circulation > 0
+          ? Math.round(((earned7 - spent7) / circulation) * 1000) / 10 : 0,
+        openTickets: support.open, slaBreaches: support.slaBreaches,
+        openAlerts: alerts.filter((a) => !a.acknowledged).length,
+        pendingApprovals: liveops.approvals.filter((a) => a.status === "pending").length,
+      },
+      api: apiMetrics(),
+      errors: {
+        security24h: securityRows.filter((e) => now - e.createdAt.getTime() < 24 * 3600_000).length,
+        security7d: securityRows.filter((e) => now - e.createdAt.getTime() < 7 * 24 * 3600_000).length,
+        byKind24h: Object.fromEntries(
+          [...new Set(securityRows.map((e) => e.kind))].map((kind) => [
+            kind,
+            securityRows.filter((e) => e.kind === kind
+              && now - e.createdAt.getTime() < 24 * 3600_000).length,
+          ]).filter(([, n]) => (n as number) > 0)),
+        failedLogins24h: securityRows.filter((e) =>
+          e.kind === "login_failed" && now - e.createdAt.getTime() < 24 * 3600_000).length,
+        actionErrors24h: securityRows.filter((e) =>
+          e.kind === "action_error" && now - e.createdAt.getTime() < 24 * 3600_000).length,
+      },
+      database: {
+        tables: {
+          accounts: accountRows.length, characters: charRows.length,
+          sessions: sessionRows.length, ledger: ledgerRows.length,
+          rewardClaims: claimRows.length, chat: chatRows.length,
+          listings: listingRowsLO.length, marketTransactions: marketRows.length,
+          purchases: purchaseRows.length, playerReports: reportRows.length,
+          supportTickets: ticketRowsLO.length, securityEvents: securityRows.length,
+          auditLog: auditRows.length, backups: backupRowsLO.length,
+          sponsors: sponsorRows.length, sponsorPayments: paymentRows.length,
+        },
+        integrity: {
+          negativeBalances, duplicateClaimKeys, ledgerMismatches, orphanChars,
+          healthy: negativeBalances === 0 && duplicateClaimKeys === 0
+            && ledgerMismatches === 0 && orphanChars === 0,
+          note: "Quick checks on every Live Ops load; the full integrity report is in Security.",
+        },
+        backup: {
+          count: backupRowsLO.length, schedule: backupSchedule,
+          lastAt: backupRowsLO[0]?.createdAt.toISOString() ?? null,
+          lastVerified: backupRowsLO[0]?.verified === 1,
+          lastRestoreTestedAt: backupRowsLO[0]?.restoreTestedAt?.toISOString() ?? null,
+          ageDays: backupRowsLO[0]
+            ? Math.floor((now - backupRowsLO[0].createdAt.getTime()) / (24 * 3600_000)) : null,
+        },
+      },
+      economy: can(role, "economy_view") ? {
+        ...economyBreakdown(ledgerLike, now),
+        rewardDistribution30d: rewardDistribution(claimLike, now),
+        marketPrices: marketPriceStats(
+          listingRowsLO.map((l) => ({
+            id: l.id, accountId: l.accountId, itemId: l.itemId, qty: l.qty, price: l.price,
+          })), baseSell),
+        config: cfg,
+        note: "Sources/sinks are categorised from ledger notes; every SNOW GOLD movement has a ledger row with balance-after. Balances are never changed without a ledger entry and audit record.",
+      } : null,
+      alerts,
+      approvals: {
+        twoPersonEnabled: liveops.twoPersonApproval,
+        staffCount,
+        active: liveops.twoPersonApproval && staffCount >= 2,
+        note: liveops.twoPersonApproval
+          ? staffCount >= 2
+            ? "Sensitive actions (role changes, suspensions, hero resets, large grants, maintenance on, opening public beta, reversals, sponsor payments/deletes, event deletes) need a second staff member to approve before they can execute."
+            : "Two-person approval is ON but only one staff account exists, so it cannot bite yet — a sole operator is never deadlocked. It activates automatically when a second staff account is added."
+          : "Two-person approval is OFF. The Super Admin can switch it on here; it activates when at least two staff accounts exist.",
+        requests: liveops.approvals
+          .slice().sort((a, b) => b.at - a.at).slice(0, 30)
+          .map((a) => ({
+            id: a.id, action: a.action, summary: a.summary, status: a.status,
+            requestedBy: a.requestedBy, requestedByName: a.requestedByName,
+            at: new Date(a.at).toISOString(),
+            expiresAt: new Date(a.expiresAt).toISOString(),
+            decidedByName: a.decidedByName,
+            decidedAt: a.decidedAt ? new Date(a.decidedAt).toISOString() : null,
+            decisionNote: a.decisionNote,
+            executedAt: a.executedAt ? new Date(a.executedAt).toISOString() : null,
+            // Stored args only for deciders and the requester (execute step).
+            args: can(role, "approvals_decide") || a.requestedBy === account.id ? a.args : null,
+            mine: a.requestedBy === account.id,
+          })),
+      },
+      configSnapshots: liveops.configSnapshots
+        .slice().sort((a, b) => b.at - a.at)
+        .map((s) => ({
+          id: s.id, label: s.label, at: new Date(s.at).toISOString(), byName: s.byName,
+          keys: Object.keys(s.settings).length,
+        })),
+      support,
+      businessIntelligence: (can(role, "economy_view") || can(role, "commercial_manage")) ? {
+        lines: financeTotals.map((t) => ({
+          currency: t.currency,
+          gross: t.grossMinor / 100, refunds: t.refundsMinor / 100,
+          fees: t.feesMinor / 100, expenses: t.expensesMinor / 100, net: t.netMinor / 100,
+        })),
+        membershipRevenue: 0, membershipNote: `Not on sale. ${memberCountLO} active member(s) are staff test grants, never revenue.`,
+        seasonPassRevenue: 0, seasonPassNote: `Not on sale. ${premiumCountLO} premium holder(s) are staff test grants.`,
+        cosmeticRealMoneyRevenue: 0,
+        cosmeticSnowGold: completedPurchases.reduce((sum, pp) => sum + pp.priceGold, 0),
+        cosmeticNote: "Cosmetics cost SNOW GOLD earned in-game; internal currency is never real-money revenue.",
+        sponsorshipIncome: Object.entries(revenueByCurrency)
+          .map(([currency, minor]) => ({ currency, amount: minor / 100 })),
+        payingAccounts: 0,
+        conversionPct: accountRows.length ? 0 : null,
+        conversionNote: "Payments disabled: paying conversion is an honest 0.",
+        retention7dPct: cohort.length ? Math.round((retained / cohort.length) * 100) : null,
+        retentionCohort: cohort.length,
+        expensesRecorded: expensesLO.length,
+        note: "Gross = verified sponsorship payments only. Refunds and payment fees are $0 while no provider is connected; sponsor payment reversal stays gated on verified backup + migration.",
+      } : null,
+      reports: {
+        note: "Daily and weekly reports auto-generate when staff open Live Ops and the latest is stale (this runtime has no background scheduler). Generate manually any time; download as Markdown.",
+        daily: latestReport("daily") ? {
+          at: new Date(latestReport("daily")?.at ?? now).toISOString(),
+          generatedBy: latestReport("daily")?.generatedBy ?? "", text: latestReport("daily")?.text ?? "",
+        } : null,
+        weekly: latestReport("weekly") ? {
+          at: new Date(latestReport("weekly")?.at ?? now).toISOString(),
+          generatedBy: latestReport("weekly")?.generatedBy ?? "", text: latestReport("weekly")?.text ?? "",
+        } : null,
+        history: liveops.reports.slice().sort((a, b) => b.at - a.at)
+          .map((r) => ({ kind: r.kind, at: new Date(r.at).toISOString(), generatedBy: r.generatedBy })),
+      },
+    };
+  }
   data.roles = {
     staff: accountRows.filter((a) => staffRole(a)).map((a) => ({
       accountId: a.id, username: a.username, role: staffRole(a), disabled: a.disabled === 1,
@@ -2661,7 +3176,6 @@ async function adminOverview(
     matrix: Object.entries(PERMISSIONS).map(([permission, roles]) => ({
       permission, roles: ["super_admin", ...roles] })),
   };
-  void account;
   return data;
 }
 
@@ -3158,6 +3672,14 @@ export const Actions = {
         // MOVE_BURST_TILES, so full-map teleport is impossible.
         const now = Date.now();
         const dist = Math.hypot(args.x - st.x, args.y - st.y);
+        // Anti-cheat evidence: a single move request far beyond the burst
+        // budget is a teleport attempt (the budget below still blocks it).
+        // Logged at most once per account per 5 minutes.
+        if (dist > MOVE_BURST_TILES + 2
+          && !rateLimited(`movement:${account.id}`, 1, 300_000)) {
+          await securityEvent(db, account.id, "suspicious_movement",
+            `${account.username} requested a ${dist.toFixed(1)}-tile jump in ${st.world} (burst budget ${MOVE_BURST_TILES}); excess blocked by speed budget`);
+        }
         const elapsed = (now - st.lastMoveAt) / 1000;
         const step = movementStep(st.moveBudget, elapsed, dist);
         if (dist > 0.01 && step.step <= 0.01) {
@@ -5028,14 +5550,42 @@ export const Actions = {
           const now = Date.now();
           if (now < ev.startsAt.getTime()) return { ok: false, message: `${ev.name} starts ${ev.startsAt.toISOString().slice(0, 10)}.` };
           if (now > ev.endsAt.getTime()) return { ok: false, message: `${ev.name} has ended.` };
-          const progress = st.counters[ev.counter] ?? 0;
+          // Live Ops event kinds: guild tournaments need a guild; daily /
+          // weekly challenges repeat per period with progress measured from
+          // the counter value at the last claim (stored in claim detail), so
+          // a lifetime counter cannot be farmed for free daily gold.
+          const meta = (await loadLiveOps(db)).eventMeta[ev.id];
+          const kind = meta?.kind ?? "seasonal_campaign";
+          if (kind === "guild_tournament" && !(await guildOf(db, account.id))) {
+            return { ok: false, message: `${ev.name} is a guild tournament — join a guild to take part.` };
+          }
+          const recurring = kind === "daily_challenge" || kind === "weekly_challenge";
+          const periodSuffix = kind === "daily_challenge"
+            ? `:${new Date(now).toISOString().slice(0, 10)}`
+            : kind === "weekly_challenge" ? `:${isoWeekKey(now)}` : "";
+          const priorClaims = (await db.select().from(schema.rewardClaims)
+            .where(eq(schema.rewardClaims.accountId, account.id)))
+            .filter((c) => c.claimKey === `custom_event:${ev.id}`
+              || c.claimKey.startsWith(`custom_event:${ev.id}:`))
+            .sort((a, b) => b.id - a.id);
+          let baseline = 0;
+          if (recurring && priorClaims[0]) {
+            const match = /@(\d+)$/.exec(priorClaims[0].detail);
+            baseline = match ? Number(match[1]) : 0;
+          }
+          const progress = Math.max(0, (st.counters[ev.counter] ?? 0) - baseline);
           if (progress < ev.target) return { ok: false, message: `${ev.name}: ${progress}/${ev.target}. ${ev.rules || ev.description}` };
           const gold = scaledGold(ev.gold, cfg);
-          if (!(await claimOnce(db, account.id, `custom_event:${ev.id}`, "custom_event", ev.name, gold))) {
-            return { ok: false, message: "That event reward was already claimed." };
+          if (!(await claimOnce(db, account.id, `custom_event:${ev.id}${periodSuffix}`,
+            "custom_event", recurring ? `${ev.name} @${st.counters[ev.counter] ?? 0}` : ev.name, gold))) {
+            return { ok: false, message: recurring
+              ? `That ${kind === "daily_challenge" ? "daily" : "weekly"} challenge reward was already claimed this ${kind === "daily_challenge" ? "day" : "week"}.`
+              : "That event reward was already claimed." };
           }
           let msg = `${ev.icon} ${ev.name} complete! +${gold} SNOW GOLD.`;
           if (ev.itemId && ITEMS[ev.itemId]) { give(st, ev.itemId); msg += ` Bonus: ${ITEMS[ev.itemId]?.icon} ${ITEMS[ev.itemId]?.name}!`; }
+          if (meta?.rewardBadge) msg += awardBadge(st, meta.rewardBadge);
+          if (meta?.rewardCosmetic) msg += grantCosmetic(st, meta.rewardCosmetic);
           await gainGold(db, account.id, char.id, st, gold, `Event: ${ev.name}`);
           await audit(db, account.id, "custom_event_claim", ev.name);
           await saveChar(db, char);
@@ -5455,12 +6005,12 @@ export const Actions = {
   }),
 
   supportTicket: defineAction({
-    description: "Player support: file a bug report or support request, or close your own ticket. Staff reply in the command center; replies appear in your ticket list.",
+    description: "Player support: file a bug report or support request (gameplay, account recovery, SNOW GOLD/marketplace, purchase dispute, refund request, moderation appeal, multiplayer, technical), or close your own ticket. Staff triage by priority and reply in the command center; replies appear in your ticket list. Never share your password or recovery code in a ticket.",
     request: z.object({
       ...auth,
       action: z.enum(["create", "close"]),
       kind: z.enum(["bug", "support"]).optional(),
-      category: z.enum(["gameplay", "account", "economy", "multiplayer", "technical", "other"]).optional(),
+      category: z.enum(SUPPORT_CATEGORIES).optional(),
       title: z.string().trim().min(3).max(120).optional(),
       detail: z.string().trim().max(2000).optional(),
       ticketId: z.number().int().optional(),
@@ -5933,7 +6483,7 @@ export const Actions = {
   }),
 
   admin: defineAction({
-    description: "Staff-only command center (Super Admin, Game Administrator, Moderator, Economy Manager, Event Manager, Support Agent) with least-privilege permissions enforced server-side: command overview, player management, world/economy/quest/event control, guilds and reports, marketplace and cosmetics, sponsorships, security center, backups, roles, analytics and CSV/JSON exports. Destructive actions require explicit confirmation and every action is audit-logged. Passwords, recovery codes and session tokens are never exposed.",
+    description: "Staff-only command center and live-operations platform (Super Admin, Game Administrator, Moderator, Economy Manager, Event Manager, Support Agent) with least-privilege permissions enforced server-side: live dashboard (online players, sessions, registrations, server/database health, API response times, error monitoring), economy control with source/sink analytics, event management (seasonal campaigns, boss competitions, guild tournaments, daily/weekly challenges), player support triage, anti-cheat risk alerts with evidence, two-person approval for sensitive actions, config snapshots with safe rollback, business intelligence, daily/weekly operations reports, backups, roles and CSV/JSON exports. Destructive actions require explicit confirmation, balances never change without a ledger entry, and every action is audit-logged. Passwords, recovery codes and session tokens are never exposed.",
     request: z.object({
       ...auth,
       action: z.enum(["overview", "player_detail", "toggle_event", "reset_character", "grant_gold", "grant_item",
@@ -5958,6 +6508,9 @@ export const Actions = {
         "social_draft_generate", "social_draft_update",
         "launch_content_update", "launch_event_update", "launch_link_update",
         "launch_checklist_update",
+        "alert_ack", "approval_decide", "two_person_toggle",
+        "config_snapshot_create", "config_snapshot_restore",
+        "ops_report_generate", "ticket_meta_update",
         "integrity_check"]),
       eventId: z.string().max(60).optional(),
       messageId: z.number().int().optional(),
@@ -6038,6 +6591,15 @@ export const Actions = {
       linkKind: z.string().trim().max(20).optional(),
       linkUrl: z.string().trim().max(300).optional(),
       checklistId: z.string().max(60).optional(),
+      alertKey: z.string().max(160).optional(),
+      approvalId: z.string().max(60).optional(),
+      snapshotId: z.string().max(60).optional(),
+      reportKind: z.enum(["daily", "weekly"]).optional(),
+      priority: z.enum(["low", "normal", "high", "urgent"]).optional(),
+      assigneeId: z.number().int().min(0).optional(),
+      eventKind: z.enum(EVENT_KINDS).optional(),
+      rewardBadge: z.string().max(60).optional(),
+      rewardCosmetic: z.string().max(60).optional(),
     }),
     response: z.object({
       ok: z.boolean(), message: z.string(), state: z.any().nullable(),
@@ -6085,9 +6647,15 @@ export const Actions = {
         social_draft_generate: "growth_manage", social_draft_update: "growth_manage",
         launch_content_update: "growth_manage", launch_event_update: "growth_manage",
         launch_link_update: "growth_manage", launch_checklist_update: "growth_manage",
+        alert_ack: "alert_ack", approval_decide: "approvals_decide",
+        two_person_toggle: "roles_manage",
+        config_snapshot_create: "config_rollback",
+        config_snapshot_restore: "config_rollback",
+        ops_report_generate: "ops_reports", ticket_meta_update: "tickets_manage",
       };
       const DESTRUCTIVE = new Set(["reset_character", "sponsor_delete", "custom_event_delete",
-        "reverse_purchase", "reverse_market", "sponsor_payment_add"]);
+        "reverse_purchase", "reverse_market", "sponsor_payment_add",
+        "config_snapshot_restore"]);
       let extra: Record<string, unknown> = {};
       const buildBackup = async (db: Db) => {
         const accountRows = await db.select().from(schema.accounts).orderBy(asc(schema.accounts.id));
@@ -6181,6 +6749,222 @@ export const Actions = {
             .where(eq(schema.accounts.id, args.targetAccountId ?? -1)).limit(1);
           return rows[0] ?? null;
         };
+
+        // ---- Live Operations: two-person approval for sensitive actions ----
+        // When the control is on AND at least two staff accounts exist, a
+        // sensitive action is stored as a pending approval instead of
+        // executing. A second staff member (never the requester) approves;
+        // the approved request then executes once with its approvalId, with
+        // the exact stored arguments verified by hash. A sole staff operator
+        // is never deadlocked: the action proceeds and the bypass is audited.
+        if (isSensitiveAdminAction(args.action, args as Record<string, unknown>)) {
+          const liveops = await loadLiveOps(db);
+          const staffRows = (await db.select().from(schema.accounts))
+            .filter((a) => staffRole(a) !== null);
+          if (liveops.twoPersonApproval && staffRows.length >= 2) {
+            const storedArgs = storableApprovalArgs(args as Record<string, unknown>);
+            const argsHash = await sha256Hex(stableStringify(storedArgs));
+            if (args.approvalId) {
+              const req = liveops.approvals.find((a) => a.id === args.approvalId);
+              if (!req || req.status !== "approved") {
+                return { ok: false, message: "That approval is not in an approved state. Check Live Ops → Approvals." };
+              }
+              if (req.expiresAt < Date.now()) {
+                req.status = "expired";
+                await saveLiveOps(db, liveops);
+                return { ok: false, message: "That approval has expired. Request it again." };
+              }
+              if (req.argsHash !== argsHash || req.action !== args.action) {
+                await audit(db, account.id, "admin_approval_mismatch",
+                  `${args.action} arguments differ from approved request ${req.id}`);
+                await securityEvent(db, account.id, "admin_denied",
+                  `${account.username} tried to execute ${args.action} with arguments differing from approval ${req.id}`);
+                return { ok: false, adminDenied: true, message: "The action arguments do not match the approved request. This attempt was logged." };
+              }
+              req.status = "executed";
+              req.executedAt = Date.now();
+              req.executedBy = account.id;
+              await saveLiveOps(db, liveops);
+              await audit(db, account.id, "admin_approval_execute",
+                `${req.summary} (requested by ${req.requestedByName}, approved by ${req.decidedByName ?? "?"})`);
+              // Fall through and execute the action below.
+            } else {
+              const existing = liveops.approvals.find((a) =>
+                a.status === "pending" && a.argsHash === argsHash
+                && a.requestedBy === account.id);
+              if (existing) {
+                return { ok: true, message: `Already awaiting a second staff member: “${existing.summary}” (approval ${existing.id}). It executes from Live Ops → Approvals once approved.` };
+              }
+              const target = args.targetAccountId ? await targetAccount() : null;
+              const summary = approvalSummary(
+                args.action, args as Record<string, unknown>, target?.username ?? null);
+              const req = {
+                id: `appr_${randomHex(6)}`, action: args.action,
+                args: storedArgs, argsHash, summary,
+                requestedBy: account.id, requestedByName: account.username,
+                at: Date.now(), expiresAt: Date.now() + 72 * 3600_000,
+                status: "pending" as const, decidedBy: null, decidedByName: null,
+                decidedAt: null, decisionNote: "", executedAt: null, executedBy: null,
+              };
+              liveops.approvals.push(req);
+              await saveLiveOps(db, liveops);
+              await audit(db, account.id, "admin_approval_request", summary, args.targetAccountId ?? null);
+              return { ok: true, message: `Two-person approval required: “${summary}” is pending. A second staff member approves it in Live Ops → Approvals, then it can execute (expires in 72h). Nothing has changed yet.` };
+            }
+          } else if (liveops.twoPersonApproval && staffRows.length < 2) {
+            await audit(db, account.id, "admin_two_person_bypass",
+              `${args.action} executed without second approval: only one staff account exists`);
+          }
+        }
+
+        // ---- Live Operations staff actions (all audit-logged) ----
+        if (args.action === "alert_ack") {
+          if (!args.alertKey) return { ok: false, message: "Pick an alert to acknowledge." };
+          const liveops = await loadLiveOps(db);
+          liveops.alertAcks[args.alertKey] = {
+            by: account.id, byName: account.username, at: Date.now(),
+            note: (args.notes ?? "").slice(0, 300),
+          };
+          await saveLiveOps(db, liveops);
+          await audit(db, account.id, "admin_alert_ack",
+            `${args.alertKey}${args.notes ? `: ${args.notes}` : ""}`);
+          return { ok: true, message: "Alert acknowledged. It stays in the evidence history; acknowledging never punishes a player." };
+        }
+        if (args.action === "approval_decide") {
+          const liveops = await loadLiveOps(db);
+          const req = liveops.approvals.find((a) => a.id === args.approvalId);
+          if (!req) return { ok: false, message: "Approval request not found." };
+          if (req.status !== "pending") {
+            return { ok: false, message: `That request is already ${req.status}.` };
+          }
+          if (req.expiresAt < Date.now()) {
+            req.status = "expired";
+            await saveLiveOps(db, liveops);
+            return { ok: false, message: "That approval request has expired." };
+          }
+          if (req.requestedBy === account.id) {
+            return { ok: false, message: "Two-person approval: you cannot approve your own request. Another staff member must decide." };
+          }
+          if (args.decision !== "approved" && args.decision !== "rejected") {
+            return { ok: false, message: "Decision must be approved or rejected." };
+          }
+          // The decider must also hold the permission for the underlying action.
+          const needed = ACTION_PERMISSION[req.action] ?? "overview";
+          if (!can(role, needed)) {
+            await audit(db, account.id, "admin_denied",
+              `${account.username} (${role}) tried to decide ${req.action} approval without ${needed}`);
+            return { ok: false, adminDenied: true, message: `Your role cannot decide ${req.action} approvals (needs ${needed}). This attempt was logged.` };
+          }
+          req.status = args.decision;
+          req.decidedBy = account.id;
+          req.decidedByName = account.username;
+          req.decidedAt = Date.now();
+          req.decisionNote = (args.notes ?? "").slice(0, 300);
+          await saveLiveOps(db, liveops);
+          await audit(db, account.id, `admin_approval_${args.decision}`,
+            `${req.summary} (requested by ${req.requestedByName})${args.notes ? `: ${args.notes}` : ""}`);
+          await securityEvent(db, account.id, "approval_decision",
+            `${account.username} ${args.decision} approval: ${req.summary}`);
+          return { ok: true, message: args.decision === "approved"
+            ? `Approved: “${req.summary}”. It can now execute once from Live Ops → Approvals.`
+            : `Rejected: “${req.summary}”. Nothing was executed.` };
+        }
+        if (args.action === "two_person_toggle") {
+          if (args.enabled === undefined) return { ok: false, message: "Choose on or off." };
+          const liveops = await loadLiveOps(db);
+          liveops.twoPersonApproval = args.enabled;
+          await saveLiveOps(db, liveops);
+          await audit(db, account.id, "admin_two_person_toggle", args.enabled ? "ON" : "OFF");
+          await securityEvent(db, account.id, "two_person_toggle",
+            `Two-person approval switched ${args.enabled ? "ON" : "OFF"} by ${account.username}`);
+          return { ok: true, message: args.enabled
+            ? "Two-person approval ON. It activates for sensitive actions when at least two staff accounts exist."
+            : "Two-person approval OFF. Sensitive actions execute immediately (still confirmed and audit-logged)." };
+        }
+        if (args.action === "config_snapshot_create") {
+          const liveops = await loadLiveOps(db);
+          const settings: Record<string, string> = {};
+          for (const key of SNAPSHOT_SETTING_KEYS) {
+            const value = await getSetting(db, key);
+            if (value !== null) settings[key] = value;
+          }
+          const snapshot = {
+            id: `snap_${randomHex(6)}`,
+            label: (args.name ?? args.notes ?? "Config snapshot").slice(0, 80),
+            at: Date.now(), by: account.id, byName: account.username, settings,
+          };
+          liveops.configSnapshots.push(snapshot);
+          await saveLiveOps(db, liveops);
+          await audit(db, account.id, "admin_config_snapshot_create",
+            `${snapshot.label} (${Object.keys(settings).length} settings)`);
+          return { ok: true, message: `Config snapshot saved: “${snapshot.label}” (${Object.keys(settings).length} settings). Restore it any time from Live Ops — player data is never touched.` };
+        }
+        if (args.action === "config_snapshot_restore") {
+          const liveops = await loadLiveOps(db);
+          const snapshot = liveops.configSnapshots.find((s) => s.id === args.snapshotId);
+          if (!snapshot) return { ok: false, message: "Config snapshot not found." };
+          const restored: string[] = [];
+          for (const [key, value] of Object.entries(snapshot.settings)) {
+            if (!(SNAPSHOT_SETTING_KEYS as readonly string[]).includes(key)) continue;
+            await setSetting(db, key, value);
+            restored.push(key);
+          }
+          await audit(db, account.id, "admin_config_snapshot_restore",
+            `${snapshot.label} (${restored.join(", ")})`);
+          await securityEvent(db, account.id, "config_rollback",
+            `${account.username} restored config snapshot “${snapshot.label}”`);
+          return { ok: true, message: `Config rolled back to “${snapshot.label}” (${restored.length} settings restored). Settings not in the snapshot are unchanged; player data was not touched.` };
+        }
+        if (args.action === "ops_report_generate") {
+          const kind = args.reportKind ?? "daily";
+          const liveops = await loadLiveOps(db);
+          const text = await generateOpsReport(db, kind, account.username);
+          liveops.reports.push({ kind, at: Date.now(), generatedBy: account.username, text });
+          await saveLiveOps(db, liveops);
+          extra = {
+            exportPayload: {
+              filename: `christmas-kingdom-${kind}-ops-report-${new Date().toISOString().slice(0, 10)}.md`,
+              mime: "text/markdown", content: text,
+            },
+          };
+          await audit(db, account.id, "admin_ops_report_generate", kind);
+          return { ok: true, message: `${kind === "daily" ? "Daily" : "Weekly"} operations report generated from verified records and downloaded as Markdown.` };
+        }
+        if (args.action === "ticket_meta_update") {
+          const rows = await db.select().from(schema.supportTickets)
+            .where(eq(schema.supportTickets.id, args.ticketId ?? -1)).limit(1);
+          const ticket = rows[0];
+          if (!ticket) return { ok: false, message: "Ticket not found." };
+          const liveops = await loadLiveOps(db);
+          const meta = liveops.ticketMeta[String(ticket.id)]
+            ?? { priority: null, assigneeId: null, internalNotes: [] };
+          if (args.priority) meta.priority = args.priority as TicketPriority;
+          if (args.assigneeId !== undefined) {
+            if (args.assigneeId === 0) meta.assigneeId = null;
+            else {
+              const assigneeRows = await db.select().from(schema.accounts)
+                .where(eq(schema.accounts.id, args.assigneeId)).limit(1);
+              if (!assigneeRows[0] || !staffRole(assigneeRows[0])) {
+                return { ok: false, message: "Assignee must be a staff account." };
+              }
+              meta.assigneeId = args.assigneeId;
+            }
+          }
+          let noteAdded = false;
+          if (args.notes?.trim()) {
+            meta.internalNotes.push({
+              by: account.id, byName: account.username, at: Date.now(),
+              text: args.notes.trim().slice(0, 500),
+            });
+            noteAdded = true;
+          }
+          liveops.ticketMeta[String(ticket.id)] = meta;
+          await saveLiveOps(db, liveops);
+          await audit(db, account.id, "admin_ticket_meta",
+            `#${ticket.id} priority=${meta.priority ?? "default"} assignee=${meta.assigneeId ?? "none"}${noteAdded ? " +internal note" : ""}`,
+            ticket.accountId);
+          return { ok: true, message: `Ticket #${ticket.id} triage updated. Internal notes are staff-only and never shown to the player.` };
+        }
 
         // ---- Growth Engine staff actions (all audit-logged) ----
         if (args.action.startsWith("announcement_") || args.action === "invite_request_update"
@@ -6469,6 +7253,33 @@ export const Actions = {
             await audit(db, account.id, "admin_integrity_check", account.username);
             return { ok: true, message: "Database integrity check complete — see Security tab." };
           }
+          // Automated backups where infrastructure supports them: this
+          // runtime has no background scheduler, so a due scheduled backup
+          // (daily/weekly) is created when staff open the command center.
+          if (can(role, "backup")) {
+            const schedule = await getSetting(db, "backup_schedule");
+            if (schedule === "daily" || schedule === "weekly") {
+              const cadenceMs = schedule === "daily" ? 24 * 3600_000 : 7 * 24 * 3600_000;
+              const latest = (await db.select().from(schema.backupRecords)
+                .orderBy(desc(schema.backupRecords.id)).limit(1))[0];
+              if (!latest || Date.now() - latest.createdAt.getTime() >= cadenceMs) {
+                const backup = await buildBackup(db);
+                const payload = JSON.stringify(backup);
+                const checksum = await sha256Hex(payload);
+                const tableCounts: Record<string, number> = {};
+                for (const [k, v] of Object.entries(backup)) {
+                  if (Array.isArray(v)) tableCounts[k] = v.length;
+                }
+                await db.insert(schema.backupRecords).values({
+                  kind: "scheduled", checksum, sizeBytes: payload.length,
+                  tableCounts: JSON.stringify(tableCounts), payload, createdBy: account.id,
+                });
+                await audit(db, account.id, "admin_backup_scheduled",
+                  `${schedule} backup created on staff open sha256:${checksum.slice(0, 12)}… ${payload.length} bytes`);
+                return { ok: true, message: `Scheduled ${schedule} backup was due and has been created (${payload.length} bytes). Verify it in Admin → Backup.` };
+              }
+            }
+          }
           return { ok: true, message: "" };
         }
         if (args.action === "toggle_event" && args.eventId) {
@@ -6570,7 +7381,7 @@ export const Actions = {
           if (args.schedule) await setSetting(db, "backup_schedule", args.schedule);
           if (args.retentionDays) await setSetting(db, "backup_retention_days", String(args.retentionDays));
           await audit(db, account.id, "admin_backup_config", `schedule=${args.schedule ?? "unchanged"} retention=${args.retentionDays ?? "unchanged"}d`);
-          return { ok: true, message: "Backup configuration saved. Note: this runtime has no background scheduler, so scheduled backups run when a staff member creates one (or via an external reminder); the schedule setting records the intended cadence." };
+          return { ok: true, message: "Backup configuration saved. This runtime has no background scheduler, so a due daily/weekly backup is created automatically when staff open the command center; create manual backups before risky changes." };
         }
         if (args.action === "export_financial" || args.action === "export_report") {
           const reportType = args.action === "export_financial" ? "revenue" : (args.reportType ?? "daily_players");
@@ -6718,8 +7529,17 @@ export const Actions = {
               gold: args.amount ?? 50, itemId: args.item && ITEMS[args.item] ? args.item : null,
               startsAt: starts, endsAt: ends, active: args.active === false ? 0 : 1, createdBy: account.id,
             });
-            await audit(db, account.id, "admin_custom_event_create", `${args.name} ${starts.toISOString().slice(0, 10)}→${ends.toISOString().slice(0, 10)}`);
-            return { ok: true, message: `Seasonal event created: ${args.name}. Players claim it once from the Events panel during its window.` };
+            const liveops = await loadLiveOps(db);
+            liveops.eventMeta[id] = {
+              kind: (args.eventKind ?? "seasonal_campaign") as EventKind,
+              rewardBadge: args.rewardBadge && EVENT_BADGES.some((b) => b.id === args.rewardBadge)
+                ? args.rewardBadge : null,
+              rewardCosmetic: args.rewardCosmetic && COSMETICS.some((c) => c.id === args.rewardCosmetic)
+                ? args.rewardCosmetic : null,
+            };
+            await saveLiveOps(db, liveops);
+            await audit(db, account.id, "admin_custom_event_create", `${args.name} (${liveops.eventMeta[id]?.kind}) ${starts.toISOString().slice(0, 10)}→${ends.toISOString().slice(0, 10)}`);
+            return { ok: true, message: `${EVENT_KIND_LABELS[liveops.eventMeta[id]?.kind ?? "seasonal_campaign"]} created: ${args.name}. Players claim it from the Events panel during its window${liveops.eventMeta[id]?.kind === "daily_challenge" ? " (once per day, progress resets each claim)" : liveops.eventMeta[id]?.kind === "weekly_challenge" ? " (once per week, progress resets each claim)" : liveops.eventMeta[id]?.kind === "guild_tournament" ? " (guild members only)" : " (once)"}.` };
           }
           const rows = await db.select().from(schema.customEvents)
             .where(eq(schema.customEvents.id, args.customEventId ?? "")).limit(1);
@@ -6730,6 +7550,9 @@ export const Actions = {
           }
           if (args.action === "custom_event_delete") {
             await db.delete(schema.customEvents).where(eq(schema.customEvents.id, ev.id));
+            const liveops = await loadLiveOps(db);
+            delete liveops.eventMeta[ev.id];
+            await saveLiveOps(db, liveops);
             await audit(db, account.id, "admin_custom_event_delete", ev.name);
             return { ok: true, message: `Event deleted: ${ev.name}. Past claims stay in the ledger.` };
           }
@@ -6747,6 +7570,23 @@ export const Actions = {
             startsAt: starts, endsAt: ends,
             active: args.active === undefined ? ev.active : args.active ? 1 : 0, updatedAt: new Date(),
           }).where(eq(schema.customEvents.id, ev.id));
+          if (args.eventKind !== undefined || args.rewardBadge !== undefined
+            || args.rewardCosmetic !== undefined) {
+            const liveops = await loadLiveOps(db);
+            const meta = liveops.eventMeta[ev.id]
+              ?? { kind: "seasonal_campaign" as EventKind, rewardBadge: null, rewardCosmetic: null };
+            if (args.eventKind) meta.kind = args.eventKind as EventKind;
+            if (args.rewardBadge !== undefined) {
+              meta.rewardBadge = args.rewardBadge
+                && EVENT_BADGES.some((b) => b.id === args.rewardBadge) ? args.rewardBadge : null;
+            }
+            if (args.rewardCosmetic !== undefined) {
+              meta.rewardCosmetic = args.rewardCosmetic
+                && COSMETICS.some((c) => c.id === args.rewardCosmetic) ? args.rewardCosmetic : null;
+            }
+            liveops.eventMeta[ev.id] = meta;
+            await saveLiveOps(db, liveops);
+          }
           await audit(db, account.id, "admin_custom_event_update", ev.name);
           return { ok: true, message: `Event updated: ${args.name ?? ev.name}.` };
         }
